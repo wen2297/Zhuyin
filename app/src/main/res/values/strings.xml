@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">九宮格注音輸入法</string>
+    <string name="ime_name">九宮格注音</string>
+    <string name="subtype_zhuyin_9grid">繁體中文（九宮格注音）</string>
+
+    <string name="main_title">九宮格注音輸入法</string>
+    <string name="main_subtitle">台灣標準九宮格排列 · T9 模糊連打 · 長按精準選符</string>
+
+    <string name="section_setup">快速啟用步驟</string>
+    <string name="step1_enable_ime">步驟 1：前往系統設定啟用輸入法</string>
+    <string name="step2_select_ime">步驟 2：切換輸入法</string>
+    <string name="ime_status_enabled">狀態：已啟用「九宮格注音」</string>
+    <string name="ime_status_disabled">狀態：尚未在系統設定中啟用</string>
+
+    <string name="section_preferences">鍵盤偏好設定</string>
+    <string name="pref_haptic_title">按鍵觸覺震動回饋</string>
+    <string name="pref_haptic_summary">點擊與長按按鍵時提供輕微震動回饋</string>
+    <string name="pref_keyboard_height">鍵盤高度調整</string>
+    <string name="height_compact">精巧</string>
+    <string name="height_normal">標準</string>
+    <string name="height_tall">加高</string>
+
+    <string name="section_test_area">輸入測試區</string>
+    <string name="test_input_hint">點擊此處呼叫九宮格注音鍵盤測試輸入…\n例如：按 2038 輸入「你好」，或長按九宮格鍵精準選取單一注音符號。</string>
+    <string name="btn_clear_test">清除測試內容</string>
+
+    <string name="key_clear">清除</string>
+    <string name="key_space">空白</string>
+    <string name="key_space_tone1">一聲/選字</string>
+    <string name="key_enter">送出</string>
+    <string name="key_mode_zhuyin">注音</string>
+    <string name="key_mode_num">123</string>
+    <string name="key_mode_abc">ABC</string>
+    <string name="cd_backspace">刪除</string>
+    <string name="cd_shift">大小寫切換</string>
+</resources>

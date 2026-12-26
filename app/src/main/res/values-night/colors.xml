@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="md_theme_primary">#8AD6B7</color>
+    <color name="md_theme_on_primary">#003828</color>
+    <color name="md_theme_primary_container">#00513B</color>
+    <color name="md_theme_on_primary_container">#A6F2D3</color>
+
+    <color name="md_theme_secondary">#B3CCC0</color>
+    <color name="md_theme_on_secondary">#1E352C</color>
+    <color name="md_theme_secondary_container">#354B42</color>
+    <color name="md_theme_on_secondary_container">#CEE9DB</color>
+
+    <color name="md_theme_surface">#101513</color>
+    <color name="md_theme_on_surface">#DFE4E0</color>
+    <color name="md_theme_on_surface_variant">#BFC9C2</color>
+    <color name="md_theme_outline">#3F4944</color>
+
+    <!-- Keyboard palette (Dark) -->
+    <color name="kb_background">#141917</color>
+    <color name="kb_bar_background">#1B221F</color>
+    <color name="kb_divider">#2B3530</color>
+
+    <color name="kb_key_bg">#27302C</color>
+    <color name="kb_key_pressed">#37453F</color>
+    <color name="kb_key_stroke">#34403A</color>
+    <color name="kb_key_text">#E8F0EC</color>
+    <color name="kb_key_subtext">#9BB0A5</color>
+
+    <color name="kb_func_bg">#1F2D27</color>
+    <color name="kb_func_pressed">#2D4239</color>
+    <color name="kb_func_text">#CBE5D8</color>
+
+    <color name="kb_accent_bg">#2B8A6B</color>
+    <color name="kb_accent_pressed">#206B52</color>
+    <color name="kb_accent_text">#FFFFFF</color>
+
+    <color name="kb_chip_bg">#24332C</color>
+    <color name="kb_chip_selected_bg">#2B8A6B</color>
+    <color name="kb_chip_text">#E3EFE9</color>
+    <color name="kb_chip_selected_text">#FFFFFF</color>
+
+    <color name="kb_popup_bg">#232C28</color>
+    <color name="kb_popup_stroke">#42544C</color>
+</resources>
