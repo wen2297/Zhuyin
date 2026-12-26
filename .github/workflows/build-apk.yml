@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - zhuyin-9grid-ime
   pull_request:
     branches:
       - main
