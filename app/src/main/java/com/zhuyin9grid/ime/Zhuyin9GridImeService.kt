@@ -3,6 +3,7 @@ package com.zhuyin9grid.ime
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -28,6 +29,7 @@ import android.widget.PopupWindow
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +104,8 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private var symbolPopup: PopupWindow? = null
     private var flickPreviewPopup: PopupWindow? = null
+    private var activeLongPressRunnable: Runnable? = null
+    private var activePressedKeyView: View? = null
 
     private var currentMode: KeyboardMode = KeyboardMode.ZHUYIN
     private var symbolPageIndex: Int = 0
@@ -123,9 +127,28 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private var repeatDeleteRunnable: Runnable? = null
 
+    // Strong reference required because SharedPreferences stores listeners weakly
+    private val preferenceChangeListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            when (key) {
+                ImePreferences.KEY_HEIGHT_MODE,
+                ImePreferences.KEY_EXTRA_BOTTOM_PADDING_DP,
+                ImePreferences.KEY_HAPTIC_ENABLED -> {
+                    mainHandler.post {
+                        applyKeyboardHeight()
+                        applyBottomInsetPadding()
+                        rootView?.requestLayout()
+                        rootView?.invalidate()
+                        window?.window?.decorView?.requestLayout()
+                    }
+                }
+            }
+        }
+
     override fun onCreate() {
         super.onCreate()
         prefs = ImePreferences(this)
+        prefs.registerOnPreferenceChangeListener(preferenceChangeListener)
         engine = ZhuyinEngine(prefs.createUserFrequencyStore())
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         currentActionLabel = getString(R.string.action_newline)
@@ -152,7 +175,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val nightMask = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
         if (nightMask != lastNightModeMask) {
             lastNightModeMask = nightMask
-            dismissAllPopups()
+            resetAllKeyInteractions()
             setInputView(onCreateInputView())
         }
     }
@@ -165,7 +188,8 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         enterButtons.clear()
         bindViews(view)
-        setupEdgeToEdgeInsets(view)
+        configureImeWindow()
+        setupBottomInsetsGuard(view)
         setupAiToolbar(view)
         setupZhuyinKeys(view)
         buildSymbolsPanel(ctx)
@@ -179,11 +203,58 @@ class Zhuyin9GridImeService : InputMethodService() {
         return view
     }
 
-    private fun setupEdgeToEdgeInsets(view: View) {
-        ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->
-            val navBarInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars())
-            if (navBarInsets.bottom != systemNavBarBottomInsetPx) {
-                systemNavBarBottomInsetPx = navBarInsets.bottom
+    override fun onWindowShown() {
+        super.onWindowShown()
+        configureImeWindow()
+        applyKeyboardHeight()
+        applyBottomInsetPadding()
+        rootView?.let { ViewCompat.requestApplyInsets(it) }
+    }
+
+    override fun onWindowHidden() {
+        super.onWindowHidden()
+        resetAllKeyInteractions()
+    }
+
+    override fun onComputeInsets(outInsets: Insets) {
+        super.onComputeInsets(outInsets)
+        if (!isFullscreenMode) {
+            outInsets.contentTopInsets = outInsets.visibleTopInsets
+        }
+        outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+    }
+
+    /**
+     * Keeps the IME system bar (collapse chevron ⌄, gesture bar, globe 🌐) on HyperOS / Android 15
+     * cleanly separated below the keyboard with a matching opaque background color like Gboard.
+     */
+    private fun configureImeWindow() {
+        val win = window?.window ?: return
+        val ctx = themedContext ?: this
+        WindowCompat.setDecorFitsSystemWindows(win, true)
+        @Suppress("DEPRECATION")
+        win.navigationBarColor = ContextCompat.getColor(ctx, R.color.kb_background)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            win.isNavigationBarContrastEnforced = false
+        }
+        val isLightMode =
+            (ctx.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) !=
+                Configuration.UI_MODE_NIGHT_YES
+        WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightNavigationBars = isLightMode
+    }
+
+    /**
+     * OEM / Android 15 fallback guard: applies navigation bar bottom inset padding ONLY if
+     * the system decor/inputFrame did not already reserve that bottom space, preventing both
+     * HyperOS bottom-bar overlap and excessive double-padding.
+     */
+    private fun setupBottomInsetsGuard(view: View) {
+        ViewCompat.setOnApplyWindowInsetsListener(view) { v, windowInsets ->
+            val navBarBottom = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            val ancestorReservedBottom = computeAncestorBottomPadding(v)
+            val unreservedBottom = (navBarBottom - ancestorReservedBottom).coerceAtLeast(0)
+            if (unreservedBottom != systemNavBarBottomInsetPx) {
+                systemNavBarBottomInsetPx = unreservedBottom
                 applyBottomInsetPadding()
             }
             windowInsets
@@ -191,29 +262,43 @@ class Zhuyin9GridImeService : InputMethodService() {
         ViewCompat.requestApplyInsets(view)
     }
 
+    private fun computeAncestorBottomPadding(view: View): Int {
+        var total = 0
+        var parent = view.parent
+        while (parent is View) {
+            total += parent.paddingBottom
+            parent = parent.parent
+        }
+        return total
+    }
+
     private fun applyBottomInsetPadding() {
         val root = rootView ?: return
         val bottomPadding = dp(BASE_BOTTOM_PADDING_DP) +
             systemNavBarBottomInsetPx +
             dp(prefs.extraBottomPaddingDp)
-        root.setPadding(
-            root.paddingLeft,
-            root.paddingTop,
-            root.paddingRight,
-            bottomPadding
-        )
+        if (root.paddingBottom != bottomPadding) {
+            root.setPadding(
+                root.paddingLeft,
+                root.paddingTop,
+                root.paddingRight,
+                bottomPadding
+            )
+        }
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
-        dismissAllPopups()
+        resetAllKeyInteractions()
         cancelAiState()
         lastCommittedWord = null
+        configureImeWindow()
         applyKeyboardHeight()
         applyBottomInsetPadding()
         clearComposingState(updateConnection = false)
         adaptToEditorInfo(info)
         renderBars()
+        rootView?.let { ViewCompat.requestApplyInsets(it) }
     }
 
     private fun adaptToEditorInfo(info: EditorInfo?) {
@@ -285,15 +370,14 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
-        stopContinuousDelete()
-        dismissAllPopups()
+        resetAllKeyInteractions()
         cancelAiState()
         clearComposingState(updateConnection = false)
     }
 
     override fun onDestroy() {
-        stopContinuousDelete()
-        dismissAllPopups()
+        prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
+        resetAllKeyInteractions()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -531,6 +615,8 @@ class Zhuyin9GridImeService : InputMethodService() {
      * - Quick tap: fuzzy T9 digit input
      * - Directional flick (left / up / right / down): direct precise single-symbol input with live preview
      * - Long press: pops up symbol picker menu above the key
+     * All pressed states, runnables, and floating popups are centrally tracked and guaranteed
+     * to clear on ACTION_UP, ACTION_CANCEL, window hide, mode switch, and onFinishInputView.
      */
     @SuppressLint("ClickableViewAccessibility")
     private fun attachFlickAndLongPressKey(keyView: View, digit: Char) {
@@ -540,12 +626,12 @@ class Zhuyin9GridImeService : InputMethodService() {
         var flickTriggered = false
         var flickSymbol: Char? = null
         var longPressTriggered = false
-        var longPressRunnable: Runnable? = null
 
         keyView.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    dismissSymbolPopup()
+                    resetAllKeyInteractions()
+                    activePressedKeyView = v
                     v.isPressed = true
                     downX = event.x
                     downY = event.y
@@ -554,12 +640,14 @@ class Zhuyin9GridImeService : InputMethodService() {
                     longPressTriggered = false
 
                     val runnable = Runnable {
+                        activeLongPressRunnable = null
                         longPressTriggered = true
+                        clearPressedView(v)
                         dismissFlickPreviewPopup()
                         performKeyFeedback(v, isLongPress = true)
                         showSymbolPickerPopup(v, digit)
                     }
-                    longPressRunnable = runnable
+                    activeLongPressRunnable = runnable
                     mainHandler.postDelayed(runnable, LONG_PRESS_DELAY_MS)
                     true
                 }
@@ -571,8 +659,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     val distance = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
                     if (distance >= flickThresholdPx) {
-                        longPressRunnable?.let { mainHandler.removeCallbacks(it) }
-                        longPressRunnable = null
+                        cancelActiveLongPress()
 
                         val direction = if (abs(dx) >= abs(dy)) {
                             if (dx < 0f) ZhuyinLayout.FlickDirection.LEFT else ZhuyinLayout.FlickDirection.RIGHT
@@ -594,9 +681,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
-                    longPressRunnable?.let { mainHandler.removeCallbacks(it) }
-                    longPressRunnable = null
+                    cancelActiveLongPress()
+                    clearPressedView(v)
                     dismissFlickPreviewPopup()
 
                     if (!longPressTriggered) {
@@ -610,14 +696,19 @@ class Zhuyin9GridImeService : InputMethodService() {
                             v.performClick()
                         }
                     }
+                    flickTriggered = false
+                    flickSymbol = null
+                    longPressTriggered = false
                     true
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
-                    longPressRunnable?.let { mainHandler.removeCallbacks(it) }
-                    longPressRunnable = null
+                    cancelActiveLongPress()
+                    clearPressedView(v)
                     dismissFlickPreviewPopup()
+                    flickTriggered = false
+                    flickSymbol = null
+                    longPressTriggered = false
                     true
                 }
 
@@ -626,13 +717,37 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
+    private fun cancelActiveLongPress() {
+        activeLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeLongPressRunnable = null
+    }
+
+    private fun clearPressedView(view: View? = activePressedKeyView) {
+        view?.let {
+            it.isPressed = false
+            it.jumpDrawablesToCurrentState()
+        }
+        if (view == null || view == activePressedKeyView) {
+            activePressedKeyView = null
+        }
+    }
+
+    private fun resetAllKeyInteractions() {
+        cancelActiveLongPress()
+        clearPressedView()
+        stopContinuousDelete()
+        dismissAllPopups()
+    }
+
     private fun showFlickPreviewPopup(anchor: View, symbol: Char) {
+        if (!anchor.isAttachedToWindow) return
         val ctx = themedContext ?: this
         val existing = flickPreviewPopup
         if (existing != null && existing.isShowing) {
             (existing.contentView as? TextView)?.text = symbol.toString()
             return
         }
+        dismissFlickPreviewPopup()
 
         val bubble = TextView(ctx).apply {
             text = symbol.toString()
@@ -656,17 +771,20 @@ class Zhuyin9GridImeService : InputMethodService() {
             false
         ).apply {
             isTouchable = false
+            isFocusable = false
             elevation = dp(8).toFloat()
         }
 
         val xOffset = (anchor.width - bubble.measuredWidth) / 2
         val yOffset = -(anchor.height + bubble.measuredHeight + dp(10))
-        popup.showAsDropDown(anchor, xOffset, yOffset)
-        flickPreviewPopup = popup
+        runCatching {
+            popup.showAsDropDown(anchor, xOffset, yOffset)
+            flickPreviewPopup = popup
+        }
     }
 
     private fun dismissFlickPreviewPopup() {
-        flickPreviewPopup?.dismiss()
+        runCatching { flickPreviewPopup?.dismiss() }
         flickPreviewPopup = null
     }
 
@@ -684,8 +802,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         panel.removeAllViews()
         symbolRows.clear()
 
-        // Page 0 covers digits + all Taiwan full-width & half-width punctuations:
-        // 「」『』（）？！、…～@#%&-+*/=
         val page0Rows = listOf(
             listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
             listOf("「", "」", "『", "』", "（", "）", "？", "！", "、", "…"),
@@ -1015,7 +1131,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun switchMode(mode: KeyboardMode) {
         currentMode = mode
-        dismissAllPopups()
+        resetAllKeyInteractions()
         panelZhuyin?.visibility = if (mode == KeyboardMode.ZHUYIN) View.VISIBLE else View.GONE
         panelSymbols?.visibility = if (mode == KeyboardMode.SYMBOLS) View.VISIBLE else View.GONE
         panelAbc?.visibility = if (mode == KeyboardMode.ABC) View.VISIBLE else View.GONE
@@ -1103,6 +1219,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         view.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    resetAllKeyInteractions()
+                    activePressedKeyView = v
                     v.isPressed = true
                     performKeyFeedback(v, false)
                     handleBackspaceStep()
@@ -1111,14 +1229,14 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
 
                 MotionEvent.ACTION_UP -> {
-                    v.isPressed = false
+                    clearPressedView(v)
                     stopContinuousDelete()
                     v.performClick()
                     true
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    v.isPressed = false
+                    clearPressedView(v)
                     stopContinuousDelete()
                     true
                 }
@@ -1169,6 +1287,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun showSymbolPickerPopup(anchor: View, digit: Char) {
+        if (!anchor.isAttachedToWindow) return
         val symbols = ZhuyinLayout.KEY_TO_SYMBOLS[digit] ?: return
         val ctx = themedContext ?: this
         dismissSymbolPopup()
@@ -1213,12 +1332,14 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val xOffset = (anchor.width - popupRoot.measuredWidth) / 2
         val yOffset = -(anchor.height + popupRoot.measuredHeight + dp(8))
-        popup.showAsDropDown(anchor, xOffset, yOffset)
-        symbolPopup = popup
+        runCatching {
+            popup.showAsDropDown(anchor, xOffset, yOffset)
+            symbolPopup = popup
+        }
     }
 
     private fun dismissSymbolPopup() {
-        symbolPopup?.dismiss()
+        runCatching { symbolPopup?.dismiss() }
         symbolPopup = null
     }
 
@@ -1351,7 +1472,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         readingsBox.removeAllViews()
         candidatesBox.removeAllViews()
 
-        // Priority 1: Show on-demand AI state/preview in candidate bar when active
         if (aiUiState !is AiUiState.Idle && inputTokens.isEmpty()) {
             renderAiStatusAndPreview(ctx, readingsBox, candidatesBox)
             scrollReadings?.scrollTo(0, 0)
@@ -1544,7 +1664,6 @@ class Zhuyin9GridImeService : InputMethodService() {
             AiUiState.Idle -> Unit
         }
 
-        // Always provide a quick dismiss button
         val dismissChip = createActionBannerChip(ctx, "✕ 關閉", isPrimary = false)
         dismissChip.setOnClickListener { v ->
             performKeyFeedback(v, false)

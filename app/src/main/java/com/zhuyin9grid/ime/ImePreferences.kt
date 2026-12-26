@@ -110,13 +110,25 @@ class ImePreferences(context: Context) {
         }
     }
 
+    fun registerOnPreferenceChangeListener(
+        listener: SharedPreferences.OnSharedPreferenceChangeListener
+    ) {
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+    }
+
+    fun unregisterOnPreferenceChangeListener(
+        listener: SharedPreferences.OnSharedPreferenceChangeListener
+    ) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener)
+    }
+
     companion object {
         const val MAX_EXTRA_BOTTOM_PADDING_DP = 32
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val USER_FREQ_PREFS_NAME = "zhuyin9grid_user_freq"
-        private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
-        private const val KEY_HEIGHT_MODE = "keyboard_height_mode"
-        private const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"
+        const val KEY_HAPTIC_ENABLED = "haptic_enabled"
+        const val KEY_HEIGHT_MODE = "keyboard_height_mode"
+        const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"
         private const val KEY_AI_PROVIDER = "ai_provider"
         private const val KEY_AI_API_KEY = "ai_api_key"
         private const val KEY_AI_MODEL = "ai_model"
