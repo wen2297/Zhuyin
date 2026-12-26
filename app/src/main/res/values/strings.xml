@@ -5,7 +5,7 @@
     <string name="subtype_zhuyin_9grid">繁體中文（九宮格注音）</string>
 
     <string name="main_title">九宮格注音輸入法</string>
-    <string name="main_subtitle">Gboard 風格 4×5 精簡排版 · Material You 主題 · Viterbi 連打 · 按需 AI</string>
+    <string name="main_subtitle">100% 純離線 · Material You 主題 · Viterbi 低撞音連打 · 表情顏文字</string>
 
     <string name="section_setup">快速啟用步驟</string>
     <string name="step1_enable_ime">步驟 1：前往系統設定啟用輸入法</string>
@@ -14,49 +14,30 @@
     <string name="ime_status_disabled">狀態：尚未在系統設定中啟用</string>
 
     <string name="section_theme">鍵盤主題與 Material You（即時切換）</string>
-    <string name="theme_summary">支援 Android 12+ 跟隨桌布動態取色，切換後下方鍵盤與系統底欄立即同步變色。</string>
+    <string name="theme_summary">支援跟隨桌布動態取色，切換後下方鍵盤與底部系統圖示對比立即同步。</string>
 
     <string name="section_layout_preset">九宮格分組（即時切換生效）</string>
-    <string name="layout_preset_summary">預設採標準 4×5 九宮格，亦可自由切換 4 套低撞音聲韻混編方案，背景自動重建索引。</string>
+    <string name="layout_preset_summary">預設採標準 4×5 九宮格，亦可切換 4 套聲韻混編低撞音方案，背景自動重建索引。</string>
 
     <string name="section_input_behavior">排版與輸入行為</string>
     <string name="pref_keycap_style">鍵帽字體排版</string>
     <string name="keycap_style_grid">2×2 雙行</string>
     <string name="keycap_style_single">單行寬鬆</string>
+    <string name="pref_five_tone_title">五聲常駐橫列</string>
+    <string name="pref_five_tone_summary">於候選列下方常駐「ˉ一 ˊ二 ˇ三 ˋ四 ˙輕」快捷列，關閉可保持極簡 4 排高度</string>
     <string name="pref_auto_segment_title">自動切字連打</string>
     <string name="pref_auto_segment_summary">開啟時連續多字自動以 Viterbi 斷詞；關閉時由聲調鍵或空白鍵手動斷音</string>
 
     <string name="section_preferences">鍵盤手感與尺寸</string>
-    <string name="pref_haptic_title">按鍵觸覺震動回饋</string>
-    <string name="pref_haptic_summary">點擊、滑動與長按按鍵時提供輕微震動回饋</string>
+    <string name="pref_haptic_title">線性馬達按鍵觸感</string>
+    <string name="pref_haptic_summary">於手指按下當下即時觸發系統清脆鍵盤觸覺回饋</string>
     <string name="pref_keyboard_height">鍵盤高度調整</string>
     <string name="height_compact">精巧</string>
     <string name="height_normal">標準</string>
     <string name="height_tall">加高</string>
     <string name="pref_bottom_inset_title">全面屏額外底距微調</string>
-    <string name="pref_bottom_inset_summary">在系統手勢列高度之上再增加額外底距，避免誤觸手勢條</string>
+    <string name="pref_bottom_inset_summary">在系統手勢列與底部導覽欄避讓之外再增加額外底距</string>
     <string name="bottom_inset_value_format">+%1$d dp</string>
-
-    <string name="section_ai_settings">✨ 按需 AI 工具列設定</string>
-    <string name="ai_settings_summary">僅於主動點擊鍵盤左上「✨」圖示時連網，平常打字零連網、零延遲。金鑰僅存於本機私有儲存空間。</string>
-    <string name="ai_provider_gemini">Gemini REST</string>
-    <string name="ai_provider_openai">OpenAI 相容</string>
-    <string name="ai_hint_api_key">API Key（本機私有儲存）</string>
-    <string name="ai_hint_model">模型名稱（例：gemini-2.5-flash-lite）</string>
-    <string name="ai_hint_endpoint">OpenAI 相容 Endpoint URL</string>
-    <string name="btn_ai_test_connection">測試連線</string>
-    <string name="ai_test_idle">尚未測試連線</string>
-    <string name="ai_test_running">連線測試中…</string>
-    <string name="ai_test_success">連線成功！模型回應：%1$s</string>
-    <string name="ai_test_failed">連線失敗：%1$s</string>
-
-    <string name="ai_action_proofread">整句校正</string>
-    <string name="ai_action_polish">語氣潤飾</string>
-    <string name="ai_action_zh_to_en">中翻英</string>
-    <string name="ai_action_en_to_zh">英翻中</string>
-    <string name="ai_missing_key_prompt">請先於設定頁填入 AI API Key（點擊前往設定）</string>
-    <string name="ai_no_text_prompt">目前輸入框無可處理的文字</string>
-    <string name="ai_loading_prompt">✨ %1$s 處理中…</string>
 
     <string name="test_input_hint">試打看看…（切換主題、排版或分組，鍵盤即時更新）</string>
     <string name="btn_clear_test">清除</string>
@@ -76,9 +57,16 @@
     <string name="key_mode_zhuyin">注音</string>
     <string name="key_mode_num_q">\?123</string>
     <string name="key_mode_abc">ABC</string>
+
+    <string name="tab_emoji">😀 表情</string>
+    <string name="tab_kaomoji">顏文字</string>
+    <string name="tab_rich_symbols">符號</string>
+    <string name="emoji_section_recent">最近使用</string>
+    <string name="emoji_section_all">全部表情</string>
+
     <string name="cd_backspace">刪除</string>
     <string name="cd_shift">大小寫切換</string>
-    <string name="cd_ai_toolbar">AI 工具列</string>
+    <string name="cd_emoji_panel">表情、顏文字與符號</string>
     <string name="cd_settings">輸入法設定</string>
     <string name="cd_hide_keyboard">收起鍵盤</string>
     <string name="cd_expand_candidates">展開候選字</string>

@@ -39,6 +39,10 @@ class ImePreferences(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_KEYCAP_STYLE, value.prefValue).apply()
 
+    var showFiveToneBar: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_FIVE_TONE_BAR, false)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_FIVE_TONE_BAR, value).apply()
+
     var autoSegment: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SEGMENT, value).apply()
@@ -59,37 +63,21 @@ class ImePreferences(context: Context) {
             .putInt(KEY_EXTRA_BOTTOM_PADDING_DP, value.coerceIn(0, MAX_EXTRA_BOTTOM_PADDING_DP))
             .apply()
 
-    var aiProvider: AiProvider
-        get() = AiProvider.fromPrefValue(prefs.getString(KEY_AI_PROVIDER, AiProvider.GEMINI.prefValue))
-        set(value) = prefs.edit().putString(KEY_AI_PROVIDER, value.prefValue).apply()
+    fun getRecentEmojis(): List<String> {
+        val raw = prefs.getString(KEY_RECENT_EMOJIS, "") ?: ""
+        if (raw.isEmpty()) return emptyList()
+        return raw.split('\u001F').filter { it.isNotEmpty() }
+    }
 
-    var aiApiKey: String
-        get() = prefs.getString(KEY_AI_API_KEY, "") ?: ""
-        set(value) = prefs.edit().putString(KEY_AI_API_KEY, value.trim()).apply()
-
-    var aiModel: String
-        get() = prefs.getString(KEY_AI_MODEL, AiAssistantClient.DEFAULT_GEMINI_MODEL)
-            ?: AiAssistantClient.DEFAULT_GEMINI_MODEL
-        set(value) = prefs.edit()
-            .putString(KEY_AI_MODEL, value.trim().ifEmpty { AiAssistantClient.DEFAULT_GEMINI_MODEL })
-            .apply()
-
-    var aiOpenAiEndpoint: String
-        get() = prefs.getString(KEY_AI_OPENAI_ENDPOINT, AiAssistantClient.DEFAULT_OPENAI_ENDPOINT)
-            ?: AiAssistantClient.DEFAULT_OPENAI_ENDPOINT
-        set(value) = prefs.edit()
-            .putString(
-                KEY_AI_OPENAI_ENDPOINT,
-                value.trim().ifEmpty { AiAssistantClient.DEFAULT_OPENAI_ENDPOINT }
-            )
-            .apply()
-
-    fun getAiConfig(): AiConfig = AiConfig(
-        provider = aiProvider,
-        apiKey = aiApiKey,
-        model = aiModel,
-        openAiEndpoint = aiOpenAiEndpoint
-    )
+    fun recordRecentEmoji(emoji: String) {
+        val current = getRecentEmojis().toMutableList()
+        current.remove(emoji)
+        current.add(0, emoji)
+        if (current.size > MAX_RECENT_EMOJIS) {
+            current.subList(MAX_RECENT_EMOJIS, current.size).clear()
+        }
+        prefs.edit().putString(KEY_RECENT_EMOJIS, current.joinToString("\u001F")).apply()
+    }
 
     fun createUserFrequencyStore(): UserFrequencyStore = object : UserFrequencyStore {
         private val unigramCache = HashMap<String, Int>()
@@ -146,18 +134,17 @@ class ImePreferences(context: Context) {
 
     companion object {
         const val MAX_EXTRA_BOTTOM_PADDING_DP = 32
+        private const val MAX_RECENT_EMOJIS = 14
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val USER_FREQ_PREFS_NAME = "zhuyin9grid_user_freq"
         const val KEY_LAYOUT_PRESET = "zhuyin_layout_preset"
         const val KEY_THEME_PRESET = "keyboard_theme_preset"
         const val KEY_KEYCAP_STYLE = "keyboard_keycap_style"
+        const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"
-        private const val KEY_AI_PROVIDER = "ai_provider"
-        private const val KEY_AI_API_KEY = "ai_api_key"
-        private const val KEY_AI_MODEL = "ai_model"
-        private const val KEY_AI_OPENAI_ENDPOINT = "ai_openai_endpoint"
+        private const val KEY_RECENT_EMOJIS = "recent_emojis"
     }
 }
