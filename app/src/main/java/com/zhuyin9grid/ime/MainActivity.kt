@@ -10,6 +10,7 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
 
 class MainActivity : AppCompatActivity() {
@@ -28,6 +29,8 @@ class MainActivity : AppCompatActivity() {
         val btnSwitchIme = findViewById<MaterialButton>(R.id.btn_switch_ime)
         val switchHaptic = findViewById<MaterialSwitch>(R.id.switch_haptic)
         val toggleHeight = findViewById<MaterialButtonToggleGroup>(R.id.toggle_keyboard_height)
+        val sliderBottomInset = findViewById<Slider>(R.id.slider_bottom_inset)
+        val tvBottomInsetValue = findViewById<TextView>(R.id.tv_bottom_inset_value)
         val etTestInput = findViewById<TextInputEditText>(R.id.et_test_input)
         val btnClearTest = findViewById<MaterialButton>(R.id.btn_clear_test)
 
@@ -58,6 +61,15 @@ class MainActivity : AppCompatActivity() {
                 R.id.btn_height_tall -> KeyboardHeightMode.TALL
                 else -> KeyboardHeightMode.NORMAL
             }
+        }
+
+        val initialExtraDp = (prefs.extraBottomPaddingDp / 4) * 4
+        sliderBottomInset.value = initialExtraDp.toFloat()
+        tvBottomInsetValue.text = getString(R.string.bottom_inset_value_format, initialExtraDp)
+        sliderBottomInset.addOnChangeListener { _, value, _ ->
+            val dpVal = value.toInt()
+            prefs.extraBottomPaddingDp = dpVal
+            tvBottomInsetValue.text = getString(R.string.bottom_inset_value_format, dpVal)
         }
 
         btnClearTest.setOnClickListener {

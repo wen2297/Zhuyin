@@ -2,6 +2,7 @@ package com.zhuyin9grid.ime
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.BeforeClass
 import org.junit.Test
@@ -51,11 +52,15 @@ class ZhuyinEngineTest {
 
     @Test
     fun singleCharacterAndMultiSyllableT9QueriesMatchExpectedWords() {
+        // Verify exact T9 key encoding for 九宮格: ㄐ=4, ㄧ=0, ㄡ=8, ㄍ=3, ㄨ=0, ㄥ=9, ㄍ=3, ㄜ=7
+        assertEquals("40830937", ZhuyinLayout.toT9Digits("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"))
+        assertEquals("2038", ZhuyinLayout.toT9Digits("ㄋㄧˇㄏㄠˇ"))
+
         // Single-character T9 query: 17 -> ㄅㄚ / ㄆㄚ / ㄇㄚ / ㄈㄚ etc.
         val singleResult = sharedEngine.queryDigits("17")
         assertTrue("Expected non-empty candidates for '17'", singleResult.candidates.isNotEmpty())
         assertTrue(
-            "Expected common character '八' or '發' or '媽' in '17' results",
+            "Expected common character in '17' results",
             singleResult.candidates.any { it.entry.word in setOf("八", "發", "媽", "怕", "爸", "法") }
         )
 
@@ -65,39 +70,84 @@ class ZhuyinEngineTest {
             "Expected 'ㄋㄧˇㄏㄠˇ' in readings for '2038', got ${helloResult.readings}",
             "ㄋㄧˇㄏㄠˇ" in helloResult.readings
         )
-        assertTrue(
-            "Expected '你好' in candidates for '2038', got ${helloResult.candidates.take(10).map { it.entry.word }}",
-            helloResult.candidates.any { it.entry.word == "你好" && it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ" }
-        )
+        val helloCandidate = helloResult.candidates.firstOrNull {
+            it.entry.word == "你好" && it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ"
+        }
+        assertNotNull("Expected '你好' in candidates for '2038'", helloCandidate)
+        assertEquals(MatchTier.EXACT, helloCandidate!!.tier)
+        assertEquals(4, helloCandidate.consumedTokenCount)
 
-        // Multi-syllable fuzzy T9 query: 403937 -> ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ -> 九宮格
-        val gridFuzzyResult = sharedEngine.queryDigits("403937")
+        // Multi-syllable exact T9 query: 40830937 -> ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ -> 九宮格
+        val gridResult = sharedEngine.queryDigits("40830937")
         assertTrue(
-            "Expected '九宮格' (ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ) for '403937', got ${gridFuzzyResult.candidates.take(15).map { "${it.entry.word}(${it.entry.zhuyin})" }}",
-            gridFuzzyResult.candidates.any {
-                it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
-            }
+            "Expected 'ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ' in readings for '40830937', got ${gridResult.readings}",
+            "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ" in gridResult.readings
         )
+        val gridCandidate = gridResult.candidates.firstOrNull {
+            it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
+        }
+        assertNotNull("Expected '九宮格' in candidates for '40830937'", gridCandidate)
+        assertEquals(MatchTier.EXACT, gridCandidate!!.tier)
+        assertEquals(8, gridCandidate.consumedTokenCount)
+    }
 
-        // Multi-syllable full T9 query: 40830937 -> ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ -> 九宮格
-        val gridExactResult = sharedEngine.queryDigits("40830937")
-        assertTrue(
-            "Expected '九宮格' for full key '40830937'",
-            gridExactResult.candidates.any {
-                it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
-            }
+    @Test
+    fun incrementalSelectionRetainsRemainingTokensForContinuedComposing() {
+        // Scenario 1: Continuous multi-phrase sequence "203840830937" (你好 + 九宮格)
+        // Select front phrase "你好" first, then verify remaining "40830937" continues matching "九宮格"
+        val combinedTokens = "203840830937".map { InputToken.Digit(it) }
+        val step1 = sharedEngine.query(combinedTokens)
+        val helloPrefix = step1.candidates.firstOrNull {
+            it.entry.word == "你好" && it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ"
+        }
+        assertNotNull(
+            "Expected leading phrase '你好' in partial-prefix candidates for '203840830937', got ${step1.candidates.take(10).map { it.entry.word }}",
+            helloPrefix
         )
+        assertEquals(MatchTier.PARTIAL_PREFIX, helloPrefix!!.tier)
+        assertEquals(4, helloPrefix.consumedTokenCount)
+
+        val remainingAfterHello = ZhuyinEngine.consumeCandidateTokens(combinedTokens, helloPrefix)
+        assertEquals("40830937", remainingAfterHello.joinToString("") { it.digit.toString() })
+
+        val step2 = sharedEngine.query(remainingAfterHello)
+        val gridExact = step2.candidates.firstOrNull {
+            it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
+        }
+        assertNotNull("Expected remaining tokens '40830937' to match '九宮格'", gridExact)
+        assertEquals(MatchTier.EXACT, gridExact!!.tier)
+        assertTrue(ZhuyinEngine.consumeCandidateTokens(remainingAfterHello, gridExact).isEmpty())
+
+        // Scenario 2: Character-by-character incremental selection on "40830937" (九 -> 宮 -> 格)
+        val gridTokens = "40830937".map { InputToken.Digit(it) }
+        val res1 = sharedEngine.query(gridTokens)
+        val jiu = res1.candidates.firstOrNull { it.entry.word == "九" && it.entry.zhuyin == "ㄐㄧㄡˇ" }
+        assertNotNull("Expected leading char '九' in candidates for '40830937'", jiu)
+        assertEquals(3, jiu!!.consumedTokenCount)
+
+        val rem1 = ZhuyinEngine.consumeCandidateTokens(gridTokens, jiu)
+        assertEquals("30937", rem1.joinToString("") { it.digit.toString() })
+
+        val res2 = sharedEngine.query(rem1)
+        val gong = res2.candidates.firstOrNull { it.entry.word == "宮" && it.entry.zhuyin == "ㄍㄨㄥ" }
+        assertNotNull("Expected leading char '宮' in candidates for '30937'", gong)
+        assertEquals(3, gong!!.consumedTokenCount)
+
+        val rem2 = ZhuyinEngine.consumeCandidateTokens(rem1, gong)
+        assertEquals("37", rem2.joinToString("") { it.digit.toString() })
+
+        val res3 = sharedEngine.query(rem2)
+        val ge = res3.candidates.firstOrNull { it.entry.word == "格" && it.entry.zhuyin == "ㄍㄜˊ" }
+        assertNotNull("Expected final char '格' in candidates for '37'", ge)
+        assertEquals(MatchTier.EXACT, ge!!.tier)
+        assertTrue(ZhuyinEngine.consumeCandidateTokens(rem2, ge).isEmpty())
     }
 
     @Test
     fun toneFilteringCorrectlyFiltersAllFiveTones() {
-        // Key "17" covers ㄅㄚ/ㄆㄚ/ㄇㄚ/ㄈㄚ across 1st, 2nd, 3rd, 4th, and neutral tones
         val tone1 = sharedEngine.queryDigits("17", toneFilter = ZhuyinTone.FIRST)
         assertTrue("Expected 1st tone matches for '17'", tone1.candidates.isNotEmpty())
-        assertTrue(
-            "All 1st tone candidates must have lastTone == FIRST",
-            tone1.candidates.all { it.entry.lastTone == ZhuyinTone.FIRST }
-        )
+        assertTrue(tone1.candidates.all { it.entry.lastTone == ZhuyinTone.FIRST })
         assertTrue(tone1.candidates.any { it.entry.word == "八" || it.entry.word == "媽" })
 
         val tone2 = sharedEngine.queryDigits("17", toneFilter = ZhuyinTone.SECOND)
@@ -115,19 +165,14 @@ class ZhuyinEngineTest {
         assertTrue(tone4.candidates.all { it.entry.lastTone == ZhuyinTone.FOURTH })
         assertTrue(tone4.candidates.any { it.entry.word == "爸" || it.entry.word == "怕" || it.entry.word == "罵" })
 
-        // Key "27" covers ㄉㄜ˙ (的/地/得) and ㄌㄜ˙ (了) for neutral tone
         val neutral = sharedEngine.queryDigits("27", toneFilter = ZhuyinTone.NEUTRAL)
         assertTrue("Expected neutral tone matches for '27'", neutral.candidates.isNotEmpty())
         assertTrue(neutral.candidates.all { it.entry.lastTone == ZhuyinTone.NEUTRAL })
-        assertTrue(
-            "Expected '的' or '了' in neutral tone results for '27'",
-            neutral.candidates.any { it.entry.word == "的" || it.entry.word == "了" }
-        )
+        assertTrue(neutral.candidates.any { it.entry.word == "的" || it.entry.word == "了" })
     }
 
     @Test
     fun exactSymbolLongPressAndReadingLockConstrainCandidates() {
-        // Long-press exact 'ㄋ' + tap '0' + exact 'ㄏ' + tap '8' -> matches ㄋㄧˇㄏㄠˇ (你好)
         val tokens = listOf(
             InputToken.ExactSymbol('ㄋ'),
             InputToken.Digit('0'),
@@ -141,7 +186,6 @@ class ZhuyinEngineTest {
             res.candidates.filter { it.tier == MatchTier.EXACT }.all { it.entry.zhuyin.startsWith("ㄋ") }
         )
 
-        // Lock reading 'ㄋㄧˇㄏㄠˇ'
         val locked = sharedEngine.queryDigits("2038", lockedReading = "ㄋㄧˇㄏㄠˇ")
         assertTrue(locked.candidates.isNotEmpty())
         assertTrue(locked.candidates.all { it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ" })

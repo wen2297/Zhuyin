@@ -120,15 +120,17 @@ data class DictEntry(
 
 enum class MatchTier(val priority: Int) {
     EXACT(0),
-    SYLLABLE_FUZZY(1),
+    PARTIAL_PREFIX(1),
     PREFIX(2),
-    INITIALS(3)
+    INITIALS(3),
+    SYLLABLE_FUZZY(4)
 }
 
 data class Candidate(
     val entry: DictEntry,
     val tier: MatchTier,
-    val score: Long
+    val score: Long,
+    val consumedTokenCount: Int
 )
 
 data class QueryResult(
@@ -163,10 +165,12 @@ class InMemoryUserFrequencyStore : UserFrequencyStore {
 }
 
 /**
- * Core 9-grid Zhuyin lookup engine supporting exact T9 matching,
- * prefix completion, syllable-aligned fuzzy T9 matching, tone filtering,
- * exact symbol constraints (from long-press selection), reading locking,
- * and persistent user-frequency boosting.
+ * Core 9-grid Zhuyin lookup engine supporting:
+ * - Exact T9 full-key lookup (e.g. 2038 -> 你好, 40830937 -> 九宮格)
+ * - Incremental / partial-prefix selection (selecting a leading phrase/char retains remaining tokens)
+ * - Prefix completion & initials shorthand (簡拼)
+ * - Syllable-aligned fuzzy T9 matching
+ * - Five-tone filtering, exact long-press symbol constraints, reading locking, and user-frequency memory
  */
 class ZhuyinEngine(
     private val userFreqStore: UserFrequencyStore = InMemoryUserFrequencyStore()
@@ -321,52 +325,56 @@ class ZhuyinEngine(
         }
         val hasExactSymbolConstraint = tokens.any { it is InputToken.ExactSymbol }
 
-        val bestByWordAndReading = LinkedHashMap<String, Candidate>(128)
+        val bestByWordAndReading = LinkedHashMap<String, Candidate>(160)
 
-        fun consider(entry: DictEntry, tier: MatchTier) {
+        fun consider(entry: DictEntry, tier: MatchTier, consumedCount: Int) {
             val score = computeScore(entry, tier, tokens.size)
             val key = "${entry.word}\t${entry.zhuyin}"
             val existing = bestByWordAndReading[key]
             if (existing == null ||
                 tier.priority < existing.tier.priority ||
-                (tier.priority == existing.tier.priority && score > existing.score)
+                (tier.priority == existing.tier.priority && consumedCount > existing.consumedTokenCount) ||
+                (tier.priority == existing.tier.priority &&
+                    consumedCount == existing.consumedTokenCount &&
+                    score > existing.score)
             ) {
-                bestByWordAndReading[key] = Candidate(entry, tier, score)
+                bestByWordAndReading[key] = Candidate(entry, tier, score, consumedCount)
             }
         }
 
-        // 1. Exact T9 key match
+        // 1. Exact T9 key match (consumes all tokens)
         val exactMatches = exactT9Index[digitString]
         if (exactMatches != null) {
             for (entry in exactMatches) {
-                if (!hasExactSymbolConstraint || matchesTokensExact(entry, tokens)) {
-                    consider(entry, MatchTier.EXACT)
+                if (!hasExactSymbolConstraint || matchesTokensRange(entry, tokens, tokens.size)) {
+                    consider(entry, MatchTier.EXACT, tokens.size)
                 }
             }
         }
 
-        // 2. Syllable-aligned fuzzy T9 match (supports abbreviated multi-syllable T9 typing,
-        //    e.g., 403937 matching ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ [408 + 309 + 37])
-        if (tokens.size >= 3) {
-            val firstIdx = digitString[0] - '0'
-            if (firstIdx in 0..9) {
-                var fuzzyAdded = 0
-                for (entry in multiSyllableByFirstDigit[firstIdx]) {
-                    if (entry.t9Key.length <= tokens.size) continue
-                    if (entry.syllables.size > tokens.size) continue
-                    if (matchesTokensSyllableFuzzy(entry, tokens)) {
-                        consider(entry, MatchTier.SYLLABLE_FUZZY)
-                        fuzzyAdded++
-                        if (fuzzyAdded >= 60) break
+        // 2. Partial-prefix exact matches for incremental selection (逐步選字):
+        //    Match leading sub-sequences (longest first) so selecting a front phrase/character
+        //    retains the remaining tokens in the composing buffer.
+        if (tokens.size >= 2) {
+            for (prefixLen in (tokens.size - 1) downTo 1) {
+                val subKey = digitString.substring(0, prefixLen)
+                val subMatches = exactT9Index[subKey] ?: continue
+                var addedForLen = 0
+                for (entry in subMatches) {
+                    if (toneFilter != ZhuyinTone.ANY && entry.lastTone != toneFilter) continue
+                    if (!hasExactSymbolConstraint || matchesTokensRange(entry, tokens, prefixLen)) {
+                        consider(entry, MatchTier.PARTIAL_PREFIX, prefixLen)
+                        addedForLen++
+                        if (addedForLen >= 24) break
                     }
                 }
             }
         }
 
-        // 3. Prefix T9 key match (sorted binary search)
+        // 3. Prefix T9 key completion (longer dictionary entries starting with current tokens)
         val prefixStart = lowerBound(sortedT9Keys, digitString)
         var prefixEntriesAdded = 0
-        val maxPrefixCandidates = if (exactMatches.isNullOrEmpty()) 100 else 50
+        val maxPrefixCandidates = if (exactMatches.isNullOrEmpty()) 80 else 40
         var idx = prefixStart
         while (idx < sortedT9Keys.size && prefixEntriesAdded < maxPrefixCandidates) {
             val key = sortedT9Keys[idx]
@@ -377,7 +385,7 @@ class ZhuyinEngine(
                     var perKey = 0
                     for (entry in list) {
                         if (!hasExactSymbolConstraint || matchesTokensPrefix(entry, tokens)) {
-                            consider(entry, MatchTier.PREFIX)
+                            consider(entry, MatchTier.PREFIX, tokens.size)
                             prefixEntriesAdded++
                             perKey++
                             if (perKey >= 6 || prefixEntriesAdded >= maxPrefixCandidates) break
@@ -395,9 +403,26 @@ class ZhuyinEngine(
                 var added = 0
                 for (entry in initMatches) {
                     if (entry.t9Key.length > tokens.size && matchesInitials(entry, tokens)) {
-                        consider(entry, MatchTier.INITIALS)
+                        consider(entry, MatchTier.INITIALS, tokens.size)
                         added++
                         if (added >= 30) break
+                    }
+                }
+            }
+        }
+
+        // 5. Syllable-aligned fuzzy T9 fallback (for abbreviated multi-syllable input)
+        if (tokens.size >= 3) {
+            val firstIdx = digitString[0] - '0'
+            if (firstIdx in 0..9) {
+                var fuzzyAdded = 0
+                for (entry in multiSyllableByFirstDigit[firstIdx]) {
+                    if (entry.t9Key.length <= tokens.size) continue
+                    if (entry.syllables.size > tokens.size) continue
+                    if (matchesTokensSyllableFuzzy(entry, tokens)) {
+                        consider(entry, MatchTier.SYLLABLE_FUZZY, tokens.size)
+                        fuzzyAdded++
+                        if (fuzzyAdded >= 40) break
                     }
                 }
             }
@@ -431,7 +456,7 @@ class ZhuyinEngine(
             sortedAll
         }
 
-        // Deduplicate displayed words while preserving highest-ranked reading
+        // Deduplicate displayed words while preserving highest-ranked candidate
         val dedupedWords = ArrayList<Candidate>(minOf(finalCandidates.size, maxResults))
         val seenWords = HashSet<String>(maxResults)
         for (cand in finalCandidates) {
@@ -460,9 +485,9 @@ class ZhuyinEngine(
         return entry.baseFreq.toLong() + boostBonus + phraseBonus - lengthPenalty
     }
 
-    private fun matchesTokensExact(entry: DictEntry, tokens: List<InputToken>): Boolean {
-        if (entry.phoneticOnly.length != tokens.size) return false
-        for (i in tokens.indices) {
+    private fun matchesTokensRange(entry: DictEntry, tokens: List<InputToken>, count: Int): Boolean {
+        if (entry.phoneticOnly.length != count) return false
+        for (i in 0 until count) {
             if (!tokens[i].matchesSymbol(entry.phoneticOnly[i])) return false
         }
         return true
@@ -484,17 +509,10 @@ class ZhuyinEngine(
         return true
     }
 
-    /**
-     * Checks if [tokens] aligns with every syllable of [entry] in order, where each syllable
-     * consumes 1..syllable.phonetic.length tokens, always matching the syllable's first symbol
-     * and any subsequent symbols as an ordered subsequence within that syllable.
-     */
     private fun matchesTokensSyllableFuzzy(entry: DictEntry, tokens: List<InputToken>): Boolean {
         val syllables = entry.syllables
         val nSyl = syllables.size
         val nTok = tokens.size
-
-        // Quick feasibility check
         if (nTok < nSyl || nTok > entry.phoneticOnly.length) return false
 
         fun dfs(sylIdx: Int, tokIdx: Int): Boolean {
@@ -504,7 +522,6 @@ class ZhuyinEngine(
             if (remainingToks < remainingSyls) return false
 
             val phonetic = syllables[sylIdx].phonetic
-            // First symbol of each syllable must match tokens[tokIdx]
             if (!tokens[tokIdx].matchesSymbol(phonetic[0])) return false
 
             val maxConsume = minOf(phonetic.length, remainingToks - (remainingSyls - 1))
@@ -535,11 +552,27 @@ class ZhuyinEngine(
         private val CANDIDATE_COMPARATOR = Comparator<Candidate> { a, b ->
             val tierDiff = a.tier.priority.compareTo(b.tier.priority)
             if (tierDiff != 0) return@Comparator tierDiff
+            if (a.tier == MatchTier.PARTIAL_PREFIX) {
+                val consumedDiff = b.consumedTokenCount.compareTo(a.consumedTokenCount)
+                if (consumedDiff != 0) return@Comparator consumedDiff
+            }
             val scoreDiff = b.score.compareTo(a.score)
             if (scoreDiff != 0) return@Comparator scoreDiff
             val lenDiff = a.entry.word.length.compareTo(b.entry.word.length)
             if (lenDiff != 0) return@Comparator lenDiff
             a.entry.word.compareTo(b.entry.word)
+        }
+
+        fun consumeCandidateTokens(
+            tokens: List<InputToken>,
+            candidate: Candidate
+        ): List<InputToken> {
+            val consume = candidate.consumedTokenCount.coerceIn(0, tokens.size)
+            return if (consume >= tokens.size) {
+                emptyList()
+            } else {
+                tokens.subList(consume, tokens.size).toList()
+            }
         }
 
         private fun userFreqKey(word: String, zhuyin: String): String = "$word|$zhuyin"
@@ -558,11 +591,6 @@ class ZhuyinEngine(
             return low
         }
 
-        /**
-         * Splits a contiguous Zhuyin string (e.g. "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ") into [expectedCount]
-         * individual [ZhuyinSyllable]s following Mandarin Zhuyin phonology order
-         * (Initial -> Medial -> Rime -> optional Tone).
-         */
         fun splitSyllables(zhuyin: String, expectedCount: Int): List<ZhuyinSyllable>? {
             if (zhuyin.isEmpty() || expectedCount <= 0) return null
             for (ch in zhuyin) {
@@ -575,7 +603,6 @@ class ZhuyinEngine(
                 if (remaining == 0) return pos == zhuyin.length
                 if (pos >= zhuyin.length) return false
 
-                // Try longest valid syllable first (greedy phonology preference)
                 var maxPhoneticEnd = pos
                 var lastRank = -1
                 while (maxPhoneticEnd < zhuyin.length && maxPhoneticEnd - pos < 3) {
@@ -587,19 +614,18 @@ class ZhuyinEngine(
                 }
                 if (maxPhoneticEnd == pos) return false
 
-                // Try lengths from longest to shortest
                 for (phoneticEnd in maxPhoneticEnd downTo (pos + 1)) {
-                    val hasToneAtEnd = phoneticEnd < zhuyin.length && zhuyin[phoneticEnd] in ZhuyinLayout.TONE_MARKS
+                    val hasToneAtEnd =
+                        phoneticEnd < zhuyin.length && zhuyin[phoneticEnd] in ZhuyinLayout.TONE_MARKS
                     val nextPos = if (hasToneAtEnd) phoneticEnd + 1 else phoneticEnd
 
-                    // A tone mark cannot start the next syllable; if the next char is a tone mark
-                    // we must attach it to this syllable.
                     if (!hasToneAtEnd && nextPos < zhuyin.length && zhuyin[nextPos] in ZhuyinLayout.TONE_MARKS) {
                         continue
                     }
 
                     val phonetic = zhuyin.substring(pos, phoneticEnd)
-                    val tone = if (hasToneAtEnd) ZhuyinTone.fromMark(zhuyin[phoneticEnd]) else ZhuyinTone.FIRST
+                    val tone =
+                        if (hasToneAtEnd) ZhuyinTone.fromMark(zhuyin[phoneticEnd]) else ZhuyinTone.FIRST
                     val full = zhuyin.substring(pos, nextPos)
                     val t9Key = ZhuyinLayout.toT9Digits(phonetic)
 

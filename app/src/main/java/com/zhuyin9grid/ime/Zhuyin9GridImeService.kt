@@ -26,8 +26,14 @@ import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.TextView
 import androidx.core.content.ContextCompat
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class Zhuyin9GridImeService : InputMethodService() {
 
@@ -47,7 +53,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private lateinit var engine: ZhuyinEngine
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val dictExecutor: ExecutorService = Executors.newSingleThreadExecutor()
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private var themedContext: Context? = null
     private var rootView: View? = null
@@ -66,6 +72,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var btnTone5: TextView? = null
     private var keySpace: TextView? = null
 
+    private val enterButtons = mutableListOf<TextView>()
     private val zhuyinRows = mutableListOf<View>()
     private val symbolRows = mutableListOf<View>()
     private val abcRows = mutableListOf<View>()
@@ -75,8 +82,14 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var symbolPopup: PopupWindow? = null
 
     private var currentMode: KeyboardMode = KeyboardMode.ZHUYIN
+    private var symbolPageIndex: Int = 0
     private var shiftState: ShiftState = ShiftState.OFF
     private var lastNightModeMask: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
+    private var systemNavBarBottomInsetPx: Int = 0
+
+    private var isPasswordMode: Boolean = false
+    private var currentActionId: Int = EditorInfo.IME_ACTION_NONE
+    private var currentActionLabel: String = ""
 
     private val inputTokens = mutableListOf<InputToken>()
     private var activeTone: ZhuyinTone = ZhuyinTone.ANY
@@ -90,21 +103,21 @@ class Zhuyin9GridImeService : InputMethodService() {
         prefs = ImePreferences(this)
         engine = ZhuyinEngine(prefs.createUserFrequencyStore())
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        currentActionLabel = getString(R.string.action_newline)
         loadDictionaryAsync()
     }
 
     private fun loadDictionaryAsync() {
-        dictExecutor.execute {
-            runCatching {
-                assets.open(DICTIONARY_ASSET_NAME).use { stream ->
-                    engine.loadFromStream(stream)
-                }
-            }.onSuccess {
-                mainHandler.post {
-                    if (inputTokens.isNotEmpty()) {
-                        refreshCandidatesAndComposing()
+        serviceScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    assets.open(DICTIONARY_ASSET_NAME).use { stream ->
+                        engine.loadFromStream(stream)
                     }
-                }
+                }.isSuccess
+            }
+            if (loaded && inputTokens.isNotEmpty()) {
+                refreshCandidatesAndComposing()
             }
         }
     }
@@ -125,22 +138,120 @@ class Zhuyin9GridImeService : InputMethodService() {
         val view = LayoutInflater.from(ctx).inflate(R.layout.keyboard_view, null)
         rootView = view
 
+        enterButtons.clear()
         bindViews(view)
+        setupEdgeToEdgeInsets(view)
         setupZhuyinKeys(view)
         buildSymbolsPanel(ctx)
         buildAbcPanel(ctx)
         applyKeyboardHeight()
+        applyBottomInsetPadding()
+        updateEnterKeyLabels()
         switchMode(currentMode)
         renderBars()
         return view
+    }
+
+    private fun setupEdgeToEdgeInsets(view: View) {
+        ViewCompat.setOnApplyWindowInsetsListener(view) { _, windowInsets ->
+            val navBarInsets = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars())
+            if (navBarInsets.bottom != systemNavBarBottomInsetPx) {
+                systemNavBarBottomInsetPx = navBarInsets.bottom
+                applyBottomInsetPadding()
+            }
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(view)
+    }
+
+    private fun applyBottomInsetPadding() {
+        val root = rootView ?: return
+        val bottomPadding = dp(BASE_BOTTOM_PADDING_DP) +
+            systemNavBarBottomInsetPx +
+            dp(prefs.extraBottomPaddingDp)
+        root.setPadding(
+            root.paddingLeft,
+            root.paddingTop,
+            root.paddingRight,
+            bottomPadding
+        )
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         dismissSymbolPopup()
         applyKeyboardHeight()
+        applyBottomInsetPadding()
         clearComposingState(updateConnection = false)
+        adaptToEditorInfo(info)
         renderBars()
+    }
+
+    private fun adaptToEditorInfo(info: EditorInfo?) {
+        val inputType = info?.inputType ?: 0
+        val inputClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+
+        isPasswordMode = isPasswordInputType(inputClass, variation)
+
+        val targetMode = when {
+            isPasswordMode -> KeyboardMode.ABC
+            inputClass == InputType.TYPE_CLASS_NUMBER ||
+                inputClass == InputType.TYPE_CLASS_PHONE ||
+                inputClass == InputType.TYPE_CLASS_DATETIME -> KeyboardMode.SYMBOLS
+            else -> KeyboardMode.ZHUYIN
+        }
+        if (targetMode == KeyboardMode.SYMBOLS) {
+            symbolPageIndex = 0
+            themedContext?.let { buildSymbolsPanel(it) }
+            applyKeyboardHeight()
+        }
+        if (isPasswordMode) {
+            shiftState = ShiftState.OFF
+            updateAbcKeyCase()
+        }
+
+        val imeOptions = info?.imeOptions ?: 0
+        val noEnterAction = (imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+        val isMultiLine = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        val rawAction = imeOptions and EditorInfo.IME_MASK_ACTION
+
+        currentActionId = if (noEnterAction || isMultiLine) {
+            EditorInfo.IME_ACTION_NONE
+        } else {
+            rawAction
+        }
+
+        currentActionLabel = when (currentActionId) {
+            EditorInfo.IME_ACTION_SEARCH -> getString(R.string.action_search)
+            EditorInfo.IME_ACTION_SEND -> getString(R.string.action_send)
+            EditorInfo.IME_ACTION_GO -> getString(R.string.action_go)
+            EditorInfo.IME_ACTION_NEXT -> getString(R.string.action_next)
+            EditorInfo.IME_ACTION_DONE -> getString(R.string.action_done)
+            else -> getString(R.string.action_newline)
+        }
+
+        updateEnterKeyLabels()
+        switchMode(targetMode)
+    }
+
+    private fun isPasswordInputType(inputClass: Int, variation: Int): Boolean {
+        if (inputClass == InputType.TYPE_CLASS_TEXT) {
+            return variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+        }
+        if (inputClass == InputType.TYPE_CLASS_NUMBER) {
+            return variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        return false
+    }
+
+    private fun updateEnterKeyLabels() {
+        val label = currentActionLabel.ifEmpty { getString(R.string.action_newline) }
+        for (btn in enterButtons) {
+            btn.text = label
+        }
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -153,7 +264,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onDestroy() {
         stopContinuousDelete()
         dismissSymbolPopup()
-        dictExecutor.shutdownNow()
+        serviceScope.cancel()
         super.onDestroy()
     }
 
@@ -248,7 +359,9 @@ class Zhuyin9GridImeService : InputMethodService() {
             onZhuyinSpaceTapped()
         }
 
-        root.findViewById<View>(R.id.key_enter).setOnClickListener { v ->
+        val zhuyinEnter = root.findViewById<TextView>(R.id.key_enter)
+        enterButtons.add(zhuyinEnter)
+        zhuyinEnter.setOnClickListener { v ->
             performKeyFeedback(v, false)
             onEnterKeyTapped()
         }
@@ -268,17 +381,34 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun buildSymbolsPanel(ctx: Context) {
         val panel = panelSymbols ?: return
+        val existingSymEnter = panel.findViewWithTag<TextView>(TAG_ENTER_KEY)
+        if (existingSymEnter != null) {
+            enterButtons.remove(existingSymEnter)
+        }
         panel.removeAllViews()
         symbolRows.clear()
 
-        val rowsData = listOf(
+        // Page 0 covers digits + all required Taiwan full-width & half-width symbols:
+        // 「」『』（）？！、…～@#%&-+*/=
+        val page0Rows = listOf(
             listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
-            listOf("@", "#", "$", "%", "&", "-", "+", "(", ")", "/"),
-            listOf("!", "?", ":", ";", "\"", "'", "~", "_", "=", "*"),
-            listOf("「", "」", "『", "』", "《", "》", "…", "—", "[", "]")
+            listOf("「", "」", "『", "』", "（", "）", "？", "！", "、", "…"),
+            listOf("～", "@", "#", "%", "&", "-", "+", "*", "/", "=")
         )
+        val page0Row4Mid = listOf("，", "。", "：", "；", "(", ")", "\"", "'")
 
-        for (symbols in rowsData) {
+        // Page 1 covers extended full-width brackets and programming/ASCII symbols
+        val page1Rows = listOf(
+            listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0"),
+            listOf("《", "》", "【", "】", "〈", "〉", "—", "·", "￥", "＄"),
+            listOf("$", "^", "_", "~", "|", "\\", "<", ">", "[", "]")
+        )
+        val page1Row4Mid = listOf("{", "}", "!", "?", ":", ";", ".", ",")
+
+        val topRows = if (symbolPageIndex == 0) page0Rows else page1Rows
+        val row4Mid = if (symbolPageIndex == 0) page0Row4Mid else page1Row4Mid
+
+        for (symbols in topRows) {
             val row = createHorizontalRow(ctx)
             symbols.forEachIndexed { index, sym ->
                 val btn = createFlatKeyView(
@@ -299,37 +429,71 @@ class Zhuyin9GridImeService : InputMethodService() {
             panel.addView(row)
         }
 
-        // Bottom control row for symbols panel
+        // Row 4: [1/2 or 2/2] + 8 symbols + [⌫]
+        val row4 = createHorizontalRow(ctx)
+        val pageToggleLabel = if (symbolPageIndex == 0) "1/2" else "2/2"
+        val btnPage = createFlatKeyView(ctx, pageToggleLabel, 1.3f, true, false, 3)
+        btnPage.setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            symbolPageIndex = if (symbolPageIndex == 0) 1 else 0
+            buildSymbolsPanel(ctx)
+            applyKeyboardHeight()
+            updateEnterKeyLabels()
+        }
+        row4.addView(btnPage)
+
+        for (sym in row4Mid) {
+            val btn = createFlatKeyView(ctx, sym, 1f, false, false, 3)
+            btn.setOnClickListener { v ->
+                performKeyFeedback(v, false)
+                currentInputConnection?.commitText(sym, 1)
+            }
+            row4.addView(btn)
+        }
+
+        val btnBack = createFlatKeyView(ctx, "⌫", 1.3f, true, false, 0)
+        btnBack.contentDescription = getString(R.string.cd_backspace)
+        attachRepeatableBackspace(btnBack)
+        row4.addView(btnBack)
+        symbolRows.add(row4)
+        panel.addView(row4)
+
+        // Row 5: Bottom control row [注音] [ABC] [空白] [動態動作鍵]
         val bottomRow = createHorizontalRow(ctx, marginBottomDp = 0)
-        val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.2f, true, false, 4)
+        val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.3f, true, false, 4)
         btnZhuyin.setOnClickListener { v ->
             performKeyFeedback(v, false)
             switchMode(KeyboardMode.ZHUYIN)
         }
-        val btnAbc = createFlatKeyView(ctx, getString(R.string.key_mode_abc), 1.0f, true, false, 4)
+        val btnAbc = createFlatKeyView(ctx, getString(R.string.key_mode_abc), 1.1f, true, false, 4)
         btnAbc.setOnClickListener { v ->
             performKeyFeedback(v, false)
             switchMode(KeyboardMode.ABC)
         }
-        val btnSpace = createFlatKeyView(ctx, getString(R.string.key_space), 2.1f, false, false, 4)
+        val btnSpace = createFlatKeyView(ctx, getString(R.string.key_space), 2.5f, false, false, 4)
         btnSpace.setOnClickListener { v ->
             performKeyFeedback(v, false)
             currentInputConnection?.commitText(" ", 1)
         }
-        val btnBack = createFlatKeyView(ctx, "⌫", 1.1f, true, false, 4)
-        btnBack.contentDescription = getString(R.string.cd_backspace)
-        attachRepeatableBackspace(btnBack)
-
-        val btnEnter = createFlatKeyView(ctx, getString(R.string.key_enter), 1.3f, false, true, 0)
-        btnEnter.setOnClickListener { v ->
-            performKeyFeedback(v, false)
-            onEnterKeyTapped()
+        val btnEnter = createFlatKeyView(
+            ctx,
+            currentActionLabel.ifEmpty { getString(R.string.action_newline) },
+            1.4f,
+            false,
+            true,
+            0
+        ).apply {
+            tag = TAG_ENTER_KEY
+            setOnClickListener { v ->
+                performKeyFeedback(v, false)
+                onEnterKeyTapped()
+            }
         }
+        enterButtons.add(btnEnter)
 
         bottomRow.addView(btnZhuyin)
         bottomRow.addView(btnAbc)
         bottomRow.addView(btnSpace)
-        bottomRow.addView(btnBack)
         bottomRow.addView(btnEnter)
         symbolRows.add(bottomRow)
         panel.addView(bottomRow)
@@ -337,6 +501,10 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun buildAbcPanel(ctx: Context) {
         val panel = panelAbc ?: return
+        val existingAbcEnter = panel.findViewWithTag<TextView>(TAG_ENTER_KEY)
+        if (existingAbcEnter != null) {
+            enterButtons.remove(existingAbcEnter)
+        }
         panel.removeAllViews()
         abcRows.clear()
         abcLetterButtons.clear()
@@ -345,26 +513,21 @@ class Zhuyin9GridImeService : InputMethodService() {
         val row2Keys = listOf("a", "s", "d", "f", "g", "h", "j", "k", "l")
         val row3Keys = listOf("z", "x", "c", "v", "b", "n", "m")
 
-        // Row 1
         val row1 = createHorizontalRow(ctx)
         row1Keys.forEachIndexed { idx, letter ->
-            val btn = createAbcLetterButton(ctx, letter, if (idx < row1Keys.lastIndex) 3 else 0)
-            row1.addView(btn)
+            row1.addView(createAbcLetterButton(ctx, letter, if (idx < row1Keys.lastIndex) 3 else 0))
         }
         abcRows.add(row1)
         panel.addView(row1)
 
-        // Row 2 (centered slightly with side padding)
         val row2 = createHorizontalRow(ctx)
         row2.setPadding(dp(14), 0, dp(14), 0)
         row2Keys.forEachIndexed { idx, letter ->
-            val btn = createAbcLetterButton(ctx, letter, if (idx < row2Keys.lastIndex) 3 else 0)
-            row2.addView(btn)
+            row2.addView(createAbcLetterButton(ctx, letter, if (idx < row2Keys.lastIndex) 3 else 0))
         }
         abcRows.add(row2)
         panel.addView(row2)
 
-        // Row 3: Shift + z..m + Backspace
         val row3 = createHorizontalRow(ctx)
         val shiftBtn = createFlatKeyView(ctx, "⇧", 1.45f, true, false, 4)
         shiftBtn.contentDescription = getString(R.string.cd_shift)
@@ -381,8 +544,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         row3.addView(shiftBtn)
 
         row3Keys.forEach { letter ->
-            val btn = createAbcLetterButton(ctx, letter, 3)
-            row3.addView(btn)
+            row3.addView(createAbcLetterButton(ctx, letter, 3))
         }
 
         val backBtn = createFlatKeyView(ctx, "⌫", 1.45f, true, false, 0)
@@ -393,7 +555,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         abcRows.add(row3)
         panel.addView(row3)
 
-        // Row 4: 注音 | 123 | , | 空白 | . | 送出
         val row4 = createHorizontalRow(ctx, marginBottomDp = 0)
         val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.3f, true, false, 4)
         btnZhuyin.setOnClickListener { v ->
@@ -420,11 +581,21 @@ class Zhuyin9GridImeService : InputMethodService() {
             performKeyFeedback(v, false)
             currentInputConnection?.commitText(".", 1)
         }
-        val btnEnter = createFlatKeyView(ctx, getString(R.string.key_enter), 1.35f, false, true, 0)
-        btnEnter.setOnClickListener { v ->
-            performKeyFeedback(v, false)
-            onEnterKeyTapped()
+        val btnEnter = createFlatKeyView(
+            ctx,
+            currentActionLabel.ifEmpty { getString(R.string.action_newline) },
+            1.35f,
+            false,
+            true,
+            0
+        ).apply {
+            tag = TAG_ENTER_KEY
+            setOnClickListener { v ->
+                performKeyFeedback(v, false)
+                onEnterKeyTapped()
+            }
         }
+        enterButtons.add(btnEnter)
 
         row4.addView(btnZhuyin)
         row4.addView(btnNum)
@@ -534,7 +705,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         for (row in zhuyinRows) {
             row.layoutParams = row.layoutParams.apply { height = zhuyinRowHeight }
         }
-        val symHeight = dp((mode.keyHeightDp * 0.88f).toInt())
+        val symHeight = dp((mode.keyHeightDp * 0.84f).toInt())
         for (row in symbolRows) {
             row.layoutParams = row.layoutParams.apply { height = symHeight }
         }
@@ -586,8 +757,6 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
-        // First press of space while composing without an explicit tone filter:
-        // filter to 1st tone if both 1st tone and other tones exist; otherwise commit top candidate.
         val hasMultipleTones = lastQueryResult.candidates.any { it.entry.lastTone != ZhuyinTone.FIRST }
         if (activeTone == ZhuyinTone.ANY &&
             lockedReading == null &&
@@ -609,21 +778,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
 
         val ic = currentInputConnection ?: return
-        val editorInfo = currentInputEditorInfo
-        val isMultiLine = editorInfo != null &&
-            (editorInfo.inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
-        val actionId = editorInfo?.imeOptions?.and(EditorInfo.IME_MASK_ACTION)
-            ?: EditorInfo.IME_ACTION_NONE
-
-        if (!isMultiLine &&
-            actionId != EditorInfo.IME_ACTION_NONE &&
-            actionId != EditorInfo.IME_ACTION_UNSPECIFIED
-        ) {
-            ic.performEditorAction(actionId)
-        } else {
-            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        val hasExplicitAction = currentActionId != EditorInfo.IME_ACTION_NONE &&
+            currentActionId != EditorInfo.IME_ACTION_UNSPECIFIED
+        if (hasExplicitAction && ic.performEditorAction(currentActionId)) {
+            return
         }
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -784,8 +945,19 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun commitCandidate(candidate: Candidate) {
         currentInputConnection?.commitText(candidate.entry.word, 1)
-        engine.recordSelection(candidate.entry)
-        clearComposingState(updateConnection = false)
+        if (!isPasswordMode) {
+            engine.recordSelection(candidate.entry)
+        }
+        val remaining = ZhuyinEngine.consumeCandidateTokens(inputTokens, candidate)
+        if (remaining.isEmpty()) {
+            clearComposingState(updateConnection = false)
+        } else {
+            inputTokens.clear()
+            inputTokens.addAll(remaining)
+            activeTone = ZhuyinTone.ANY
+            lockedReading = null
+            refreshCandidatesAndComposing()
+        }
     }
 
     private fun commitComposingTopIfNeeded() {
@@ -868,10 +1040,11 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         if (inputTokens.isEmpty()) {
             val hintLabel = TextView(ctx).apply {
-                text = when (currentMode) {
-                    KeyboardMode.ZHUYIN -> "九宮格注音 · 單擊模糊連打 · 長按精準選符"
-                    KeyboardMode.SYMBOLS -> "123 數字與符號模式"
-                    KeyboardMode.ABC -> "ABC 英文模式"
+                text = when {
+                    isPasswordMode -> "密碼輸入模式（已停用詞頻記憶）"
+                    currentMode == KeyboardMode.ZHUYIN -> "九宮格注音 · 單擊模糊連打 · 長按精準選符"
+                    currentMode == KeyboardMode.SYMBOLS -> "123 數字與符號模式（第 ${symbolPageIndex + 1}/2 頁）"
+                    else -> "ABC 英文模式"
                 }
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_subtext))
@@ -879,7 +1052,6 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
             readingsBox.addView(hintLabel)
 
-            // Quick full-width punctuation bar when not composing
             for (punct in ZhuyinLayout.QUICK_PUNCTUATIONS) {
                 val chip = TextView(ctx).apply {
                     text = punct
@@ -908,7 +1080,6 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
-        // Upper bar: raw token indicator + clickable reading filter chips
         val rawBadge = TextView(ctx).apply {
             val toneTag = if (activeTone == ZhuyinTone.FIRST) " [一聲]" else ""
             text = "${buildRawTokenDisplay()}$toneTag"
@@ -950,7 +1121,6 @@ class Zhuyin9GridImeService : InputMethodService() {
             readingsBox.addView(chip)
         }
 
-        // Lower bar: horizontally scrollable candidate word chips
         if (lastQueryResult.candidates.isEmpty()) {
             val emptyHint = TextView(ctx).apply {
                 text = "無符合候選字（可按「清除」或調整聲調）"
@@ -1021,6 +1191,8 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     companion object {
         private const val DICTIONARY_ASSET_NAME = "zhuyin_dict.tsv"
+        private const val TAG_ENTER_KEY = "enter_action_key"
+        private const val BASE_BOTTOM_PADDING_DP = 6
         private const val MAX_COMPOSING_TOKENS = 24
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L

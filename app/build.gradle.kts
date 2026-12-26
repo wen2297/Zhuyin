@@ -17,13 +17,35 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        val localKeystore = rootProject.file("keystore/local-dev.jks")
+        if (localKeystore.exists()) {
+            create("localDev") {
+                storeFile = localKeystore
+                storePassword = System.getenv("ZHUYIN_KEYSTORE_PASS") ?: "zhuyin9grid-dev"
+                keyAlias = System.getenv("ZHUYIN_KEY_ALIAS") ?: "zhuyin9grid-dev"
+                keyPassword = System.getenv("ZHUYIN_KEY_PASS") ?: "zhuyin9grid-dev"
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            val localDev = signingConfigs.findByName("localDev")
+            if (localDev != null) {
+                signingConfig = localDev
+            }
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            val localDev = signingConfigs.findByName("localDev")
+            if (localDev != null) {
+                signingConfig = localDev
+            }
         }
     }
 
@@ -47,6 +69,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     testImplementation("junit:junit:4.13.2")
 }

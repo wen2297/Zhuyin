@@ -1,28 +1,39 @@
 #!/usr/bin/env python3
-"""Build app/src/main/assets/zhuyin_dict.tsv from open-source libchewing-data.
+"""Build app/src/main/assets/zhuyin_dict.tsv from open-source Traditional Chinese Zhuyin dictionaries.
+
+Primary source:
+    - https://raw.githubusercontent.com/chewing/libchewing/master/data/tsi.src
+    - https://raw.githubusercontent.com/chewing/libchewing/master/data/phone.cin
+
+Fallback open-source source (when upstream libchewing moved data to libchewing-data submodule):
+    - https://github.com/chewing/libchewing-data.git (dict/chewing/tsi.csv + word.csv)
 
 Output format (UTF-8 TSV, no header):
     <phrase>\t<zhuyin_no_spaces>\t<frequency>
 Example:
-    你好\tㄋㄧˇㄏㄠˇ\t1227
+    你好\tㄋㄧˇㄏㄠˇ\t5000
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import os
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from collections import defaultdict
 from pathlib import Path
+
+RAW_TSI_SRC_URL = "https://raw.githubusercontent.com/chewing/libchewing/master/data/tsi.src"
+RAW_PHONE_CIN_URL = "https://raw.githubusercontent.com/chewing/libchewing/master/data/phone.cin"
+FALLBACK_REPO_URL = "https://github.com/chewing/libchewing-data.git"
 
 ZHUYIN_SYMBOLS = set("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄧㄨㄩㄦ")
 TONE_MARKS = set("ˊˇˋ˙")
 VALID_BOPOMOFO_CHARS = ZHUYIN_SYMBOLS | TONE_MARKS
 
-# Essential everyday Taiwan phrases ensured to be present with healthy frequency
 ESSENTIAL_PHRASES: list[tuple[str, str, int]] = [
     ("你好", "ㄋㄧˇㄏㄠˇ", 5000),
     ("九宮格", "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ", 1200),
@@ -62,7 +73,6 @@ def normalize_syllable(raw_syllable: str) -> str | None:
     s = raw_syllable.strip()
     if not s:
         return None
-    # Handle leading neutral tone mark if any source uses ˙ㄉㄜ -> ㄉㄜ˙
     if s.startswith("˙") and len(s) > 1:
         s = s[1:] + "˙"
     if not all(ch in VALID_BOPOMOFO_CHARS for ch in s):
@@ -80,8 +90,7 @@ def normalize_syllable(raw_syllable: str) -> str | None:
     return s
 
 
-def parse_bopomofo_field(phrase: str, raw_bopomofo: str) -> str | None:
-    syllables = raw_bopomofo.strip().split()
+def parse_bopomofo_syllables(phrase: str, syllables: list[str]) -> str | None:
     if len(syllables) != len(phrase):
         return None
     normalized: list[str] = []
@@ -93,8 +102,84 @@ def parse_bopomofo_field(phrase: str, raw_bopomofo: str) -> str | None:
     return "".join(normalized)
 
 
-def load_chewing_csv(path: Path, entries: dict[tuple[str, str], int], use_order_fallback: bool) -> None:
+def load_tsi_src_lines(lines: list[str], entries: dict[tuple[str, str], int]) -> int:
+    count = 0
+    for raw_line in lines:
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        tokens = line.split()
+        if len(tokens) < 3:
+            continue
+        phrase = tokens[0].strip()
+        if not is_valid_phrase(phrase):
+            continue
+        try:
+            freq = max(1, int(tokens[1]))
+        except ValueError:
+            continue
+        zhuyin = parse_bopomofo_syllables(phrase, tokens[2:])
+        if zhuyin is None:
+            continue
+        key = (phrase, zhuyin)
+        if key not in entries or freq > entries[key]:
+            entries[key] = freq
+        count += 1
+    return count
+
+
+def load_phone_cin_lines(lines: list[str], entries: dict[tuple[str, str], int]) -> int:
+    keyname_map: dict[str, str] = {}
+    in_keyname = False
+    in_chardef = False
     reading_rank: dict[str, int] = defaultdict(int)
+    count = 0
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line == "%keyname begin":
+            in_keyname = True
+            continue
+        if line == "%keyname end":
+            in_keyname = False
+            continue
+        if line == "%chardef begin":
+            in_chardef = True
+            continue
+        if line == "%chardef end":
+            in_chardef = False
+            continue
+
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        if in_keyname:
+            keyname_map[parts[0]] = parts[1]
+        elif in_chardef:
+            key_seq, ch = parts[0], parts[1]
+            if len(ch) != 1 or not is_valid_phrase(ch):
+                continue
+            mapped = [keyname_map.get(k) for k in key_seq]
+            if any(m is None for m in mapped):
+                continue
+            zhuyin = normalize_syllable("".join(mapped))  # type: ignore[arg-type]
+            if zhuyin is None:
+                continue
+            rank = reading_rank[zhuyin]
+            reading_rank[zhuyin] = rank + 1
+            freq = max(1, 50 - rank)
+            key = (ch, zhuyin)
+            if key not in entries or freq > entries[key]:
+                entries[key] = freq
+            count += 1
+    return count
+
+
+def load_chewing_csv(path: Path, entries: dict[tuple[str, str], int], use_order_fallback: bool) -> int:
+    reading_rank: dict[str, int] = defaultdict(int)
+    count = 0
     with path.open("r", encoding="utf-8") as f:
         reader = csv.reader(f)
         for row in reader:
@@ -107,7 +192,7 @@ def load_chewing_csv(path: Path, entries: dict[tuple[str, str], int], use_order_
                 freq = int(row[1].strip())
             except ValueError:
                 continue
-            zhuyin = parse_bopomofo_field(phrase, row[2])
+            zhuyin = parse_bopomofo_syllables(phrase, row[2].strip().split())
             if zhuyin is None:
                 continue
 
@@ -122,37 +207,67 @@ def load_chewing_csv(path: Path, entries: dict[tuple[str, str], int], use_order_
             key = (phrase, zhuyin)
             if key not in entries or freq > entries[key]:
                 entries[key] = freq
+            count += 1
+    return count
 
 
-def ensure_source_dir(source_dir: Path | None) -> tuple[Path, tempfile.TemporaryDirectory[str] | None]:
-    if source_dir is not None:
-        return source_dir, None
-    tmp = tempfile.TemporaryDirectory(prefix="libchewing-data-")
-    repo_url = "https://github.com/chewing/libchewing-data.git"
-    subprocess.run(
-        ["git", "clone", "--depth", "1", repo_url, tmp.name],
-        check=True,
-    )
-    return Path(tmp.name), tmp
+def fetch_url_lines(url: str, timeout: int = 15) -> list[str] | None:
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Zhuyin9GridIME-DictBuilder/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return resp.read().decode("utf-8").splitlines()
+    except (urllib.error.URLError, TimeoutError, OSError, UnicodeDecodeError):
+        return None
 
 
-def build_dictionary(source_dir: Path, output_path: Path, max_phrases: int) -> None:
-    chewing_dir = source_dir / "dict" / "chewing"
-    tsi_csv = chewing_dir / "tsi.csv"
-    word_csv = chewing_dir / "word.csv"
+def try_load_primary_raw_sources(entries: dict[tuple[str, str], int]) -> bool:
+    tsi_lines = fetch_url_lines(RAW_TSI_SRC_URL)
+    phone_lines = fetch_url_lines(RAW_PHONE_CIN_URL)
+    if not tsi_lines or not phone_lines:
+        return False
+    tsi_count = load_tsi_src_lines(tsi_lines, entries)
+    phone_count = load_phone_cin_lines(phone_lines, entries)
+    print(f"Loaded primary libchewing raw sources: tsi.src={tsi_count}, phone.cin={phone_count}")
+    return tsi_count > 0 and phone_count > 0
 
-    if not tsi_csv.exists() or not word_csv.exists():
-        raise FileNotFoundError(
-            f"Expected tsi.csv and word.csv in {chewing_dir}"
-        )
 
-    entries: dict[tuple[str, str], int] = {}
-    # Load phrases & single chars with real corpus frequencies first
-    load_chewing_csv(tsi_csv, entries, use_order_fallback=False)
-    # Fill in comprehensive single-character coverage from word.csv
-    load_chewing_csv(word_csv, entries, use_order_fallback=True)
+def load_fallback_chewing_data(source_dir: Path | None, entries: dict[tuple[str, str], int]) -> None:
+    tmp_handle: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if source_dir is None:
+            tmp_handle = tempfile.TemporaryDirectory(prefix="libchewing-data-")
+            subprocess.run(
+                ["git", "clone", "--depth", "1", FALLBACK_REPO_URL, tmp_handle.name],
+                check=True,
+            )
+            resolved = Path(tmp_handle.name)
+        else:
+            resolved = source_dir
 
-    # Guarantee essential everyday Taiwan terms
+        tsi_src = resolved / "data" / "tsi.src"
+        phone_cin = resolved / "data" / "phone.cin"
+        if tsi_src.is_file() and phone_cin.is_file():
+            load_tsi_src_lines(tsi_src.read_text(encoding="utf-8").splitlines(), entries)
+            load_phone_cin_lines(phone_cin.read_text(encoding="utf-8").splitlines(), entries)
+            return
+
+        chewing_dir = resolved / "dict" / "chewing"
+        tsi_csv = chewing_dir / "tsi.csv"
+        word_csv = chewing_dir / "word.csv"
+        if not tsi_csv.exists() or not word_csv.exists():
+            raise FileNotFoundError(f"Expected tsi.csv and word.csv in {chewing_dir}")
+
+        tsi_count = load_chewing_csv(tsi_csv, entries, use_order_fallback=False)
+        word_count = load_chewing_csv(word_csv, entries, use_order_fallback=True)
+        print(f"Loaded fallback libchewing-data CSVs: tsi.csv={tsi_count}, word.csv={word_count}")
+    finally:
+        if tmp_handle is not None:
+            tmp_handle.cleanup()
+
+
+def write_dictionary(entries: dict[tuple[str, str], int], output_path: Path, max_phrases: int) -> None:
     for phrase, zhuyin, min_freq in ESSENTIAL_PHRASES:
         key = (phrase, zhuyin)
         if key not in entries or entries[key] < min_freq:
@@ -160,14 +275,12 @@ def build_dictionary(source_dir: Path, output_path: Path, max_phrases: int) -> N
 
     singles: list[tuple[str, str, int]] = []
     phrases: list[tuple[str, str, int]] = []
-
     for (phrase, zhuyin), freq in entries.items():
         if len(phrase) == 1:
             singles.append((phrase, zhuyin, freq))
         else:
             phrases.append((phrase, zhuyin, freq))
 
-    # Sort multi-character phrases by descending frequency and trim to target cap
     phrases.sort(key=lambda item: (-item[2], len(item[0]), item[0], item[1]))
     if max_phrases > 0 and len(phrases) > max_phrases:
         phrases = phrases[:max_phrases]
@@ -197,12 +310,12 @@ def build_dictionary(source_dir: Path, output_path: Path, max_phrases: int) -> N
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build Zhuyin TSV dictionary from libchewing-data.")
+    parser = argparse.ArgumentParser(description="Build Zhuyin TSV dictionary from libchewing sources.")
     parser.add_argument(
         "--source-dir",
         type=Path,
         default=None,
-        help="Path to local libchewing-data checkout (clones from GitHub if omitted).",
+        help="Optional local checkout directory (if omitted, tries raw libchewing tsi.src/phone.cin then falls back to libchewing-data).",
     )
     parser.add_argument(
         "--output",
@@ -218,12 +331,15 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    src_dir, tmp_handle = ensure_source_dir(args.source_dir)
-    try:
-        build_dictionary(src_dir, args.output, args.max_phrases)
-    finally:
-        if tmp_handle is not None:
-            tmp_handle.cleanup()
+    entries: dict[tuple[str, str], int] = {}
+    if args.source_dir is not None:
+        load_fallback_chewing_data(args.source_dir, entries)
+    else:
+        if not try_load_primary_raw_sources(entries):
+            print("Primary raw tsi.src/phone.cin unavailable; falling back to chewing/libchewing-data...")
+            load_fallback_chewing_data(None, entries)
+
+    write_dictionary(entries, args.output, args.max_phrases)
     return 0
 
 
