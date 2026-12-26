@@ -9,30 +9,121 @@
     android:paddingBottom="6dp"
     tools:ignore="HardcodedText">
 
-    <!-- Top dual candidate strip -->
+    <!-- Top dual candidate strip + collapsible AI quick action bar -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="@color/kb_bar_background"
         android:orientation="vertical">
 
-        <!-- Upper bar: Zhuyin reading filter chips (or subtle status when idle) -->
-        <HorizontalScrollView
-            android:id="@+id/scroll_readings"
+        <!-- Upper bar: Fixed ✨ AI toggle + scrollable Zhuyin reading filter bar -->
+        <LinearLayout
             android:layout_width="match_parent"
-            android:layout_height="34dp"
+            android:layout_height="36dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="6dp"
+            android:paddingEnd="4dp">
+
+            <TextView
+                android:id="@+id/btn_ai_toggle"
+                android:layout_width="wrap_content"
+                android:layout_height="28dp"
+                android:layout_marginEnd="6dp"
+                android:background="@drawable/bg_chip_reading"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:text="@string/ai_toolbar_button"
+                android:textColor="@color/kb_chip_text"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <HorizontalScrollView
+                android:id="@+id/scroll_readings"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:fillViewport="true"
+                android:overScrollMode="never"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/container_readings"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal"
+                    android:paddingEnd="6dp"
+                    android:paddingStart="0dp" />
+            </HorizontalScrollView>
+        </LinearLayout>
+
+        <!-- Collapsible On-Demand AI Quick Action Bar -->
+        <HorizontalScrollView
+            android:id="@+id/bar_ai_actions"
+            android:layout_width="match_parent"
+            android:layout_height="38dp"
+            android:background="@color/kb_background"
             android:fillViewport="true"
             android:overScrollMode="never"
-            android:scrollbars="none">
+            android:scrollbars="none"
+            android:visibility="gone">
 
             <LinearLayout
-                android:id="@+id/container_readings"
                 android:layout_width="wrap_content"
                 android:layout_height="match_parent"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingStart="6dp"
-                android:paddingEnd="6dp" />
+                android:paddingEnd="6dp">
+
+                <TextView
+                    android:id="@+id/btn_ai_proofread"
+                    style="@style/ZhuyinFuncKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="6dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="@string/ai_action_proofread"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/btn_ai_polish"
+                    style="@style/ZhuyinFuncKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="6dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="@string/ai_action_polish"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/btn_ai_zh_to_en"
+                    style="@style/ZhuyinFuncKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:layout_marginEnd="6dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="@string/ai_action_zh_to_en"
+                    android:textSize="13sp" />
+
+                <TextView
+                    android:id="@+id/btn_ai_en_to_zh"
+                    style="@style/ZhuyinFuncKey"
+                    android:layout_width="wrap_content"
+                    android:layout_height="30dp"
+                    android:paddingStart="12dp"
+                    android:paddingEnd="12dp"
+                    android:text="@string/ai_action_en_to_zh"
+                    android:textSize="13sp" />
+            </LinearLayout>
         </HorizontalScrollView>
 
         <View
@@ -40,7 +131,7 @@
             android:layout_height="0.75dp"
             android:background="@color/kb_divider" />
 
-        <!-- Lower bar: Candidate words (or quick full-width punctuations when idle) -->
+        <!-- Lower bar: Candidate words / AI preview / Quick full-width punctuations -->
         <HorizontalScrollView
             android:id="@+id/scroll_candidates"
             android:layout_width="match_parent"
@@ -446,7 +537,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Panel 2: 123 Numbers & Symbols (populated dynamically for clean maintainability) -->
+    <!-- Panel 2: 123 Numbers & Symbols -->
     <LinearLayout
         android:id="@+id/panel_symbols"
         android:layout_width="match_parent"
@@ -457,7 +548,7 @@
         android:paddingEnd="4dp"
         android:visibility="gone" />
 
-    <!-- Panel 3: ABC English QWERTY (populated dynamically with Shift support) -->
+    <!-- Panel 3: ABC English QWERTY -->
     <LinearLayout
         android:id="@+id/panel_abc"
         android:layout_width="match_parent"

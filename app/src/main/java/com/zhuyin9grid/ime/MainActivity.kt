@@ -3,20 +3,32 @@ package com.zhuyin9grid.ime
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
+import android.view.View
 import android.view.inputmethod.InputMethodManager
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: ImePreferences
     private lateinit var tvImeStatus: TextView
+    private val aiClient = AiAssistantClient()
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var testConnectionJob: Job? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -72,6 +84,8 @@ class MainActivity : AppCompatActivity() {
             tvBottomInsetValue.text = getString(R.string.bottom_inset_value_format, dpVal)
         }
 
+        setupAiSettingsSection()
+
         btnClearTest.setOnClickListener {
             etTestInput.text?.clear()
         }
@@ -79,9 +93,84 @@ class MainActivity : AppCompatActivity() {
         updateImeStatus()
     }
 
+    private fun setupAiSettingsSection() {
+        val toggleProvider = findViewById<MaterialButtonToggleGroup>(R.id.toggle_ai_provider)
+        val tilEndpoint = findViewById<TextInputLayout>(R.id.til_ai_endpoint)
+        val etEndpoint = findViewById<TextInputEditText>(R.id.et_ai_endpoint)
+        val etApiKey = findViewById<TextInputEditText>(R.id.et_ai_api_key)
+        val etModel = findViewById<TextInputEditText>(R.id.et_ai_model)
+        val btnTest = findViewById<MaterialButton>(R.id.btn_ai_test)
+        val tvTestStatus = findViewById<TextView>(R.id.tv_ai_test_status)
+
+        fun refreshEndpointVisibility(provider: AiProvider) {
+            tilEndpoint.visibility =
+                if (provider == AiProvider.OPENAI_COMPATIBLE) View.VISIBLE else View.GONE
+        }
+
+        val currentProvider = prefs.aiProvider
+        toggleProvider.check(
+            if (currentProvider == AiProvider.OPENAI_COMPATIBLE) {
+                R.id.btn_provider_openai
+            } else {
+                R.id.btn_provider_gemini
+            }
+        )
+        refreshEndpointVisibility(currentProvider)
+
+        etEndpoint.setText(prefs.aiOpenAiEndpoint)
+        etApiKey.setText(prefs.aiApiKey)
+        etModel.setText(prefs.aiModel)
+
+        toggleProvider.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            val provider = if (checkedId == R.id.btn_provider_openai) {
+                AiProvider.OPENAI_COMPATIBLE
+            } else {
+                AiProvider.GEMINI
+            }
+            prefs.aiProvider = provider
+            refreshEndpointVisibility(provider)
+        }
+
+        etEndpoint.doAfterTextChanged { editable ->
+            prefs.aiOpenAiEndpoint = editable?.toString().orEmpty()
+        }
+        etApiKey.doAfterTextChanged { editable ->
+            prefs.aiApiKey = editable?.toString().orEmpty()
+        }
+        etModel.doAfterTextChanged { editable ->
+            prefs.aiModel = editable?.toString().orEmpty()
+        }
+
+        btnTest.setOnClickListener {
+            testConnectionJob?.cancel()
+            btnTest.isEnabled = false
+            tvTestStatus.text = getString(R.string.ai_test_running)
+            tvTestStatus.setTextColor(ContextCompat.getColor(this, R.color.md_theme_on_surface_variant))
+
+            val config = prefs.getAiConfig()
+            testConnectionJob = uiScope.launch {
+                val res = aiClient.testConnection(config)
+                btnTest.isEnabled = true
+                res.onSuccess { reply ->
+                    tvTestStatus.text = getString(R.string.ai_test_success, reply.take(40))
+                    tvTestStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_primary))
+                }.onFailure { err ->
+                    tvTestStatus.text = getString(R.string.ai_test_failed, err.message ?: "未知錯誤")
+                    tvTestStatus.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_on_surface))
+                }
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         updateImeStatus()
+    }
+
+    override fun onDestroy() {
+        uiScope.cancel()
+        super.onDestroy()
     }
 
     private fun updateImeStatus() {

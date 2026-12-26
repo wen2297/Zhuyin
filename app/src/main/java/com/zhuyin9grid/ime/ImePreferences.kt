@@ -31,21 +31,80 @@ class ImePreferences(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_HEIGHT_MODE, value.prefValue).apply()
 
-    /**
-     * Extra bottom padding in dp added on top of the system navigation bar inset
-     * so users can fine-tune clearance above Android 15 gesture navigation bars.
-     */
     var extraBottomPaddingDp: Int
         get() = prefs.getInt(KEY_EXTRA_BOTTOM_PADDING_DP, 0).coerceIn(0, MAX_EXTRA_BOTTOM_PADDING_DP)
         set(value) = prefs.edit()
             .putInt(KEY_EXTRA_BOTTOM_PADDING_DP, value.coerceIn(0, MAX_EXTRA_BOTTOM_PADDING_DP))
             .apply()
 
-    fun createUserFrequencyStore(): UserFrequencyStore = object : UserFrequencyStore {
-        override fun getBoostCount(key: String): Int = userFreqPrefs.getInt(key, 0)
+    var aiProvider: AiProvider
+        get() = AiProvider.fromPrefValue(prefs.getString(KEY_AI_PROVIDER, AiProvider.GEMINI.prefValue))
+        set(value) = prefs.edit().putString(KEY_AI_PROVIDER, value.prefValue).apply()
 
-        override fun incrementBoostCount(key: String): Int {
-            val next = userFreqPrefs.getInt(key, 0) + 1
+    var aiApiKey: String
+        get() = prefs.getString(KEY_AI_API_KEY, "") ?: ""
+        set(value) = prefs.edit().putString(KEY_AI_API_KEY, value.trim()).apply()
+
+    var aiModel: String
+        get() = prefs.getString(KEY_AI_MODEL, AiAssistantClient.DEFAULT_GEMINI_MODEL)
+            ?: AiAssistantClient.DEFAULT_GEMINI_MODEL
+        set(value) = prefs.edit()
+            .putString(KEY_AI_MODEL, value.trim().ifEmpty { AiAssistantClient.DEFAULT_GEMINI_MODEL })
+            .apply()
+
+    var aiOpenAiEndpoint: String
+        get() = prefs.getString(KEY_AI_OPENAI_ENDPOINT, AiAssistantClient.DEFAULT_OPENAI_ENDPOINT)
+            ?: AiAssistantClient.DEFAULT_OPENAI_ENDPOINT
+        set(value) = prefs.edit()
+            .putString(
+                KEY_AI_OPENAI_ENDPOINT,
+                value.trim().ifEmpty { AiAssistantClient.DEFAULT_OPENAI_ENDPOINT }
+            )
+            .apply()
+
+    fun getAiConfig(): AiConfig = AiConfig(
+        provider = aiProvider,
+        apiKey = aiApiKey,
+        model = aiModel,
+        openAiEndpoint = aiOpenAiEndpoint
+    )
+
+    fun createUserFrequencyStore(): UserFrequencyStore = object : UserFrequencyStore {
+        private val unigramCache = HashMap<String, Int>()
+        private val bigramCache = HashMap<String, Int>()
+
+        init {
+            for ((key, value) in userFreqPrefs.all) {
+                val count = value as? Int ?: continue
+                if (count <= 0) continue
+                when {
+                    key.startsWith("U|") -> unigramCache[key] = count
+                    key.startsWith("B|") -> bigramCache[key] = count
+                }
+            }
+        }
+
+        override val hasUnigrams: Boolean get() = unigramCache.isNotEmpty()
+        override val hasBigrams: Boolean get() = bigramCache.isNotEmpty()
+
+        override fun getUnigramCount(word: String, zhuyin: String): Int =
+            if (unigramCache.isEmpty()) 0 else (unigramCache["U|$word|$zhuyin"] ?: 0)
+
+        override fun incrementUnigramCount(word: String, zhuyin: String): Int {
+            val key = "U|$word|$zhuyin"
+            val next = (unigramCache[key] ?: 0) + 1
+            unigramCache[key] = next
+            userFreqPrefs.edit().putInt(key, next).apply()
+            return next
+        }
+
+        override fun getBigramCount(prevWord: String, nextWord: String): Int =
+            if (bigramCache.isEmpty()) 0 else (bigramCache["B|$prevWord>$nextWord"] ?: 0)
+
+        override fun incrementBigramCount(prevWord: String, nextWord: String): Int {
+            val key = "B|$prevWord>$nextWord"
+            val next = (bigramCache[key] ?: 0) + 1
+            bigramCache[key] = next
             userFreqPrefs.edit().putInt(key, next).apply()
             return next
         }
@@ -58,5 +117,9 @@ class ImePreferences(context: Context) {
         private const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         private const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         private const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"
+        private const val KEY_AI_PROVIDER = "ai_provider"
+        private const val KEY_AI_API_KEY = "ai_api_key"
+        private const val KEY_AI_MODEL = "ai_model"
+        private const val KEY_AI_OPENAI_ENDPOINT = "ai_openai_endpoint"
     }
 }
