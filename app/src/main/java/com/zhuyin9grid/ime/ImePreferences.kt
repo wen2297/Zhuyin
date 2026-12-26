@@ -27,9 +27,17 @@ class ImePreferences(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_LAYOUT_PRESET, value.prefValue).apply()
 
-    var showFiveToneBar: Boolean
-        get() = prefs.getBoolean(KEY_SHOW_FIVE_TONE_BAR, true)
-        set(value) = prefs.edit().putBoolean(KEY_SHOW_FIVE_TONE_BAR, value).apply()
+    var themePreset: KeyboardThemePreset
+        get() = KeyboardThemePreset.fromPrefValue(
+            prefs.getString(KEY_THEME_PRESET, KeyboardThemePreset.DEFAULT.prefValue)
+        )
+        set(value) = prefs.edit().putString(KEY_THEME_PRESET, value.prefValue).apply()
+
+    var keyCapStyle: KeyCapStyle
+        get() = KeyCapStyle.fromPrefValue(
+            prefs.getString(KEY_KEYCAP_STYLE, KeyCapStyle.DEFAULT.prefValue)
+        )
+        set(value) = prefs.edit().putString(KEY_KEYCAP_STYLE, value.prefValue).apply()
 
     var autoSegment: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
@@ -141,7 +149,8 @@ class ImePreferences(context: Context) {
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val USER_FREQ_PREFS_NAME = "zhuyin9grid_user_freq"
         const val KEY_LAYOUT_PRESET = "zhuyin_layout_preset"
-        const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
+        const val KEY_THEME_PRESET = "keyboard_theme_preset"
+        const val KEY_KEYCAP_STYLE = "keyboard_keycap_style"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"

@@ -85,8 +85,9 @@ class MainActivity : AppCompatActivity() {
         val etTestInput = findViewById<EditText>(R.id.et_test_input)
         val btnClearTest = findViewById<MaterialButton>(R.id.btn_clear_test)
 
-        setupLayoutPresetSection()
+        setupThemeSection()
         setupInputBehaviorSection()
+        setupLayoutPresetSection()
 
         btnEnableIme.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -135,14 +136,63 @@ class MainActivity : AppCompatActivity() {
         updateImeStatus()
     }
 
+    private fun setupThemeSection() {
+        val radioGroup = findViewById<RadioGroup>(R.id.radio_group_theme)
+        val themePairs = listOf(
+            R.id.rb_theme_dynamic to KeyboardThemePreset.DYNAMIC,
+            R.id.rb_theme_gboard_light to KeyboardThemePreset.GBOARD_LIGHT,
+            R.id.rb_theme_warm_blush to KeyboardThemePreset.WARM_BLUSH,
+            R.id.rb_theme_amoled to KeyboardThemePreset.AMOLED_BLACK
+        )
+
+        for ((id, theme) in themePairs) {
+            findViewById<MaterialRadioButton>(id).text = "${theme.displayName}\n${theme.subtitle}"
+        }
+
+        val initialId = themePairs.firstOrNull { it.second == prefs.themePreset }?.first
+            ?: R.id.rb_theme_dynamic
+        radioGroup.check(initialId)
+
+        radioGroup.setOnCheckedChangeListener { _, checkedId ->
+            val selected = themePairs.firstOrNull { it.first == checkedId }?.second ?: return@setOnCheckedChangeListener
+            prefs.themePreset = selected
+        }
+    }
+
+    private fun setupInputBehaviorSection() {
+        val toggleKeycapStyle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_keycap_style)
+        val switchAutoSegment = findViewById<MaterialSwitch>(R.id.switch_auto_segment)
+
+        toggleKeycapStyle.check(
+            if (prefs.keyCapStyle == KeyCapStyle.SINGLE_LINE) {
+                R.id.btn_keycap_single
+            } else {
+                R.id.btn_keycap_grid
+            }
+        )
+        toggleKeycapStyle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.keyCapStyle = if (checkedId == R.id.btn_keycap_single) {
+                KeyCapStyle.SINGLE_LINE
+            } else {
+                KeyCapStyle.GRID_2X2
+            }
+        }
+
+        switchAutoSegment.isChecked = prefs.autoSegment
+        switchAutoSegment.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoSegment = isChecked
+        }
+    }
+
     private fun setupLayoutPresetSection() {
         val radioGroup = findViewById<RadioGroup>(R.id.radio_group_layout_preset)
         val buttonPresetPairs = listOf(
-            R.id.rb_layout_samsung to ZhuyinLayoutPreset.SAMSUNG_10,
+            R.id.rb_layout_traditional to ZhuyinLayoutPreset.TRADITIONAL_10,
             R.id.rb_layout_htc to ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
             R.id.rb_layout_light to ZhuyinLayoutPreset.IMPROVED_11_LIGHT,
             R.id.rb_layout_medium to ZhuyinLayoutPreset.IMPROVED_11_MEDIUM,
-            R.id.rb_layout_traditional to ZhuyinLayoutPreset.TRADITIONAL_10
+            R.id.rb_layout_samsung to ZhuyinLayoutPreset.SAMSUNG_10
         )
 
         for ((id, preset) in buttonPresetPairs) {
@@ -150,27 +200,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         val initialCheckedId = buttonPresetPairs.firstOrNull { it.second == prefs.layoutPreset }?.first
-            ?: R.id.rb_layout_htc
+            ?: R.id.rb_layout_traditional
         radioGroup.check(initialCheckedId)
 
         radioGroup.setOnCheckedChangeListener { _, checkedId ->
             val selected = buttonPresetPairs.firstOrNull { it.first == checkedId }?.second ?: return@setOnCheckedChangeListener
             prefs.layoutPreset = selected
-        }
-    }
-
-    private fun setupInputBehaviorSection() {
-        val switchFiveTone = findViewById<MaterialSwitch>(R.id.switch_five_tone)
-        val switchAutoSegment = findViewById<MaterialSwitch>(R.id.switch_auto_segment)
-
-        switchFiveTone.isChecked = prefs.showFiveToneBar
-        switchFiveTone.setOnCheckedChangeListener { _, isChecked ->
-            prefs.showFiveToneBar = isChecked
-        }
-
-        switchAutoSegment.isChecked = prefs.autoSegment
-        switchAutoSegment.setOnCheckedChangeListener { _, isChecked ->
-            prefs.autoSegment = isChecked
         }
     }
 

@@ -5,7 +5,7 @@
     <string name="subtype_zhuyin_9grid">繁體中文（九宮格注音）</string>
 
     <string name="main_title">九宮格注音輸入法</string>
-    <string name="main_subtitle">聲韻混編低撞音 · DAG+Viterbi 連打 · 五聲常駐 · 按需 AI</string>
+    <string name="main_subtitle">Gboard 風格 4×5 精簡排版 · Material You 主題 · Viterbi 連打 · 按需 AI</string>
 
     <string name="section_setup">快速啟用步驟</string>
     <string name="step1_enable_ime">步驟 1：前往系統設定啟用輸入法</string>
@@ -13,16 +13,20 @@
     <string name="ime_status_enabled">狀態：已啟用「九宮格注音」</string>
     <string name="ime_status_disabled">狀態：尚未在系統設定中啟用</string>
 
+    <string name="section_theme">鍵盤主題與 Material You（即時切換）</string>
+    <string name="theme_summary">支援 Android 12+ 跟隨桌布動態取色，切換後下方鍵盤與系統底欄立即同步變色。</string>
+
     <string name="section_layout_preset">九宮格分組（即時切換生效）</string>
-    <string name="layout_preset_summary">採用聲韻混編降低同鍵撞音率，點選後下方鍵盤立即重繪並於背景重建索引。</string>
+    <string name="layout_preset_summary">預設採標準 4×5 九宮格，亦可自由切換 4 套低撞音聲韻混編方案，背景自動重建索引。</string>
 
-    <string name="section_input_behavior">輸入與顯示選項</string>
-    <string name="pref_five_tone_title">五聲常駐橫列</string>
-    <string name="pref_five_tone_summary">於候選列下方常駐「ˉ一 ˊ二 ˇ三 ˋ四 ˙輕」快捷聲調列，關閉可節省高度</string>
+    <string name="section_input_behavior">排版與輸入行為</string>
+    <string name="pref_keycap_style">鍵帽字體排版</string>
+    <string name="keycap_style_grid">2×2 雙行</string>
+    <string name="keycap_style_single">單行寬鬆</string>
     <string name="pref_auto_segment_title">自動切字連打</string>
-    <string name="pref_auto_segment_summary">開啟時連續多字自動以 Viterbi 斷詞；關閉時由聲調鍵、空格或「不限」手動斷音</string>
+    <string name="pref_auto_segment_summary">開啟時連續多字自動以 Viterbi 斷詞；關閉時由聲調鍵或空白鍵手動斷音</string>
 
-    <string name="section_preferences">鍵盤手感與外觀</string>
+    <string name="section_preferences">鍵盤手感與尺寸</string>
     <string name="pref_haptic_title">按鍵觸覺震動回饋</string>
     <string name="pref_haptic_summary">點擊、滑動與長按按鍵時提供輕微震動回饋</string>
     <string name="pref_keyboard_height">鍵盤高度調整</string>
@@ -34,7 +38,7 @@
     <string name="bottom_inset_value_format">+%1$d dp</string>
 
     <string name="section_ai_settings">✨ 按需 AI 工具列設定</string>
-    <string name="ai_settings_summary">僅於主動點擊鍵盤「✨」按鈕時連網，平常打字零連網、零延遲。金鑰僅存於本機私有儲存空間。</string>
+    <string name="ai_settings_summary">僅於主動點擊鍵盤左上「✨」圖示時連網，平常打字零連網、零延遲。金鑰僅存於本機私有儲存空間。</string>
     <string name="ai_provider_gemini">Gemini REST</string>
     <string name="ai_provider_openai">OpenAI 相容</string>
     <string name="ai_hint_api_key">API Key（本機私有儲存）</string>
@@ -46,7 +50,6 @@
     <string name="ai_test_success">連線成功！模型回應：%1$s</string>
     <string name="ai_test_failed">連線失敗：%1$s</string>
 
-    <string name="ai_toolbar_icon">✨</string>
     <string name="ai_action_proofread">整句校正</string>
     <string name="ai_action_polish">語氣潤飾</string>
     <string name="ai_action_zh_to_en">中翻英</string>
@@ -55,29 +58,31 @@
     <string name="ai_no_text_prompt">目前輸入框無可處理的文字</string>
     <string name="ai_loading_prompt">✨ %1$s 處理中…</string>
 
-    <string name="section_test_area">即時試打區</string>
-    <string name="test_input_hint">試打看看…（切換上方分組或開關，鍵盤即時更新）</string>
+    <string name="test_input_hint">試打看看…（切換主題、排版或分組，鍵盤即時更新）</string>
     <string name="btn_clear_test">清除</string>
 
-    <string name="key_retype">重輸</string>
+    <string name="no_candidates_hint">無符合候選（可點重打圖示清除）</string>
+    <string name="key_retype">重打</string>
     <string name="key_undo_clear">復原</string>
     <string name="key_any_tone">不限</string>
-    <string name="key_space">空格</string>
-    <string name="key_enter">↵</string>
+    <string name="key_space">空白</string>
+    <string name="key_first_tone">一聲</string>
+    <string name="key_confirm_top">確認</string>
     <string name="action_search">搜尋</string>
     <string name="action_send">傳送</string>
     <string name="action_go">前往</string>
     <string name="action_next">下一格</string>
     <string name="action_done">完成</string>
-    <string name="action_newline">↵</string>
     <string name="key_mode_zhuyin">注音</string>
-    <string name="key_mode_num">123</string>
-    <string name="key_mode_sym">#@&amp;</string>
-    <string name="key_mode_punct">。，</string>
-    <string name="key_mode_lang">中/英</string>
+    <string name="key_mode_num_q">\?123</string>
     <string name="key_mode_abc">ABC</string>
     <string name="cd_backspace">刪除</string>
     <string name="cd_shift">大小寫切換</string>
     <string name="cd_ai_toolbar">AI 工具列</string>
-    <string name="cd_emoji">表情符號</string>
+    <string name="cd_settings">輸入法設定</string>
+    <string name="cd_hide_keyboard">收起鍵盤</string>
+    <string name="cd_expand_candidates">展開候選字</string>
+    <string name="cd_switch_lang">切換中英文</string>
+    <string name="cd_action_enter">換行或送出</string>
+    <string name="cd_clear_or_punct">清除或標點</string>
 </resources>

@@ -48,7 +48,7 @@ enum class ZhuyinLayoutPreset(
     HTC_TOUCHPAL_11(
         prefValue = "htc_touchpal_11",
         displayName = "HTC / 觸寶 11 組（同 SwiftKey）",
-        subtitle = "經典 11 鍵低撞音聲韻混編（預設）",
+        subtitle = "經典 11 鍵低撞音聲韻混編",
         gridSlots = listOf(
             KeySlotSpec('0', "ㄅㄉㄚ"),
             KeySlotSpec('1', "ㄍㄐㄞ"),
@@ -101,8 +101,8 @@ enum class ZhuyinLayoutPreset(
     ),
     TRADITIONAL_10(
         prefValue = "traditional_10",
-        displayName = "傳統 10 組",
-        subtitle = "ㄅㄆㄇㄈ 順序分組（1~9, 0）",
+        displayName = "標準九宮格（10 組・預設）",
+        subtitle = "ㄅㄆㄇㄈ 順序九宮格 · 底部居中 ㄧㄨㄩㄦ",
         gridSlots = listOf(
             KeySlotSpec('1', "ㄅㄆㄇㄈ"),
             KeySlotSpec('2', "ㄉㄊㄋㄌ"),
@@ -117,6 +117,9 @@ enum class ZhuyinLayoutPreset(
             null
         )
     );
+
+    val isElevenKeyLayout: Boolean
+        get() = gridSlots.getOrNull(10) != null
 
     val keyToSymbols: Map<Char, String> = linkedMapOf<Char, String>().apply {
         for (slot in gridSlots) {
@@ -151,7 +154,17 @@ enum class ZhuyinLayoutPreset(
     }
 
     companion object {
-        val DEFAULT: ZhuyinLayoutPreset = HTC_TOUCHPAL_11
+        val DEFAULT: ZhuyinLayoutPreset = TRADITIONAL_10
+
+        fun formatKeyCapLabel(symbols: String, style: KeyCapStyle, forceSingleLine: Boolean = false): String {
+            if (forceSingleLine || style == KeyCapStyle.SINGLE_LINE || symbols.length <= 2) {
+                return symbols.toCharArray().joinToString(" ")
+            }
+            return when (symbols.length) {
+                3 -> "${symbols[0]} ${symbols[1]}\n${symbols[2]}"
+                else -> "${symbols[0]} ${symbols[1]}\n${symbols[2]} ${symbols[3]}"
+            }
+        }
 
         fun fromPrefValue(value: String?): ZhuyinLayoutPreset =
             entries.firstOrNull { it.prefValue == value } ?: DEFAULT
