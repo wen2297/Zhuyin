@@ -12,62 +12,39 @@
         <item name="android:colorBackground">@color/md_theme_surface</item>
     </style>
 
-    <style name="ZhuyinKeyButton">
+    <style name="ZhuyinMainKey">
         <item name="android:background">@drawable/bg_key_primary</item>
+        <item name="android:textColor">@color/kb_key_text</item>
+        <item name="android:textSize">17sp</item>
+        <item name="android:textStyle">normal</item>
+        <item name="android:letterSpacing">0.03</item>
+        <item name="android:gravity">center</item>
         <item name="android:clickable">true</item>
         <item name="android:focusable">true</item>
-        <item name="android:gravity">center</item>
-        <item name="android:orientation">vertical</item>
-        <item name="android:paddingStart">2dp</item>
-        <item name="android:paddingEnd">2dp</item>
-        <item name="android:paddingTop">2dp</item>
-        <item name="android:paddingBottom">2dp</item>
+        <item name="android:includeFontPadding">false</item>
+        <item name="android:maxLines">1</item>
     </style>
 
     <style name="ZhuyinFuncKey">
         <item name="android:background">@drawable/bg_key_function</item>
         <item name="android:textColor">@color/kb_func_text</item>
-        <item name="android:textSize">15sp</item>
-        <item name="android:textStyle">bold</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textStyle">normal</item>
         <item name="android:gravity">center</item>
         <item name="android:clickable">true</item>
         <item name="android:focusable">true</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
-
-    <style name="ZhuyinToneKey">
-        <item name="android:background">@drawable/bg_key_function</item>
-        <item name="android:textColor">@color/kb_func_text</item>
-        <item name="android:textSize">17sp</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:gravity">center</item>
-        <item name="android:clickable">true</item>
-        <item name="android:focusable">true</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
-
-    <style name="ZhuyinKeyDigit">
-        <item name="android:textColor">@color/kb_key_subtext</item>
-        <item name="android:textSize">10sp</item>
-        <item name="android:includeFontPadding">false</item>
-    </style>
-
-    <style name="ZhuyinKeyLabel">
-        <item name="android:textColor">@color/kb_key_text</item>
-        <item name="android:textSize">16sp</item>
-        <item name="android:textStyle">bold</item>
-        <item name="android:letterSpacing">0.04</item>
         <item name="android:includeFontPadding">false</item>
         <item name="android:maxLines">1</item>
     </style>
 
-    <style name="QwertyKey">
-        <item name="android:background">@drawable/bg_key_primary</item>
-        <item name="android:textColor">@color/kb_key_text</item>
-        <item name="android:textSize">18sp</item>
+    <style name="ZhuyinFiveToneKey">
+        <item name="android:background">@drawable/bg_key_tone</item>
+        <item name="android:textColor">@color/kb_tone_text</item>
+        <item name="android:textSize">14sp</item>
         <item name="android:gravity">center</item>
         <item name="android:clickable">true</item>
         <item name="android:focusable">true</item>
         <item name="android:includeFontPadding">false</item>
+        <item name="android:maxLines">1</item>
     </style>
 </resources>

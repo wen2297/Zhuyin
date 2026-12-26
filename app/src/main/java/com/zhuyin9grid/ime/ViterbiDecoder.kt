@@ -4,18 +4,26 @@ import kotlin.math.ln
 
 /**
  * Parsed representation of user input separating phonetic tokens (Digit / ExactSymbol)
- * from hard tone & syllable boundary anchors (ToneAnchor).
+ * from hard tone anchors (ToneAnchor) and explicit toneless syllable breaks (SyllableBreak).
  */
 data class ParsedInput(
+    val layout: ZhuyinLayoutPreset,
     val phoneticTokens: List<InputToken>,
     val digits: CharArray,
     val digitString: String,
     val hasExactSymbolConstraint: Boolean,
     val toneAnchors: Array<ZhuyinTone?>,
-    val rawCountAfterPhonetic: IntArray
+    /**
+     * Length = phoneticTokens.size + 1.
+     * `hardBreaks[p]` is true when the user inserted a ToneAnchor or SyllableBreak right after phonetic index `p`.
+     */
+    val hardBreaks: BooleanArray,
+    val rawCountAfterPhonetic: IntArray,
+    val autoSegment: Boolean
 ) {
     val phoneticLength: Int get() = phoneticTokens.size
     val hasAnyAnchor: Boolean get() = toneAnchors.any { it != null }
+    val hasAnyBreak: Boolean get() = hardBreaks.any { it }
 
     fun matchesEntryAt(entry: DictEntry, start: Int, end: Int): Boolean {
         val len = end - start
@@ -23,19 +31,43 @@ data class ParsedInput(
 
         if (hasExactSymbolConstraint) {
             for (k in 0 until len) {
-                if (!phoneticTokens[start + k].matchesSymbol(entry.phoneticOnly[k])) {
+                if (!phoneticTokens[start + k].matchesSymbol(entry.phoneticOnly[k], layout)) {
                     return false
                 }
             }
         }
 
-        if (!hasAnyAnchor) return true
+        // In manual segmentation mode (autoSegment == false), syllable boundaries inside
+        // an entry MUST coincide with explicit user breaks (tone anchor / syllable break),
+        // and segments between breaks cannot be silently split into multiple syllables.
+        if (!autoSegment) {
+            var cum = start
+            for (idx in entry.syllables.indices) {
+                val syl = entry.syllables[idx]
+                val nextCum = cum + syl.phonetic.length
+                for (mid in (cum + 1) until nextCum) {
+                    if (hardBreaks[mid]) return false
+                }
+                val isLast = idx == entry.syllables.lastIndex
+                if (!isLast && !hardBreaks[nextCum]) {
+                    return false
+                }
+                val requiredTone = toneAnchors[nextCum]
+                if (requiredTone != null && syl.tone != requiredTone) {
+                    return false
+                }
+                cum = nextCum
+            }
+            return cum == end
+        }
+
+        if (!hasAnyBreak) return true
 
         var cum = start
         for (syl in entry.syllables) {
             val nextCum = cum + syl.phonetic.length
             for (mid in (cum + 1) until nextCum) {
-                if (toneAnchors[mid] != null) return false
+                if (hardBreaks[mid]) return false
             }
             val requiredTone = toneAnchors[nextCum]
             if (requiredTone != null && syl.tone != requiredTone) {
@@ -47,11 +79,18 @@ data class ParsedInput(
     }
 
     companion object {
-        fun parse(rawTokens: List<InputToken>, trailingToneFilter: ZhuyinTone = ZhuyinTone.ANY): ParsedInput {
+        fun parse(
+            rawTokens: List<InputToken>,
+            layout: ZhuyinLayoutPreset,
+            trailingToneFilter: ZhuyinTone = ZhuyinTone.ANY,
+            autoSegment: Boolean = true
+        ): ParsedInput {
             val phonetics = ArrayList<InputToken>(rawTokens.size)
             val anchorList = ArrayList<ZhuyinTone?>(rawTokens.size + 1)
+            val breakList = ArrayList<Boolean>(rawTokens.size + 1)
             val rawCounts = ArrayList<Int>(rawTokens.size + 1)
             anchorList.add(null)
+            breakList.add(false)
             rawCounts.add(0)
 
             var hasExact = false
@@ -60,6 +99,7 @@ data class ParsedInput(
                     is InputToken.Digit -> {
                         phonetics.add(token)
                         anchorList.add(null)
+                        breakList.add(false)
                         rawCounts.add(idx + 1)
                     }
 
@@ -67,12 +107,22 @@ data class ParsedInput(
                         hasExact = true
                         phonetics.add(token)
                         anchorList.add(null)
+                        breakList.add(false)
                         rawCounts.add(idx + 1)
                     }
 
                     is InputToken.ToneAnchor -> {
                         if (phonetics.isNotEmpty()) {
                             anchorList[phonetics.size] = token.tone
+                            breakList[phonetics.size] = true
+                            rawCounts[phonetics.size] = idx + 1
+                        }
+                    }
+
+                    InputToken.SyllableBreak -> {
+                        if (phonetics.isNotEmpty()) {
+                            anchorList[phonetics.size] = null
+                            breakList[phonetics.size] = true
                             rawCounts[phonetics.size] = idx + 1
                         }
                     }
@@ -81,16 +131,20 @@ data class ParsedInput(
 
             if (trailingToneFilter != ZhuyinTone.ANY && phonetics.isNotEmpty()) {
                 anchorList[phonetics.size] = trailingToneFilter
+                breakList[phonetics.size] = true
             }
 
-            val digitChars = CharArray(phonetics.size) { phonetics[it].digit }
+            val keyChars = CharArray(phonetics.size) { phonetics[it].keyCodeFor(layout) }
             return ParsedInput(
+                layout = layout,
                 phoneticTokens = phonetics,
-                digits = digitChars,
-                digitString = String(digitChars),
+                digits = keyChars,
+                digitString = String(keyChars),
                 hasExactSymbolConstraint = hasExact,
                 toneAnchors = anchorList.toTypedArray(),
-                rawCountAfterPhonetic = rawCounts.toIntArray()
+                hardBreaks = breakList.toBooleanArray(),
+                rawCountAfterPhonetic = rawCounts.toIntArray(),
+                autoSegment = autoSegment
             )
         }
     }
@@ -98,8 +152,8 @@ data class ParsedInput(
 
 /**
  * Low-latency DAG + Viterbi Beam Search (Top-K) continuous Zhuyin decoder.
- * Uses O(1) linked backpointer nodes and precomputed negative log-probabilities
- * so multi-syllable decoding completes well within the < 5ms budget.
+ * Works identically across all 5 Zhuyin layouts (10-group & 11-group) and respects
+ * both auto-segmentation and manual-break modes.
  */
 class ViterbiDecoder(
     private val trie: ZhuyinTrie,
@@ -137,12 +191,15 @@ class ViterbiDecoder(
         val spanBuffer = ArrayList<DictEntry>(maxEdgesPerSpan * 2)
 
         for (i in 0 until n) {
+            if (!parsed.autoSegment && i > 0 && !parsed.hardBreaks[i]) continue
             val incoming = dp[i] ?: continue
             if (incoming.isEmpty()) continue
 
             trie.walkMatchesFrom(parsed.digits, i) { j, rawEntries ->
+                if (!parsed.autoSegment && j < n && !parsed.hardBreaks[j]) return@walkMatchesFrom
                 spanBuffer.clear()
-                val spanLimit = if (n >= 6 && j - i <= 3) SINGLE_CHAR_LONG_SENTENCE_LIMIT else maxEdgesPerSpan
+                val spanLimit =
+                    if (n >= 6 && j - i <= 3) SINGLE_CHAR_LONG_SENTENCE_LIMIT else maxEdgesPerSpan
                 collectTopSpanEntries(rawEntries, parsed, i, j, spanLimit, hasUnigrams, spanBuffer)
                 if (spanBuffer.isEmpty()) return@walkMatchesFrom
 
@@ -196,7 +253,6 @@ class ViterbiDecoder(
         out: ArrayList<DictEntry>
     ) {
         if (!hasUnigrams) {
-            // Fast path: rawEntries in ZhuyinTrie are already sorted by baseFreq descending
             for (idx in 0 until rawEntries.size) {
                 val entry = rawEntries[idx]
                 if (!parsed.matchesEntryAt(entry, start, end)) continue

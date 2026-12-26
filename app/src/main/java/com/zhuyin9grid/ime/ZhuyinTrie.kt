@@ -3,13 +3,13 @@ package com.zhuyin9grid.ime
 import java.util.ArrayDeque
 
 /**
- * Compact 10-way prefix Trie indexed by T9 digits ('0'..'9') for sub-millisecond
- * exact lookup, DAG edge enumeration, and prefix completion.
+ * Compact 11-way prefix Trie indexed by keypad key codes ('0'..'9' and 'A' for 11-group layouts)
+ * for sub-millisecond exact lookup, zero-allocation DAG walks, and BFS prefix completions.
  */
 class ZhuyinTrie {
 
     class TrieNode {
-        val children: Array<TrieNode?> = arrayOfNulls(10)
+        val children: Array<TrieNode?> = arrayOfNulls(BRANCH_FACTOR)
         var entries: MutableList<DictEntry>? = null
     }
 
@@ -19,7 +19,7 @@ class ZhuyinTrie {
         private set
 
     fun clear() {
-        for (i in 0 until 10) {
+        for (i in 0 until BRANCH_FACTOR) {
             root.children[i] = null
         }
         root.entries = null
@@ -31,8 +31,8 @@ class ZhuyinTrie {
         if (key.isEmpty()) return
         var node = root
         for (i in key.indices) {
-            val idx = key[i] - '0'
-            if (idx !in 0..9) return
+            val idx = ZhuyinLayoutPreset.keyCodeToBranchIndex(key[i])
+            if (idx !in 0 until BRANCH_FACTOR) return
             var child = node.children[idx]
             if (child == null) {
                 child = TrieNode()
@@ -53,32 +53,32 @@ class ZhuyinTrie {
         while (stack.isNotEmpty()) {
             val node = stack.pop()
             node.entries?.sortByDescending { it.baseFreq }
-            for (i in 0 until 10) {
+            for (i in 0 until BRANCH_FACTOR) {
                 node.children[i]?.let { stack.push(it) }
             }
         }
     }
 
-    fun findExact(digits: String): List<DictEntry> {
-        val node = findNode(digits) ?: return emptyList()
+    fun findExact(keyCodes: String): List<DictEntry> {
+        val node = findNode(keyCodes) ?: return emptyList()
         return node.entries ?: emptyList()
     }
 
     /**
-     * Walks the Trie starting from [digits][[start]] without allocating substrings,
+     * Walks the Trie starting from [keyCodes][[start]] without allocating substrings,
      * invoking [onMatch] for every end offset `endExclusive` that has dictionary entries.
      */
     inline fun walkMatchesFrom(
-        digits: CharArray,
+        keyCodes: CharArray,
         start: Int,
         maxLength: Int = maxKeyLength,
         onMatch: (endExclusive: Int, entries: List<DictEntry>) -> Unit
     ) {
         var node = root
-        val limit = minOf(digits.size, start + maxLength)
+        val limit = minOf(keyCodes.size, start + maxLength)
         for (pos in start until limit) {
-            val idx = digits[pos] - '0'
-            if (idx !in 0..9) break
+            val idx = ZhuyinLayoutPreset.keyCodeToBranchIndex(keyCodes[pos])
+            if (idx !in 0 until BRANCH_FACTOR) break
             val next = node.children[idx] ?: break
             node = next
             val list = node.entries
@@ -89,20 +89,20 @@ class ZhuyinTrie {
     }
 
     /**
-     * Collects prefix completion entries strictly longer than [digits] using BFS
+     * Collects prefix completion entries strictly longer than [keyCodes] using BFS
      * (shorter completions first, highest-frequency entries per node first).
      */
     fun findPrefixCompletions(
-        digits: String,
+        keyCodes: String,
         maxEntries: Int = 50,
         maxPerNode: Int = 5,
         filter: (DictEntry) -> Boolean = { true }
     ): List<DictEntry> {
-        val startNode = findNode(digits) ?: return emptyList()
+        val startNode = findNode(keyCodes) ?: return emptyList()
         val result = ArrayList<DictEntry>(minOf(maxEntries, 32))
         val queue = ArrayDeque<TrieNode>()
 
-        for (i in 0 until 10) {
+        for (i in 0 until BRANCH_FACTOR) {
             startNode.children[i]?.let { queue.addLast(it) }
         }
 
@@ -120,7 +120,7 @@ class ZhuyinTrie {
                 }
             }
             if (result.size < maxEntries) {
-                for (i in 0 until 10) {
+                for (i in 0 until BRANCH_FACTOR) {
                     node.children[i]?.let { queue.addLast(it) }
                 }
             }
@@ -128,13 +128,17 @@ class ZhuyinTrie {
         return result
     }
 
-    private fun findNode(digits: String): TrieNode? {
+    private fun findNode(keyCodes: String): TrieNode? {
         var node = root
-        for (i in digits.indices) {
-            val idx = digits[i] - '0'
-            if (idx !in 0..9) return null
+        for (i in keyCodes.indices) {
+            val idx = ZhuyinLayoutPreset.keyCodeToBranchIndex(keyCodes[i])
+            if (idx !in 0 until BRANCH_FACTOR) return null
             node = node.children[idx] ?: return null
         }
         return node
+    }
+
+    companion object {
+        const val BRANCH_FACTOR = 11
     }
 }

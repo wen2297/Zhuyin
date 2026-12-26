@@ -6,6 +6,8 @@ import android.os.Bundle
 import android.provider.Settings
 import android.view.View
 import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
@@ -17,6 +19,7 @@ import androidx.core.widget.doAfterTextChanged
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.slider.Slider
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
@@ -79,8 +82,11 @@ class MainActivity : AppCompatActivity() {
         val toggleHeight = findViewById<MaterialButtonToggleGroup>(R.id.toggle_keyboard_height)
         val sliderBottomInset = findViewById<Slider>(R.id.slider_bottom_inset)
         val tvBottomInsetValue = findViewById<TextView>(R.id.tv_bottom_inset_value)
-        val etTestInput = findViewById<TextInputEditText>(R.id.et_test_input)
+        val etTestInput = findViewById<EditText>(R.id.et_test_input)
         val btnClearTest = findViewById<MaterialButton>(R.id.btn_clear_test)
+
+        setupLayoutPresetSection()
+        setupInputBehaviorSection()
 
         btnEnableIme.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -127,6 +133,45 @@ class MainActivity : AppCompatActivity() {
         }
 
         updateImeStatus()
+    }
+
+    private fun setupLayoutPresetSection() {
+        val radioGroup = findViewById<RadioGroup>(R.id.radio_group_layout_preset)
+        val buttonPresetPairs = listOf(
+            R.id.rb_layout_samsung to ZhuyinLayoutPreset.SAMSUNG_10,
+            R.id.rb_layout_htc to ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+            R.id.rb_layout_light to ZhuyinLayoutPreset.IMPROVED_11_LIGHT,
+            R.id.rb_layout_medium to ZhuyinLayoutPreset.IMPROVED_11_MEDIUM,
+            R.id.rb_layout_traditional to ZhuyinLayoutPreset.TRADITIONAL_10
+        )
+
+        for ((id, preset) in buttonPresetPairs) {
+            findViewById<MaterialRadioButton>(id).text = "${preset.displayName}\n${preset.subtitle}"
+        }
+
+        val initialCheckedId = buttonPresetPairs.firstOrNull { it.second == prefs.layoutPreset }?.first
+            ?: R.id.rb_layout_htc
+        radioGroup.check(initialCheckedId)
+
+        radioGroup.setOnCheckedChangeListener { _, checkedId ->
+            val selected = buttonPresetPairs.firstOrNull { it.first == checkedId }?.second ?: return@setOnCheckedChangeListener
+            prefs.layoutPreset = selected
+        }
+    }
+
+    private fun setupInputBehaviorSection() {
+        val switchFiveTone = findViewById<MaterialSwitch>(R.id.switch_five_tone)
+        val switchAutoSegment = findViewById<MaterialSwitch>(R.id.switch_auto_segment)
+
+        switchFiveTone.isChecked = prefs.showFiveToneBar
+        switchFiveTone.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showFiveToneBar = isChecked
+        }
+
+        switchAutoSegment.isChecked = prefs.autoSegment
+        switchAutoSegment.setOnCheckedChangeListener { _, isChecked ->
+            prefs.autoSegment = isChecked
+        }
     }
 
     private fun setupAiSettingsSection() {

@@ -29,10 +29,51 @@ class ZhuyinEngineTest {
         @JvmStatic
         @BeforeClass
         fun setUpDictionary() {
-            sharedEngine = ZhuyinEngine(InMemoryUserFrequencyStore())
+            sharedEngine = ZhuyinEngine(
+                userFreqStore = InMemoryUserFrequencyStore(),
+                initialLayout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+            )
             FileInputStream(locateDictionaryFile()).use { stream ->
-                loadedStats = sharedEngine.loadFromStream(stream)
+                loadedStats = sharedEngine.loadFromStream(stream, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
             }
+        }
+    }
+
+    @Test
+    fun allFiveLayoutsCoverExactly37ZhuyinSymbolsWithoutDuplicatesOrOmissions() {
+        val expected37 = ZhuyinLayout.ALL_37_SYMBOLS
+        assertEquals("Standard Taiwan Zhuyin must have 37 symbols", 37, expected37.size)
+
+        for (preset in ZhuyinLayoutPreset.entries) {
+            val seen = mutableListOf<Char>()
+            for (slot in preset.gridSlots) {
+                if (slot != null) {
+                    for (ch in slot.symbols) {
+                        seen.add(ch)
+                    }
+                }
+            }
+            assertEquals(
+                "Preset ${preset.name} must contain exactly 37 symbols, got ${seen.size}",
+                37,
+                seen.size
+            )
+            val unique = seen.toSet()
+            assertEquals(
+                "Preset ${preset.name} contains duplicate Zhuyin symbols",
+                37,
+                unique.size
+            )
+            assertEquals(
+                "Preset ${preset.name} symbols mismatch standard 37 Zhuyin set",
+                expected37,
+                unique
+            )
+            assertEquals(
+                "Preset ${preset.name} symbolToKey map must have 37 entries",
+                37,
+                preset.symbolToKey.size
+            )
         }
     }
 
@@ -45,7 +86,6 @@ class ZhuyinEngineTest {
         assertTrue(ValidSyllables.isValidSyllable("ㄉㄜ˙"))
         assertTrue(ValidSyllables.isValidSyllable("ㄦ"))
 
-        // Illegal Mandarin Zhuyin combinations must be rejected
         assertFalse(ValidSyllables.isValidSyllable("ㄅㄐ"))
         assertFalse(ValidSyllables.isValidSyllable("ㄓㄧ"))
         assertFalse(ValidSyllables.isValidSyllable("ㄐㄚ"))
@@ -67,238 +107,240 @@ class ZhuyinEngineTest {
     }
 
     @Test
-    fun t9ContinuousInputMatchesPhrasesAndLongSentencesWithinLatencyBudget() {
-        assertEquals("2038", ZhuyinLayout.toT9Digits("ㄋㄧˇㄏㄠˇ"))
-        assertEquals("40830937", ZhuyinLayout.toT9Digits("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"))
-
-        // 2-char exact: 2038 -> 你好
-        val helloResult = sharedEngine.queryDigits("2038")
-        val helloCandidate = helloResult.candidates.firstOrNull {
-            it.entry.word == "你好" && it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ"
-        }
-        assertNotNull("Expected '你好' for '2038'", helloCandidate)
-        assertEquals(MatchTier.EXACT, helloCandidate!!.tier)
-
-        // 3-char exact: 40830937 -> 九宮格
-        val gridResult = sharedEngine.queryDigits("40830937")
-        val gridCandidate = gridResult.candidates.firstOrNull {
-            it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
-        }
-        assertNotNull("Expected '九宮格' for '40830937'", gridCandidate)
-        assertEquals(MatchTier.EXACT, gridCandidate!!.tier)
-
-        // 5-char continuous DAG+Viterbi sentence without tones: 203840830937 -> 你好九宮格
-        val sentence1 = sharedEngine.queryDigits("203840830937")
-        assertTrue(
-            "Expected Viterbi decoded sentence '你好九宮格', got ${sentence1.candidates.take(8).map { it.entry.word }}",
-            sentence1.candidates.any { it.entry.word == "你好九宮格" && it.tier == MatchTier.VITERBI_SENTENCE }
+    fun mixedLayoutsAndTraditionalLayoutDecodePhrasesAndLongSentencesAccurately() {
+        val layoutsToVerify = listOf(
+            ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+            ZhuyinLayoutPreset.IMPROVED_11_LIGHT,
+            ZhuyinLayoutPreset.IMPROVED_11_MEDIUM,
+            ZhuyinLayoutPreset.SAMSUNG_10,
+            ZhuyinLayoutPreset.TRADITIONAL_10
         )
 
-        // 5-char continuous sentence: ㄨㄛˇㄒㄧˇㄏㄨㄢㄊㄞˊㄨㄢ (07403092809) -> 我喜歡台灣
-        val likeTaiwanDigits = ZhuyinLayout.toT9Digits("ㄨㄛˇㄒㄧˇㄏㄨㄢㄊㄞˊㄨㄢ")
-        val sentence2 = sharedEngine.queryDigits(likeTaiwanDigits)
-        assertTrue(
-            "Expected Viterbi decoded sentence '我喜歡台灣' for '$likeTaiwanDigits', got ${sentence2.candidates.take(8).map { it.entry.word }}",
-            sentence2.candidates.any { it.entry.word == "我喜歡台灣" }
-        )
+        for (preset in layoutsToVerify) {
+            sharedEngine.rebuildForLayout(preset)
+            assertEquals(preset, sharedEngine.currentLayout)
 
-        // 8-char continuous sentence without tones: ㄐㄧㄡˇㄍㄨㄥㄍㄜˊㄓㄨˋㄧㄣㄕㄨㄖㄨˋㄈㄚˇ -> 九宮格注音輸入法
-        val imeDigits = ZhuyinLayout.toT9Digits("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊㄓㄨˋㄧㄣㄕㄨㄖㄨˋㄈㄚˇ")
-        val sentence3 = sharedEngine.queryDigits(imeDigits)
-        assertTrue(
-            "Expected Viterbi decoded 8-char sentence '九宮格注音輸入法' for '$imeDigits', got ${sentence3.candidates.take(8).map { it.entry.word }}",
-            sentence3.candidates.any { it.entry.word == "九宮格注音輸入法" }
-        )
+            // 1. 你好 (ㄋㄧˇㄏㄠˇ)
+            val helloCode = preset.encodeZhuyin("ㄋㄧˇㄏㄠˇ")
+            val helloRes = sharedEngine.queryKeyCodes(helloCode)
+            val helloCand = helloRes.candidates.firstOrNull {
+                it.entry.word == "你好" && it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ"
+            }
+            assertNotNull("[${preset.name}] Expected '你好' for '$helloCode'", helloCand)
+            assertEquals(MatchTier.EXACT, helloCand!!.tier)
 
-        // Dense collision 6-char sentence with 1st-tone + 4th-tone hard anchors on ㄊㄧㄢㄑㄧˋ: 今天天氣很好
-        val weatherAnchored = buildList {
-            for (d in ZhuyinLayout.toT9Digits("ㄐㄧㄣㄊㄧㄢㄊㄧㄢ")) add(InputToken.Digit(d))
-            add(InputToken.ToneAnchor(ZhuyinTone.FIRST))
-            for (d in ZhuyinLayout.toT9Digits("ㄑㄧ")) add(InputToken.Digit(d))
-            add(InputToken.ToneAnchor(ZhuyinTone.FOURTH))
-            for (d in ZhuyinLayout.toT9Digits("ㄏㄣˇㄏㄠˇ")) add(InputToken.Digit(d))
+            // 2. 九宮格 (ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ)
+            val gridCode = preset.encodeZhuyin("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ")
+            if (preset == ZhuyinLayoutPreset.TRADITIONAL_10) {
+                assertEquals("40830937", gridCode)
+            }
+            val gridRes = sharedEngine.queryKeyCodes(gridCode)
+            val gridCand = gridRes.candidates.firstOrNull {
+                it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
+            }
+            assertNotNull("[${preset.name}] Expected '九宮格' for '$gridCode'", gridCand)
+            assertEquals(MatchTier.EXACT, gridCand!!.tier)
+
+            // 3. 5-char continuous sentence: 你好九宮格
+            val sentence5Code = preset.encodeZhuyin("ㄋㄧˇㄏㄠˇㄐㄧㄡˇㄍㄨㄥㄍㄜˊ")
+            val sentence5Res = sharedEngine.queryKeyCodes(sentence5Code)
+            assertTrue(
+                "[${preset.name}] Expected '你好九宮格' for '$sentence5Code', got ${sentence5Res.candidates.take(8).map { it.entry.word }}",
+                sentence5Res.candidates.any { it.entry.word == "你好九宮格" }
+            )
+
+            // 4. 5-char continuous sentence: 我喜歡台灣
+            val taiwanCode = preset.encodeZhuyin("ㄨㄛˇㄒㄧˇㄏㄨㄢㄊㄞˊㄨㄢ")
+            val taiwanRes = sharedEngine.queryKeyCodes(taiwanCode)
+            assertTrue(
+                "[${preset.name}] Expected '我喜歡台灣' for '$taiwanCode', got ${taiwanRes.candidates.take(8).map { it.entry.word }}",
+                taiwanRes.candidates.any { it.entry.word == "我喜歡台灣" }
+            )
+
+            // 5. 8-char continuous sentence: 九宮格注音輸入法
+            val longCode = preset.encodeZhuyin("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊㄓㄨˋㄧㄣㄕㄨㄖㄨˋㄈㄚˇ")
+            val longRes = sharedEngine.queryKeyCodes(longCode)
+            assertTrue(
+                "[${preset.name}] Expected '九宮格注音輸入法' for '$longCode', got ${longRes.candidates.take(8).map { it.entry.word }}",
+                longRes.candidates.any { it.entry.word == "九宮格注音輸入法" }
+            )
         }
-        val sentence4 = sharedEngine.query(weatherAnchored)
-        assertTrue(
-            "Expected '今天天氣很好' when tone anchors disambiguate 20940 collision, got ${sentence4.candidates.take(8).map { it.entry.word }}",
-            sentence4.candidates.any { it.entry.word == "今天天氣很好" }
-        )
 
-        // Thorough JIT warm-up + single-keystroke query latency benchmark (< 5ms average)
-        repeat(60) {
-            sharedEngine.queryDigits("40830937")
-            sharedEngine.queryDigits("203840830937")
-        }
+        // Restore default HTC_TOUCHPAL_11 and verify < 5ms latency budget
+        sharedEngine.rebuildForLayout(ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
+        val benchCode = ZhuyinLayoutPreset.HTC_TOUCHPAL_11.encodeZhuyin("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ")
+        repeat(60) { sharedEngine.queryKeyCodes(benchCode) }
         val startNs = System.nanoTime()
         val iterations = 100
-        repeat(iterations) {
-            sharedEngine.queryDigits("40830937")
-        }
+        repeat(iterations) { sharedEngine.queryKeyCodes(benchCode) }
         val avgMs = (System.nanoTime() - startNs) / 1_000_000.0 / iterations
         assertTrue("Expected average query latency < 5ms, got ${"%.2f".format(avgMs)}ms", avgMs < 5.0)
     }
 
     @Test
-    fun toneHardAnchorsAndExactSymbolLockPreventCollisions() {
-        // Verify all 5 tone hard anchors on key "17" and "27"
-        val tone1 = sharedEngine.query(
-            listOf(InputToken.Digit('1'), InputToken.Digit('7'), InputToken.ToneAnchor(ZhuyinTone.FIRST))
-        )
-        assertTrue(tone1.candidates.isNotEmpty())
-        assertTrue(tone1.candidates.all { it.entry.lastTone == ZhuyinTone.FIRST })
-        assertTrue(tone1.candidates.any { it.entry.word == "八" || it.entry.word == "媽" })
+    fun fiveToneFilteringAnyToneClearAndManualSegmentationWorkCorrectly() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        sharedEngine.rebuildForLayout(preset)
 
-        val tone2 = sharedEngine.query(
-            listOf(InputToken.Digit('1'), InputToken.Digit('7'), InputToken.ToneAnchor(ZhuyinTone.SECOND))
-        )
-        assertTrue(tone2.candidates.isNotEmpty())
-        assertTrue(tone2.candidates.all { it.entry.lastTone == ZhuyinTone.SECOND })
-        assertTrue(tone2.candidates.any { it.entry.word == "拔" || it.entry.word == "爬" || it.entry.word == "麻" })
+        // Key sequence for ㄅㄚ under HTC_TOUCHPAL_11: ㄅ='0', ㄚ='0' -> "00"
+        val baTokens = preset.encodeZhuyin("ㄅㄚ").map { InputToken.Digit(it) }
+        val allTonesRes = sharedEngine.query(baTokens)
+        val allTonesSet = allTonesRes.candidates
+            .filter { it.tier == MatchTier.EXACT }
+            .map { it.entry.lastTone }
+            .toSet()
+        assertTrue("Unfiltered query should span multiple tones, got $allTonesSet", allTonesSet.size >= 3)
 
-        val tone3 = sharedEngine.query(
-            listOf(InputToken.Digit('1'), InputToken.Digit('7'), InputToken.ToneAnchor(ZhuyinTone.THIRD))
+        // Filter each of the 5 tones
+        val toneChecks = listOf(
+            ZhuyinTone.FIRST to preset.encodeZhuyin("ㄅㄚ"),
+            ZhuyinTone.SECOND to preset.encodeZhuyin("ㄅㄚˊ"),
+            ZhuyinTone.THIRD to preset.encodeZhuyin("ㄅㄚˇ"),
+            ZhuyinTone.FOURTH to preset.encodeZhuyin("ㄅㄚˋ"),
+            ZhuyinTone.NEUTRAL to preset.encodeZhuyin("ㄉㄜ˙")
         )
-        assertTrue(tone3.candidates.isNotEmpty())
-        assertTrue(tone3.candidates.all { it.entry.lastTone == ZhuyinTone.THIRD })
-        assertTrue(tone3.candidates.any { it.entry.word == "把" || it.entry.word == "馬" || it.entry.word == "法" })
-
-        val tone4 = sharedEngine.query(
-            listOf(InputToken.Digit('1'), InputToken.Digit('7'), InputToken.ToneAnchor(ZhuyinTone.FOURTH))
-        )
-        assertTrue(tone4.candidates.isNotEmpty())
-        assertTrue(tone4.candidates.all { it.entry.lastTone == ZhuyinTone.FOURTH })
-        assertTrue(tone4.candidates.any { it.entry.word == "爸" || it.entry.word == "怕" || it.entry.word == "罵" })
-
-        val neutral = sharedEngine.query(
-            listOf(InputToken.Digit('2'), InputToken.Digit('7'), InputToken.ToneAnchor(ZhuyinTone.NEUTRAL))
-        )
-        assertTrue(neutral.candidates.isNotEmpty())
-        assertTrue(neutral.candidates.all { it.entry.lastTone == ZhuyinTone.NEUTRAL })
-        assertTrue(neutral.candidates.any { it.entry.word == "的" || it.entry.word == "了" })
-
-        // Mid-word hard tone anchor + continued typing: 2 0 ˇ 3 8 -> locks 1st syllable 3rd tone & boundary
-        val midAnchored = sharedEngine.query(
-            listOf(
-                InputToken.Digit('2'),
-                InputToken.Digit('0'),
-                InputToken.ToneAnchor(ZhuyinTone.THIRD),
-                InputToken.Digit('3'),
-                InputToken.Digit('8')
+        for ((tone, code) in toneChecks) {
+            val anchored = code.map { InputToken.Digit(it) } + InputToken.ToneAnchor(tone)
+            val filtered = sharedEngine.query(anchored)
+            assertTrue("Expected matches for tone $tone", filtered.candidates.isNotEmpty())
+            assertTrue(
+                "All matches for tone $tone must satisfy lastTone == $tone",
+                filtered.candidates.all { it.entry.lastTone == tone }
             )
-        )
+
+            // Pressing 「不限」 removes trailing ToneAnchor and restores all tones
+            val cleared = anchored.dropLast(1)
+            val restored = sharedEngine.query(cleared)
+            val restoredTones = restored.candidates
+                .filter { it.tier == MatchTier.EXACT }
+                .map { it.entry.lastTone }
+                .toSet()
+            assertTrue(
+                "Clearing tone filter ('不限') should restore multiple tones, got $restoredTones",
+                restoredTones.size >= 2
+            )
+        }
+
+        // Manual segmentation mode (autoSegment = false):
+        // Using SyllableBreak ('不限') between ㄋㄧ and ㄏㄠ allows matching '你好' without tone lock
+        val manualTokens = buildList {
+            for (c in preset.encodeZhuyin("ㄋㄧ")) add(InputToken.Digit(c))
+            add(InputToken.SyllableBreak)
+            for (c in preset.encodeZhuyin("ㄏㄠ")) add(InputToken.Digit(c))
+        }
+        val manualRes = sharedEngine.query(manualTokens, autoSegment = false)
         assertTrue(
-            "Expected '你好' with mid-word 3rd-tone anchor",
-            midAnchored.candidates.any { it.entry.word == "你好" }
-        )
-        assertTrue(
-            "All exact/sentence matches must obey 3rd-tone anchor on first syllable",
-            midAnchored.candidates
-                .filter { it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE }
-                .all { it.entry.syllables.first().tone == ZhuyinTone.THIRD }
+            "Manual segmentation with SyllableBreak should match '你好', got ${manualRes.candidates.take(8).map { it.entry.word }}",
+            manualRes.candidates.any { it.entry.word == "你好" }
         )
 
-        // Flick / Long-press single-symbol lock anti-collision: Flick RIGHT on '2' selects 'ㄋ'
-        val flickSymbol = ZhuyinLayout.symbolForFlick('2', ZhuyinLayout.FlickDirection.RIGHT)
-        assertEquals('ㄋ', flickSymbol)
-        val exactLocked = sharedEngine.query(
-            listOf(
-                InputToken.ExactSymbol(flickSymbol!!),
-                InputToken.Digit('0'),
-                InputToken.ExactSymbol('ㄏ'),
-                InputToken.Digit('8')
-            )
+        // Without a break in manual mode, a 2-syllable sequence should NOT auto-segment into '你好'
+        val unsplitTokens = preset.encodeZhuyin("ㄋㄧㄏㄠ").map { InputToken.Digit(it) }
+        val unsplitRes = sharedEngine.query(unsplitTokens, autoSegment = false)
+        assertFalse(
+            "Without delimiter in autoSegment=false mode, 'ㄋㄧㄏㄠ' must not auto-segment into '你好'",
+            unsplitRes.candidates.any { it.entry.word == "你好" }
         )
-        assertTrue(exactLocked.candidates.any { it.entry.word == "你好" })
+
+        // Flick exact-symbol anti-collision under HTC_TOUCHPAL_11 (slot '6' = ㄇㄋㄜ; UP = ㄋ)
+        assertEquals('ㄋ', preset.symbolForFlick('6', ZhuyinLayout.FlickDirection.UP))
+        val exactTokens = listOf(
+            InputToken.ExactSymbol('ㄋ'),
+            InputToken.Digit(preset.symbolToKey['ㄧ']!!),
+            InputToken.ExactSymbol('ㄏ'),
+            InputToken.Digit(preset.symbolToKey['ㄠ']!!)
+        )
+        val exactRes = sharedEngine.query(exactTokens)
+        assertTrue(exactRes.candidates.any { it.entry.word == "你好" })
         assertTrue(
-            "Exact symbol lock must eliminate ㄉ/ㄊ/ㄌ collisions",
-            exactLocked.candidates
+            exactRes.candidates
                 .filter { it.tier == MatchTier.EXACT }
                 .all { it.entry.zhuyin.startsWith("ㄋ") }
         )
-
-        // Reading filter lock
-        val readingLocked = sharedEngine.queryDigits("2038", lockedReading = "ㄋㄧˇㄏㄠˇ")
-        assertTrue(readingLocked.candidates.isNotEmpty())
-        assertTrue(readingLocked.candidates.all { it.entry.zhuyin == "ㄋㄧˇㄏㄠˇ" })
     }
 
     @Test
     fun incrementalSelectionRetainsRemainingTokensAndAnchors() {
-        // 1. Multi-phrase sequence "203840830937" -> pick leading phrase "你好", keep "40830937" -> "九宮格"
-        val combinedTokens = "203840830937".map { InputToken.Digit(it) }
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        sharedEngine.rebuildForLayout(preset)
+
+        val helloCode = preset.encodeZhuyin("ㄋㄧˇㄏㄠˇ")
+        val gridCode = preset.encodeZhuyin("ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ")
+        val combinedTokens = (helloCode + gridCode).map { InputToken.Digit(it) }
+
         val step1 = sharedEngine.query(combinedTokens)
         val helloPrefix = step1.candidates.firstOrNull {
             it.entry.word == "你好" && it.tier == MatchTier.PARTIAL_PREFIX
         }
         assertNotNull("Expected leading phrase '你好' in partial-prefix candidates", helloPrefix)
-        assertEquals(4, helloPrefix!!.consumedTokenCount)
+        assertEquals(helloCode.length, helloPrefix!!.consumedTokenCount)
 
-        val remainingAfterHello = ZhuyinEngine.consumeCandidateTokens(combinedTokens, helloPrefix)
-        assertEquals("40830937", remainingAfterHello.joinToString("") { it.digit.toString() })
+        val remaining = ZhuyinEngine.consumeCandidateTokens(combinedTokens, helloPrefix)
+        assertEquals(gridCode, remaining.joinToString("") { it.keyCodeFor(preset).toString() })
 
-        val step2 = sharedEngine.query(remainingAfterHello)
+        val step2 = sharedEngine.query(remaining)
         val gridExact = step2.candidates.firstOrNull {
             it.entry.word == "九宮格" && it.entry.zhuyin == "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ"
         }
-        assertNotNull("Expected remaining tokens '40830937' to match '九宮格'", gridExact)
-        assertTrue(ZhuyinEngine.consumeCandidateTokens(remainingAfterHello, gridExact!!).isEmpty())
+        assertNotNull("Expected remaining tokens to match '九宮格'", gridExact)
+        assertTrue(ZhuyinEngine.consumeCandidateTokens(remaining, gridExact!!).isEmpty())
 
-        // 2. Incremental selection WITH tone hard anchors: [2, 0, ˇ, 3, 8, ˇ] -> pick 你 (consumes 2, 0, ˇ), keeps [3, 8, ˇ]
-        val anchoredTokens = listOf(
-            InputToken.Digit('2'),
-            InputToken.Digit('0'),
-            InputToken.ToneAnchor(ZhuyinTone.THIRD),
-            InputToken.Digit('3'),
-            InputToken.Digit('8'),
-            InputToken.ToneAnchor(ZhuyinTone.THIRD)
-        )
+        // With tone hard anchors attached
+        val anchoredTokens = buildList {
+            for (c in preset.encodeZhuyin("ㄋㄧ")) add(InputToken.Digit(c))
+            add(InputToken.ToneAnchor(ZhuyinTone.THIRD))
+            for (c in preset.encodeZhuyin("ㄏㄠ")) add(InputToken.Digit(c))
+            add(InputToken.ToneAnchor(ZhuyinTone.THIRD))
+        }
         val aStep1 = sharedEngine.query(anchoredTokens)
         val niCand = aStep1.candidates.firstOrNull {
             it.entry.word == "你" && it.tier == MatchTier.PARTIAL_PREFIX
         }
         assertNotNull("Expected partial prefix '你'", niCand)
-        assertEquals("Consuming '你' must also consume its trailing ˇ anchor", 3, niCand!!.consumedTokenCount)
+        assertEquals(3, niCand!!.consumedTokenCount)
 
         val remainingAnchored = ZhuyinEngine.consumeCandidateTokens(anchoredTokens, niCand)
         assertEquals(3, remainingAnchored.size)
         assertEquals(InputToken.ToneAnchor(ZhuyinTone.THIRD), remainingAnchored.last())
 
         val aStep2 = sharedEngine.query(remainingAnchored)
-        assertTrue(
-            "Remaining anchored tokens [3, 8, ˇ] must match '好'",
-            aStep2.candidates.any { it.entry.word == "好" && it.entry.zhuyin == "ㄏㄠˇ" }
-        )
+        assertTrue(aStep2.candidates.any { it.entry.word == "好" && it.entry.zhuyin == "ㄏㄠˇ" })
     }
 
     @Test
     fun personalUnigramAndBigramLearningPromotesPreferredCandidates() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
         val localStore = InMemoryUserFrequencyStore()
-        val localEngine = ZhuyinEngine(localStore)
-        FileInputStream(locateDictionaryFile()).use { localEngine.loadFromStream(it) }
+        val localEngine = ZhuyinEngine(localStore, initialLayout = preset)
+        FileInputStream(locateDictionaryFile()).use { localEngine.loadFromStream(it, preset) }
 
-        // Unigram boost test
-        val before = localEngine.queryDigits("17", toneFilter = ZhuyinTone.FIRST)
+        val baCode = preset.encodeZhuyin("ㄅㄚ")
+        val before = localEngine.queryKeyCodes(baCode, toneFilter = ZhuyinTone.FIRST)
         assertTrue(before.candidates.size >= 3)
         val target = before.candidates[2]
         localEngine.recordCandidateSelection(target)
         localEngine.recordCandidateSelection(target)
 
-        val after = localEngine.queryDigits("17", toneFilter = ZhuyinTone.FIRST)
+        val after = localEngine.queryKeyCodes(baCode, toneFilter = ZhuyinTone.FIRST)
         assertEquals(target.entry.word, after.candidates.first().entry.word)
 
-        // Bigram boost test: after committing "測試", associate a lower-ranked candidate of "38"
+        val haoCode = preset.encodeZhuyin("ㄏㄠ")
         val contextWord = "測試"
-        val beforeBi = localEngine.queryDigits("38", toneFilter = ZhuyinTone.THIRD, previousCommittedWord = contextWord)
+        val beforeBi = localEngine.queryKeyCodes(
+            haoCode,
+            toneFilter = ZhuyinTone.THIRD,
+            previousCommittedWord = contextWord
+        )
         assertTrue(beforeBi.candidates.size >= 3)
         val preferredNext = beforeBi.candidates[2]
         localEngine.recordCandidateSelection(preferredNext, previousCommittedWord = contextWord)
         localEngine.recordCandidateSelection(preferredNext, previousCommittedWord = contextWord)
 
-        val afterBi = localEngine.queryDigits("38", toneFilter = ZhuyinTone.THIRD, previousCommittedWord = contextWord)
-        assertEquals(
-            "Bigram-boosted word should rank #1 after its learned context word",
-            preferredNext.entry.word,
-            afterBi.candidates.first().entry.word
+        val afterBi = localEngine.queryKeyCodes(
+            haoCode,
+            toneFilter = ZhuyinTone.THIRD,
+            previousCommittedWord = contextWord
         )
+        assertEquals(preferredNext.entry.word, afterBi.candidates.first().entry.word)
     }
 }

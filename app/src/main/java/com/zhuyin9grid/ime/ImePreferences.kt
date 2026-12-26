@@ -5,8 +5,8 @@ import android.content.SharedPreferences
 
 enum class KeyboardHeightMode(val prefValue: String, val keyHeightDp: Int) {
     COMPACT("compact", 48),
-    NORMAL("normal", 56),
-    TALL("tall", 64);
+    NORMAL("normal", 54),
+    TALL("tall", 62);
 
     companion object {
         fun fromPrefValue(value: String?): KeyboardHeightMode =
@@ -20,6 +20,20 @@ class ImePreferences(context: Context) {
 
     private val userFreqPrefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(USER_FREQ_PREFS_NAME, Context.MODE_PRIVATE)
+
+    var layoutPreset: ZhuyinLayoutPreset
+        get() = ZhuyinLayoutPreset.fromPrefValue(
+            prefs.getString(KEY_LAYOUT_PRESET, ZhuyinLayoutPreset.DEFAULT.prefValue)
+        )
+        set(value) = prefs.edit().putString(KEY_LAYOUT_PRESET, value.prefValue).apply()
+
+    var showFiveToneBar: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_FIVE_TONE_BAR, true)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_FIVE_TONE_BAR, value).apply()
+
+    var autoSegment: Boolean
+        get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
+        set(value) = prefs.edit().putBoolean(KEY_AUTO_SEGMENT, value).apply()
 
     var hapticEnabled: Boolean
         get() = prefs.getBoolean(KEY_HAPTIC_ENABLED, true)
@@ -126,6 +140,9 @@ class ImePreferences(context: Context) {
         const val MAX_EXTRA_BOTTOM_PADDING_DP = 32
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val USER_FREQ_PREFS_NAME = "zhuyin9grid_user_freq"
+        const val KEY_LAYOUT_PRESET = "zhuyin_layout_preset"
+        const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
+        const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"

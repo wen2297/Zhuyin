@@ -6,34 +6,15 @@ import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
 
 /**
- * Standard Taiwan 9-grid Zhuyin key layout, flick directions, and tone definitions.
+ * Shared Zhuyin phonology tables, flick directions, and default layout helpers.
  */
 object ZhuyinLayout {
-    val KEY_TO_SYMBOLS: Map<Char, String> = linkedMapOf(
-        '1' to "ㄅㄆㄇㄈ",
-        '2' to "ㄉㄊㄋㄌ",
-        '3' to "ㄍㄎㄏ",
-        '4' to "ㄐㄑㄒ",
-        '5' to "ㄓㄔㄕㄖ",
-        '6' to "ㄗㄘㄙ",
-        '7' to "ㄚㄛㄜㄝ",
-        '8' to "ㄞㄟㄠㄡ",
-        '9' to "ㄢㄣㄤㄥ",
-        '0' to "ㄧㄨㄩㄦ"
-    )
-
-    val SYMBOL_TO_KEY: Map<Char, Char> = buildMap {
-        for ((key, symbols) in KEY_TO_SYMBOLS) {
-            for (symbol in symbols) {
-                put(symbol, key)
-            }
-        }
-    }
-
     val INITIALS: Set<Char> = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ".toSet()
     val MEDIALS: Set<Char> = "ㄧㄨㄩ".toSet()
     val RIMES: Set<Char> = "ㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ".toSet()
     val TONE_MARKS: Set<Char> = setOf('ˊ', 'ˇ', 'ˋ', '˙')
+
+    val ALL_37_SYMBOLS: Set<Char> = INITIALS + MEDIALS + RIMES
 
     val QUICK_PUNCTUATIONS: List<String> = listOf("，", "。", "？", "！", "、", "：", "（", "）", "～")
 
@@ -44,13 +25,6 @@ object ZhuyinLayout {
         DOWN(3)
     }
 
-    fun symbolForFlick(digit: Char, direction: FlickDirection): Char? {
-        val symbols = KEY_TO_SYMBOLS[digit] ?: return null
-        if (symbols.isEmpty()) return null
-        val index = direction.symbolIndex.coerceAtMost(symbols.lastIndex)
-        return symbols[index]
-    }
-
     fun symbolClassRank(ch: Char): Int = when (ch) {
         in INITIALS -> 0
         in MEDIALS -> 1
@@ -58,29 +32,23 @@ object ZhuyinLayout {
         else -> -1
     }
 
-    fun isZhuyinSymbol(ch: Char): Boolean = ch in SYMBOL_TO_KEY
+    fun isZhuyinSymbol(ch: Char): Boolean = ch in ALL_37_SYMBOLS
 
-    fun isValidBopomofoChar(ch: Char): Boolean = ch in SYMBOL_TO_KEY || ch in TONE_MARKS
+    fun isValidBopomofoChar(ch: Char): Boolean = ch in ALL_37_SYMBOLS || ch in TONE_MARKS
 
-    fun toT9Digits(zhuyin: String): String {
-        val sb = StringBuilder(zhuyin.length)
-        for (ch in zhuyin) {
-            val digit = SYMBOL_TO_KEY[ch]
-            if (digit != null) {
-                sb.append(digit)
-            }
-        }
-        return sb.toString()
-    }
+    fun toT9Digits(
+        zhuyin: String,
+        layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.TRADITIONAL_10
+    ): String = layout.encodeZhuyin(zhuyin)
 }
 
 enum class ZhuyinTone(val mark: Char?, val label: String) {
     ANY(null, ""),
-    FIRST(null, "一聲"),
-    SECOND('ˊ', "ˊ"),
-    THIRD('ˇ', "ˇ"),
-    FOURTH('ˋ', "ˋ"),
-    NEUTRAL('˙', "˙");
+    FIRST(null, "ˉ一"),
+    SECOND('ˊ', "ˊ二"),
+    THIRD('ˇ', "ˇ三"),
+    FOURTH('ˋ', "ˋ四"),
+    NEUTRAL('˙', "˙輕");
 
     companion object {
         fun fromMark(ch: Char?): ZhuyinTone = when (ch) {
@@ -95,36 +63,47 @@ enum class ZhuyinTone(val mark: Char?, val label: String) {
 }
 
 sealed class InputToken {
-    abstract val digit: Char
     abstract val displayText: String
+    abstract fun keyCodeFor(layout: ZhuyinLayoutPreset): Char
+    abstract fun matchesSymbol(symbol: Char, layout: ZhuyinLayoutPreset): Boolean
 
-    data class Digit(override val digit: Char) : InputToken() {
+    data class Digit(val digit: Char) : InputToken() {
         override val displayText: String get() = digit.toString()
+        override fun keyCodeFor(layout: ZhuyinLayoutPreset): Char = digit
+        override fun matchesSymbol(symbol: Char, layout: ZhuyinLayoutPreset): Boolean =
+            layout.symbolToKey[symbol] == digit
     }
 
     data class ExactSymbol(val symbol: Char) : InputToken() {
-        override val digit: Char = ZhuyinLayout.SYMBOL_TO_KEY[symbol]
-            ?: throw IllegalArgumentException("Not a valid Zhuyin symbol: $symbol")
+        init {
+            require(ZhuyinLayout.isZhuyinSymbol(symbol)) { "Not a valid Zhuyin symbol: $symbol" }
+        }
+
         override val displayText: String get() = symbol.toString()
+        override fun keyCodeFor(layout: ZhuyinLayoutPreset): Char =
+            layout.symbolToKey[symbol] ?: '0'
+
+        override fun matchesSymbol(symbol: Char, layout: ZhuyinLayoutPreset): Boolean =
+            this.symbol == symbol
     }
 
-    /**
-     * Hard tone & syllable boundary anchor inserted when pressing ˊ/ˇ/ˋ/˙ or Space (一聲).
-     * Locks the preceding syllable's tone and boundary while allowing continuous typing afterwards.
-     */
     data class ToneAnchor(val tone: ZhuyinTone) : InputToken() {
         init {
             require(tone != ZhuyinTone.ANY) { "ToneAnchor requires a concrete tone" }
         }
 
-        override val digit: Char get() = ' '
         override val displayText: String get() = tone.mark?.toString() ?: "ˉ"
+        override fun keyCodeFor(layout: ZhuyinLayoutPreset): Char = ' '
+        override fun matchesSymbol(symbol: Char, layout: ZhuyinLayoutPreset): Boolean = false
     }
 
-    fun matchesSymbol(symbol: Char): Boolean = when (this) {
-        is Digit -> ZhuyinLayout.SYMBOL_TO_KEY[symbol] == digit
-        is ExactSymbol -> this.symbol == symbol
-        is ToneAnchor -> false
+    /**
+     * Explicit toneless syllable delimiter (used when pressing 「不限」 or Space in manual-segmentation mode).
+     */
+    data object SyllableBreak : InputToken() {
+        override val displayText: String get() = "'"
+        override fun keyCodeFor(layout: ZhuyinLayoutPreset): Char = ' '
+        override fun matchesSymbol(symbol: Char, layout: ZhuyinLayoutPreset): Boolean = false
     }
 }
 
@@ -219,39 +198,73 @@ class InMemoryUserFrequencyStore : UserFrequencyStore {
 }
 
 /**
- * High-performance anti-collision 9-grid Zhuyin engine combining:
- * - [ValidSyllables] (416 Taiwan Mandarin legal syllables)
- * - [ZhuyinTrie] (10-way prefix Trie for < 5ms queries)
- * - [ViterbiDecoder] (DAG + Beam Search Top-K continuous sentence decoding)
- * - Hard tone & syllable boundary anchors ([InputToken.ToneAnchor])
- * - Incremental selection ([consumeCandidateTokens])
- * - Personal unigram + bigram frequency learning ([UserFrequencyStore])
+ * Dynamic multi-layout Zhuyin engine supporting live background index rebuilding
+ * across all 5 keypad presets (HTC/TouchPal 11, Improved 11 Light/Medium, Samsung 10, Traditional 10),
+ * DAG + Viterbi Beam Search, tone hard anchors, manual/auto segmentation, incremental selection,
+ * and unigram + bigram personal learning.
  */
 class ZhuyinEngine(
-    private val userFreqStore: UserFrequencyStore = InMemoryUserFrequencyStore()
+    private val userFreqStore: UserFrequencyStore = InMemoryUserFrequencyStore(),
+    initialLayout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
 ) {
-    val trie: ZhuyinTrie = ZhuyinTrie()
-    private val viterbiDecoder = ViterbiDecoder(trie, userFreqStore)
-    private val initialsIndex = HashMap<String, MutableList<DictEntry>>(16384)
+    private data class RawDictRecord(
+        val word: String,
+        val zhuyin: String,
+        val phoneticOnly: String,
+        val syllables: List<ZhuyinSyllable>,
+        val lastTone: ZhuyinTone,
+        val baseFreq: Int,
+        val logBaseProb: Double,
+        val isMultiChar: Boolean
+    )
+
+    private class CompiledIndex(
+        val layout: ZhuyinLayoutPreset,
+        val trie: ZhuyinTrie,
+        val initialsIndex: Map<String, List<DictEntry>>,
+        val decoder: ViterbiDecoder
+    )
+
+    @Volatile
+    private var rawRecords: List<RawDictRecord> = emptyList()
+
+    @Volatile
+    private var compiledIndex: CompiledIndex = buildEmptyIndex(initialLayout)
 
     @Volatile
     var stats: DictionaryStats = DictionaryStats(0, 0, 0, 0, 0)
         private set
 
+    val currentLayout: ZhuyinLayoutPreset
+        get() = compiledIndex.layout
+
     val isLoaded: Boolean
         get() = stats.totalEntries > 0
 
-    fun loadFromStream(inputStream: InputStream): DictionaryStats {
+    private fun buildEmptyIndex(layout: ZhuyinLayoutPreset): CompiledIndex {
+        val emptyTrie = ZhuyinTrie()
+        return CompiledIndex(
+            layout = layout,
+            trie = emptyTrie,
+            initialsIndex = emptyMap(),
+            decoder = ViterbiDecoder(emptyTrie, userFreqStore)
+        )
+    }
+
+    fun loadFromStream(
+        inputStream: InputStream,
+        layout: ZhuyinLayoutPreset = currentLayout
+    ): DictionaryStats {
         BufferedReader(InputStreamReader(inputStream, StandardCharsets.UTF_8)).use { reader ->
-            return loadFromReader(reader)
+            return loadFromReader(reader, layout)
         }
     }
 
-    fun loadFromReader(reader: BufferedReader): DictionaryStats {
-        trie.clear()
-        initialsIndex.clear()
-
-        var totalEntries = 0
+    fun loadFromReader(
+        reader: BufferedReader,
+        layout: ZhuyinLayoutPreset = currentLayout
+    ): DictionaryStats {
+        val records = ArrayList<RawDictRecord>(72000)
         var singleCharEntries = 0
         var phraseEntries = 0
         var malformedLines = 0
@@ -276,54 +289,44 @@ class ZhuyinEngine(
             }
 
             val codePointCount = word.codePointCount(0, word.length)
-            val syllables = splitSyllables(zhuyin, codePointCount)
+            val syllables = splitSyllables(zhuyin, codePointCount, layout)
             if (syllables == null || syllables.isEmpty()) {
-                malformedLines++
-                return@forEachLine
-            }
-            if (!syllables.all { ValidSyllables.isValidSyllable(it.phonetic) }) {
                 malformedLines++
                 return@forEachLine
             }
 
             val phoneticBuilder = StringBuilder(zhuyin.length)
-            val t9Builder = StringBuilder(zhuyin.length)
-            val initialsBuilder = StringBuilder(syllables.size)
             for (syl in syllables) {
                 phoneticBuilder.append(syl.phonetic)
-                t9Builder.append(syl.t9Key)
-                initialsBuilder.append(syl.t9Key[0])
             }
 
-            val entry = DictEntry(
-                word = word,
-                zhuyin = zhuyin,
-                phoneticOnly = phoneticBuilder.toString(),
-                t9Key = t9Builder.toString(),
-                initialsKey = initialsBuilder.toString(),
-                syllables = syllables,
-                lastTone = syllables.last().tone,
-                baseFreq = freq
-            )
-
-            trie.insert(entry)
-            if (codePointCount == 1) {
+            val isMultiChar = codePointCount > 1
+            if (isMultiChar) {
+                phraseEntries++
+            } else {
                 singleCharEntries++
                 uniqueSingles.add(word)
-            } else {
-                phraseEntries++
-                initialsIndex.getOrPut(entry.initialsKey) { ArrayList(4) }.add(entry)
             }
-            totalEntries++
+
+            records.add(
+                RawDictRecord(
+                    word = word,
+                    zhuyin = zhuyin,
+                    phoneticOnly = phoneticBuilder.toString(),
+                    syllables = syllables,
+                    lastTone = syllables.last().tone,
+                    baseFreq = freq,
+                    logBaseProb = kotlin.math.ln((freq.toDouble() + 1.0) / DictEntry.CORPUS_TOTAL_MASS),
+                    isMultiChar = isMultiChar
+                )
+            )
         }
 
-        trie.finalizeOrder()
-        for (list in initialsIndex.values) {
-            list.sortByDescending { it.baseFreq }
-        }
+        rawRecords = records
+        compiledIndex = compileIndexForLayout(records, layout)
 
         val loadedStats = DictionaryStats(
-            totalEntries = totalEntries,
+            totalEntries = records.size,
             singleCharEntries = singleCharEntries,
             uniqueSingleChars = uniqueSingles.size,
             phraseEntries = phraseEntries,
@@ -333,11 +336,78 @@ class ZhuyinEngine(
         return loadedStats
     }
 
-    fun recordSelection(entry: DictEntry, previousCommittedWord: String? = null) {
-        userFreqStore.incrementUnigramCount(entry.word, entry.zhuyin)
-        if (!previousCommittedWord.isNullOrEmpty()) {
-            userFreqStore.incrementBigramCount(previousCommittedWord, entry.word)
+    /**
+     * Rebuilds the Trie and initials index for [newLayout] in-memory from already-parsed records
+     * (~30-60ms on Dispatchers.IO) and atomically swaps the active index snapshot.
+     */
+    fun rebuildForLayout(newLayout: ZhuyinLayoutPreset) {
+        val current = compiledIndex
+        if (current.layout == newLayout && (rawRecords.isEmpty() || current.trie.maxKeyLength > 0)) {
+            return
         }
+        val records = rawRecords
+        if (records.isEmpty()) {
+            compiledIndex = buildEmptyIndex(newLayout)
+            return
+        }
+        compiledIndex = compileIndexForLayout(records, newLayout)
+    }
+
+    private fun compileIndexForLayout(
+        records: List<RawDictRecord>,
+        layout: ZhuyinLayoutPreset
+    ): CompiledIndex {
+        val newTrie = ZhuyinTrie()
+        val newInitials = HashMap<String, MutableList<DictEntry>>(16384)
+        val keyBuf = StringBuilder(24)
+        val initBuf = StringBuilder(12)
+
+        for (rec in records) {
+            keyBuf.setLength(0)
+            initBuf.setLength(0)
+            val reencodedSyllables = ArrayList<ZhuyinSyllable>(rec.syllables.size)
+            for (syl in rec.syllables) {
+                val sylKey = layout.encodeZhuyin(syl.phonetic)
+                keyBuf.append(sylKey)
+                if (sylKey.isNotEmpty()) {
+                    initBuf.append(sylKey[0])
+                }
+                reencodedSyllables.add(
+                    ZhuyinSyllable(
+                        full = syl.full,
+                        phonetic = syl.phonetic,
+                        t9Key = sylKey,
+                        tone = syl.tone
+                    )
+                )
+            }
+            val entry = DictEntry(
+                word = rec.word,
+                zhuyin = rec.zhuyin,
+                phoneticOnly = rec.phoneticOnly,
+                t9Key = keyBuf.toString(),
+                initialsKey = initBuf.toString(),
+                syllables = reencodedSyllables,
+                lastTone = rec.lastTone,
+                baseFreq = rec.baseFreq,
+                logBaseProb = rec.logBaseProb
+            )
+            newTrie.insert(entry)
+            if (rec.isMultiChar) {
+                newInitials.getOrPut(entry.initialsKey) { ArrayList(4) }.add(entry)
+            }
+        }
+
+        newTrie.finalizeOrder()
+        for (list in newInitials.values) {
+            list.sortByDescending { it.baseFreq }
+        }
+        return CompiledIndex(
+            layout = layout,
+            trie = newTrie,
+            initialsIndex = newInitials,
+            decoder = ViterbiDecoder(newTrie, userFreqStore)
+        )
     }
 
     fun recordCandidateSelection(candidate: Candidate, previousCommittedWord: String? = null) {
@@ -351,39 +421,54 @@ class ZhuyinEngine(
         }
     }
 
+    fun queryKeyCodes(
+        keyCodes: String,
+        toneFilter: ZhuyinTone = ZhuyinTone.ANY,
+        lockedReading: String? = null,
+        maxResults: Int = 80,
+        previousCommittedWord: String? = null,
+        autoSegment: Boolean = true
+    ): QueryResult {
+        val tokens = keyCodes.map { ch ->
+            require(ZhuyinLayoutPreset.isValidKeyCode(ch)) { "Invalid layout key code: $ch" }
+            InputToken.Digit(ch)
+        }
+        return query(tokens, toneFilter, lockedReading, maxResults, previousCommittedWord, autoSegment)
+    }
+
     fun queryDigits(
         digits: String,
         toneFilter: ZhuyinTone = ZhuyinTone.ANY,
         lockedReading: String? = null,
         maxResults: Int = 80,
-        previousCommittedWord: String? = null
-    ): QueryResult {
-        val tokens = digits.map { ch ->
-            require(ch in '0'..'9') { "Invalid T9 digit: $ch" }
-            InputToken.Digit(ch)
-        }
-        return query(tokens, toneFilter, lockedReading, maxResults, previousCommittedWord)
-    }
+        previousCommittedWord: String? = null,
+        autoSegment: Boolean = true
+    ): QueryResult = queryKeyCodes(digits, toneFilter, lockedReading, maxResults, previousCommittedWord, autoSegment)
 
     fun query(
         tokens: List<InputToken>,
         toneFilter: ZhuyinTone = ZhuyinTone.ANY,
         lockedReading: String? = null,
         maxResults: Int = 80,
-        previousCommittedWord: String? = null
+        previousCommittedWord: String? = null,
+        autoSegment: Boolean = true
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
         }
 
-        val parsed = ParsedInput.parse(tokens, trailingToneFilter = toneFilter)
+        val snapshot = compiledIndex
+        val parsed = ParsedInput.parse(
+            rawTokens = tokens,
+            layout = snapshot.layout,
+            trailingToneFilter = toneFilter,
+            autoSegment = autoSegment
+        )
         if (parsed.phoneticLength == 0) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
         }
 
-        // Check whether 1st tone matches exist if trailing tone isn't locked yet
-        val hasFirstToneMatches = checkHasFirstToneMatches(parsed)
-
+        val hasFirstToneMatches = checkHasFirstToneMatches(snapshot, parsed)
         val bestByWordAndReading = LinkedHashMap<String, Candidate>(160)
 
         fun consider(
@@ -409,7 +494,7 @@ class ZhuyinEngine(
         val fullRawCount = tokens.size
 
         // 1. Direct exact Trie match covering the entire phonetic input
-        val exactEntries = trie.findExact(parsed.digitString)
+        val exactEntries = snapshot.trie.findExact(parsed.digitString)
         for (entry in exactEntries) {
             if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
                 consider(
@@ -421,8 +506,8 @@ class ZhuyinEngine(
             }
         }
 
-        // 2. DAG + Viterbi Beam Search Top-K continuous sentence decoding (handles 2~10+ chars cleanly)
-        val decodedSentences = viterbiDecoder.decodeTopK(
+        // 2. DAG + Viterbi Beam Search Top-K continuous sentence decoding
+        val decodedSentences = snapshot.decoder.decodeTopK(
             parsed = parsed,
             previousCommittedWord = previousCommittedWord
         )
@@ -438,10 +523,17 @@ class ZhuyinEngine(
             )
         }
 
-        // 3. Partial-prefix exact matches for incremental selection (逐步選字):
-        //    Selecting a leading phrase/character commits it and retains remaining tokens.
-        if (parsed.phoneticLength >= 2) {
-            trie.walkMatchesFrom(parsed.digits, start = 0, maxLength = parsed.phoneticLength - 1) { prefixEnd, subEntries ->
+        // 3. Partial-prefix exact matches for incremental selection (逐步選字)
+        val hasTrailingToneAnchor = parsed.toneAnchors[parsed.phoneticLength] != null
+        val allowPartialPrefix = parsed.phoneticLength >= 2 &&
+            (!hasTrailingToneAnchor || parsed.phoneticLength >= 4 || parsed.hardBreaks.drop(1).dropLast(1).any { it })
+        if (allowPartialPrefix) {
+            snapshot.trie.walkMatchesFrom(
+                parsed.digits,
+                start = 0,
+                maxLength = parsed.phoneticLength - 1
+            ) { prefixEnd, subEntries ->
+                if (!autoSegment && !parsed.hardBreaks[prefixEnd]) return@walkMatchesFrom
                 val consumedRaw = parsed.rawCountAfterPhonetic[prefixEnd]
                 var addedForLen = 0
                 for (entry in subEntries) {
@@ -458,15 +550,16 @@ class ZhuyinEngine(
             }
         }
 
-        // 4. Trie prefix completions (predictive completion when mid-syllable or no trailing anchor)
-        if (!parsed.hasAnyAnchor && parsed.phoneticLength <= 10) {
+        // 4. Trie prefix completions (predictive completion when mid-syllable)
+        if (!parsed.hasAnyBreak && parsed.phoneticLength <= 10) {
             val maxCompletions = if (exactEntries.isEmpty() && decodedSentences.isEmpty()) 60 else 25
-            val completions = trie.findPrefixCompletions(
-                digits = parsed.digitString,
+            val completions = snapshot.trie.findPrefixCompletions(
+                keyCodes = parsed.digitString,
                 maxEntries = maxCompletions,
                 maxPerNode = 5
             ) { entry ->
-                !parsed.hasExactSymbolConstraint || matchesPhoneticPrefix(entry, parsed)
+                (!autoSegment && entry.syllables.size == 1 || autoSegment) &&
+                    (!parsed.hasExactSymbolConstraint || matchesPhoneticPrefix(entry, parsed))
             }
             for (entry in completions) {
                 val penalty = (entry.t9Key.length - parsed.phoneticLength).coerceAtLeast(0).toLong() * 500L
@@ -479,9 +572,9 @@ class ZhuyinEngine(
             }
         }
 
-        // 5. Initials shorthand (簡拼) when no tone anchors are present
-        if (!parsed.hasAnyAnchor && parsed.phoneticLength in 2..6) {
-            val initMatches = initialsIndex[parsed.digitString]
+        // 5. Initials shorthand (簡拼) when autoSegment is on and no breaks are present
+        if (autoSegment && !parsed.hasAnyBreak && parsed.phoneticLength in 2..6) {
+            val initMatches = snapshot.initialsIndex[parsed.digitString]
             if (initMatches != null) {
                 var added = 0
                 for (entry in initMatches) {
@@ -501,17 +594,16 @@ class ZhuyinEngine(
 
         val sortedAll = bestByWordAndReading.values.sortedWith(CANDIDATE_COMPARATOR)
 
-        // Extract top distinct readings for the upper reading filter bar
+        // Extract top distinct readings for the left vertical reading filter column
         val readingOrder = LinkedHashMap<String, Candidate>(32)
         for (cand in sortedAll) {
             if (cand.entry.zhuyin !in readingOrder) {
                 readingOrder[cand.entry.zhuyin] = cand
-                if (readingOrder.size >= 24) break
+                if (readingOrder.size >= 32) break
             }
         }
         val readings = readingOrder.keys.toList()
 
-        // Apply optional locked reading filter
         val finalCandidates = if (lockedReading != null && lockedReading in readingOrder) {
             sortedAll.filter { it.entry.zhuyin == lockedReading }
         } else {
@@ -534,8 +626,8 @@ class ZhuyinEngine(
         )
     }
 
-    private fun checkHasFirstToneMatches(parsed: ParsedInput): Boolean {
-        val exact = trie.findExact(parsed.digitString)
+    private fun checkHasFirstToneMatches(snapshot: CompiledIndex, parsed: ParsedInput): Boolean {
+        val exact = snapshot.trie.findExact(parsed.digitString)
         for (entry in exact) {
             if (entry.lastTone == ZhuyinTone.FIRST &&
                 parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)
@@ -543,18 +635,17 @@ class ZhuyinEngine(
                 return true
             }
         }
-        // Check trailing syllable suffix (1..3 digits) for continuous typing 1st-tone anchor check
         val n = parsed.phoneticLength
         for (len in 1..minOf(3, n)) {
             val start = n - len
             val suffix = parsed.digitString.substring(start, n)
-            val entries = trie.findExact(suffix)
+            val entries = snapshot.trie.findExact(suffix)
             for (entry in entries) {
                 if (entry.syllables.size == 1 && entry.lastTone == ZhuyinTone.FIRST) {
                     var ok = true
                     if (parsed.hasExactSymbolConstraint) {
                         for (k in 0 until len) {
-                            if (!parsed.phoneticTokens[start + k].matchesSymbol(entry.phoneticOnly[k])) {
+                            if (!parsed.phoneticTokens[start + k].matchesSymbol(entry.phoneticOnly[k], snapshot.layout)) {
                                 ok = false
                                 break
                             }
@@ -585,7 +676,7 @@ class ZhuyinEngine(
     private fun matchesPhoneticPrefix(entry: DictEntry, parsed: ParsedInput): Boolean {
         if (entry.phoneticOnly.length < parsed.phoneticLength) return false
         for (i in 0 until parsed.phoneticLength) {
-            if (!parsed.phoneticTokens[i].matchesSymbol(entry.phoneticOnly[i])) return false
+            if (!parsed.phoneticTokens[i].matchesSymbol(entry.phoneticOnly[i], parsed.layout)) return false
         }
         return true
     }
@@ -593,7 +684,7 @@ class ZhuyinEngine(
     private fun matchesInitials(entry: DictEntry, parsed: ParsedInput): Boolean {
         if (entry.syllables.size != parsed.phoneticLength) return false
         for (i in 0 until parsed.phoneticLength) {
-            if (!parsed.phoneticTokens[i].matchesSymbol(entry.syllables[i].phonetic[0])) return false
+            if (!parsed.phoneticTokens[i].matchesSymbol(entry.syllables[i].phonetic[0], parsed.layout)) return false
         }
         return true
     }
@@ -628,7 +719,11 @@ class ZhuyinEngine(
             }
         }
 
-        fun splitSyllables(zhuyin: String, expectedCount: Int): List<ZhuyinSyllable>? {
+        fun splitSyllables(
+            zhuyin: String,
+            expectedCount: Int,
+            layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
+        ): List<ZhuyinSyllable>? {
             if (zhuyin.isEmpty() || expectedCount <= 0) return null
             for (ch in zhuyin) {
                 if (!ZhuyinLayout.isValidBopomofoChar(ch)) return null
@@ -667,7 +762,7 @@ class ZhuyinEngine(
                     val tone =
                         if (hasToneAtEnd) ZhuyinTone.fromMark(zhuyin[phoneticEnd]) else ZhuyinTone.FIRST
                     val full = zhuyin.substring(pos, nextPos)
-                    val t9Key = ZhuyinLayout.toT9Digits(phonetic)
+                    val t9Key = layout.encodeZhuyin(phonetic)
 
                     result.add(ZhuyinSyllable(full, phonetic, t9Key, tone))
                     if (backtrack(nextPos, remaining - 1)) {

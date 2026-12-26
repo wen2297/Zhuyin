@@ -26,6 +26,7 @@ import android.view.inputmethod.EditorInfo
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -75,28 +76,38 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var aiRequestJob: Job? = null
+    private var layoutRebuildJob: Job? = null
 
     private var themedContext: Context? = null
     private var rootView: View? = null
     private var btnAiToggle: TextView? = null
+    private var btnEmojiToggle: TextView? = null
     private var barAiActions: View? = null
-    private var containerReadings: LinearLayout? = null
+    private var barEmojiPanel: View? = null
+    private var containerEmojis: LinearLayout? = null
     private var containerCandidates: LinearLayout? = null
-    private var scrollReadings: HorizontalScrollView? = null
     private var scrollCandidates: HorizontalScrollView? = null
+    private var rowFiveTones: View? = null
 
     private var panelZhuyin: LinearLayout? = null
     private var panelSymbols: LinearLayout? = null
     private var panelAbc: LinearLayout? = null
 
+    private var leftFuncColumn: View? = null
+    private var leftReadingScroll: ScrollView? = null
+    private var containerLeftReadings: LinearLayout? = null
+
+    private var btnTone1: TextView? = null
     private var btnTone2: TextView? = null
     private var btnTone3: TextView? = null
     private var btnTone4: TextView? = null
     private var btnTone5: TextView? = null
     private var keySpace: TextView? = null
+    private var keyRetype: TextView? = null
+    private var keyAnyTone: TextView? = null
 
+    private val mainSlotButtons = mutableListOf<TextView>()
     private val enterButtons = mutableListOf<TextView>()
-    private val zhuyinRows = mutableListOf<View>()
     private val symbolRows = mutableListOf<View>()
     private val abcRows = mutableListOf<View>()
     private val abcLetterButtons = mutableListOf<TextView>()
@@ -107,6 +118,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var activeLongPressRunnable: Runnable? = null
     private var activePressedKeyView: View? = null
 
+    private var activeLayoutPreset: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
     private var currentMode: KeyboardMode = KeyboardMode.ZHUYIN
     private var symbolPageIndex: Int = 0
     private var shiftState: ShiftState = ShiftState.OFF
@@ -119,9 +131,11 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var lastCommittedWord: String? = null
 
     private var isAiBarExpanded: Boolean = false
+    private var isEmojiBarExpanded: Boolean = false
     private var aiUiState: AiUiState = AiUiState.Idle
 
     private val inputTokens = mutableListOf<InputToken>()
+    private var lastClearedTokens: List<InputToken> = emptyList()
     private var lockedReading: String? = null
     private var lastQueryResult: QueryResult = QueryResult(emptyList(), emptyList(), false)
 
@@ -131,6 +145,28 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val preferenceChangeListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             when (key) {
+                ImePreferences.KEY_LAYOUT_PRESET -> {
+                    mainHandler.post {
+                        applyLayoutPresetLive(prefs.layoutPreset)
+                    }
+                }
+
+                ImePreferences.KEY_SHOW_FIVE_TONE_BAR -> {
+                    mainHandler.post {
+                        applyFiveToneBarVisibility()
+                        rootView?.requestLayout()
+                        window?.window?.decorView?.requestLayout()
+                    }
+                }
+
+                ImePreferences.KEY_AUTO_SEGMENT -> {
+                    mainHandler.post {
+                        if (inputTokens.isNotEmpty()) {
+                            refreshCandidatesAndComposing()
+                        }
+                    }
+                }
+
                 ImePreferences.KEY_HEIGHT_MODE,
                 ImePreferences.KEY_EXTRA_BOTTOM_PADDING_DP,
                 ImePreferences.KEY_HAPTIC_ENABLED -> {
@@ -148,26 +184,59 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onCreate() {
         super.onCreate()
         prefs = ImePreferences(this)
+        activeLayoutPreset = prefs.layoutPreset
         prefs.registerOnPreferenceChangeListener(preferenceChangeListener)
-        engine = ZhuyinEngine(prefs.createUserFrequencyStore())
+        engine = ZhuyinEngine(prefs.createUserFrequencyStore(), initialLayout = activeLayoutPreset)
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         currentActionLabel = getString(R.string.action_newline)
-        loadDictionaryAsync()
+        loadDictionaryAsync(activeLayoutPreset)
     }
 
-    private fun loadDictionaryAsync() {
+    private fun loadDictionaryAsync(initialLayout: ZhuyinLayoutPreset) {
         serviceScope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
                     assets.open(DICTIONARY_ASSET_NAME).use { stream ->
-                        engine.loadFromStream(stream)
+                        engine.loadFromStream(stream, initialLayout)
                     }
                 }.isSuccess
             }
-            if (loaded && inputTokens.isNotEmpty()) {
+            if (loaded) {
+                // If layout changed while dictionary was loading, rebuild immediately
+                val desired = prefs.layoutPreset
+                if (engine.currentLayout != desired) {
+                    rebuildEngineIndexAsync(desired)
+                } else if (inputTokens.isNotEmpty()) {
+                    refreshCandidatesAndComposing()
+                }
+            }
+        }
+    }
+
+    private fun rebuildEngineIndexAsync(newPreset: ZhuyinLayoutPreset) {
+        layoutRebuildJob?.cancel()
+        layoutRebuildJob = serviceScope.launch {
+            withContext(Dispatchers.IO) {
+                engine.rebuildForLayout(newPreset)
+            }
+            if (inputTokens.isNotEmpty()) {
                 refreshCandidatesAndComposing()
             }
         }
+    }
+
+    private fun applyLayoutPresetLive(newPreset: ZhuyinLayoutPreset) {
+        if (newPreset == activeLayoutPreset && engine.currentLayout == newPreset) {
+            bindMainGridSlots(newPreset)
+            return
+        }
+        activeLayoutPreset = newPreset
+        resetAllKeyInteractions()
+        lastClearedTokens = emptyList()
+        clearComposingState(updateConnection = true)
+        bindMainGridSlots(newPreset)
+        rebuildEngineIndexAsync(newPreset)
+        rootView?.requestLayout()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -186,26 +255,31 @@ class Zhuyin9GridImeService : InputMethodService() {
         val view = LayoutInflater.from(ctx).inflate(R.layout.keyboard_view, null)
         rootView = view
 
+        activeLayoutPreset = prefs.layoutPreset
         enterButtons.clear()
         bindViews(view)
         configureImeWindow()
         setupBottomInsetsGuard(view)
-        setupAiToolbar(view)
-        setupZhuyinKeys(view)
+        setupAiAndEmojiToolbars(ctx, view)
+        setupZhuyinPanelControls(view)
+        bindMainGridSlots(activeLayoutPreset)
         buildSymbolsPanel(ctx)
         buildAbcPanel(ctx)
+        applyFiveToneBarVisibility()
         applyKeyboardHeight()
         applyBottomInsetPadding()
         updateEnterKeyLabels()
-        updateAiToggleVisual()
+        updateToolbarToggleVisuals()
         switchMode(currentMode)
-        renderBars()
+        renderCandidateAndReadingViews()
         return view
     }
 
     override fun onWindowShown() {
         super.onWindowShown()
         configureImeWindow()
+        applyLayoutPresetLive(prefs.layoutPreset)
+        applyFiveToneBarVisibility()
         applyKeyboardHeight()
         applyBottomInsetPadding()
         rootView?.let { ViewCompat.requestApplyInsets(it) }
@@ -243,11 +317,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightNavigationBars = isLightMode
     }
 
-    /**
-     * OEM / Android 15 fallback guard: applies navigation bar bottom inset padding ONLY if
-     * the system decor/inputFrame did not already reserve that bottom space, preventing both
-     * HyperOS bottom-bar overlap and excessive double-padding.
-     */
     private fun setupBottomInsetsGuard(view: View) {
         ViewCompat.setOnApplyWindowInsetsListener(view) { v, windowInsets ->
             val navBarBottom = windowInsets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
@@ -292,12 +361,15 @@ class Zhuyin9GridImeService : InputMethodService() {
         resetAllKeyInteractions()
         cancelAiState()
         lastCommittedWord = null
+        lastClearedTokens = emptyList()
         configureImeWindow()
+        applyLayoutPresetLive(prefs.layoutPreset)
+        applyFiveToneBarVisibility()
         applyKeyboardHeight()
         applyBottomInsetPadding()
         clearComposingState(updateConnection = false)
         adaptToEditorInfo(info)
-        renderBars()
+        renderCandidateAndReadingViews()
         rootView?.let { ViewCompat.requestApplyInsets(it) }
     }
 
@@ -384,38 +456,66 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun bindViews(view: View) {
         btnAiToggle = view.findViewById(R.id.btn_ai_toggle)
+        btnEmojiToggle = view.findViewById(R.id.btn_emoji_toggle)
         barAiActions = view.findViewById(R.id.bar_ai_actions)
-        containerReadings = view.findViewById(R.id.container_readings)
+        barEmojiPanel = view.findViewById(R.id.bar_emoji_panel)
+        containerEmojis = view.findViewById(R.id.container_emojis)
         containerCandidates = view.findViewById(R.id.container_candidates)
-        scrollReadings = view.findViewById(R.id.scroll_readings)
         scrollCandidates = view.findViewById(R.id.scroll_candidates)
+        rowFiveTones = view.findViewById(R.id.row_five_tones)
 
         panelZhuyin = view.findViewById(R.id.panel_zhuyin)
         panelSymbols = view.findViewById(R.id.panel_symbols)
         panelAbc = view.findViewById(R.id.panel_abc)
 
+        leftFuncColumn = view.findViewById(R.id.left_func_column)
+        leftReadingScroll = view.findViewById(R.id.left_reading_scroll)
+        containerLeftReadings = view.findViewById(R.id.container_left_readings)
+
+        btnTone1 = view.findViewById(R.id.btn_tone_1)
         btnTone2 = view.findViewById(R.id.btn_tone_2)
         btnTone3 = view.findViewById(R.id.btn_tone_3)
         btnTone4 = view.findViewById(R.id.btn_tone_4)
         btnTone5 = view.findViewById(R.id.btn_tone_5)
         keySpace = view.findViewById(R.id.key_space)
+        keyRetype = view.findViewById(R.id.key_retype)
+        keyAnyTone = view.findViewById(R.id.key_any_tone)
 
-        zhuyinRows.clear()
-        zhuyinRows.add(view.findViewById(R.id.row_zhuyin_1))
-        zhuyinRows.add(view.findViewById(R.id.row_zhuyin_2))
-        zhuyinRows.add(view.findViewById(R.id.row_zhuyin_3))
-        zhuyinRows.add(view.findViewById(R.id.row_zhuyin_4))
+        mainSlotButtons.clear()
+        val slotIds = intArrayOf(
+            R.id.key_slot_0,
+            R.id.key_slot_1,
+            R.id.key_slot_2,
+            R.id.key_slot_3,
+            R.id.key_slot_4,
+            R.id.key_slot_5,
+            R.id.key_slot_6,
+            R.id.key_slot_7,
+            R.id.key_slot_8,
+            R.id.key_slot_9,
+            R.id.key_slot_10
+        )
+        for (id in slotIds) {
+            mainSlotButtons.add(view.findViewById(id))
+        }
     }
 
-    private fun setupAiToolbar(root: View) {
+    private fun setupAiAndEmojiToolbars(ctx: Context, root: View) {
         btnAiToggle?.setOnClickListener { v ->
             performKeyFeedback(v, false)
             isAiBarExpanded = !isAiBarExpanded
-            if (!isAiBarExpanded && aiUiState !is AiUiState.Loading) {
+            if (isAiBarExpanded) {
+                isEmojiBarExpanded = false
+            } else if (aiUiState !is AiUiState.Loading) {
                 aiUiState = AiUiState.Idle
             }
-            updateAiToggleVisual()
-            renderBars()
+            updateToolbarToggleVisuals()
+            renderCandidateAndReadingViews()
+        }
+
+        btnEmojiToggle?.setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            toggleEmojiStrip()
         }
 
         root.findViewById<View>(R.id.btn_ai_proofread).setOnClickListener { v ->
@@ -434,11 +534,44 @@ class Zhuyin9GridImeService : InputMethodService() {
             performKeyFeedback(v, false)
             triggerAiAction(AiAction.EN_TO_ZH)
         }
+
+        containerEmojis?.let { box ->
+            box.removeAllViews()
+            for (emoji in QUICK_EMOJIS) {
+                val tv = TextView(ctx).apply {
+                    text = emoji
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                    setPadding(dp(8), dp(2), dp(8), dp(2))
+                    setOnClickListener { v ->
+                        performKeyFeedback(v, false)
+                        commitComposingTopIfNeeded()
+                        currentInputConnection?.commitText(emoji, 1)
+                    }
+                }
+                box.addView(tv)
+            }
+        }
     }
 
-    private fun updateAiToggleVisual() {
+    private fun toggleEmojiStrip() {
+        isEmojiBarExpanded = !isEmojiBarExpanded
+        if (isEmojiBarExpanded) {
+            isAiBarExpanded = false
+            if (aiUiState !is AiUiState.Loading) {
+                aiUiState = AiUiState.Idle
+            }
+        }
+        updateToolbarToggleVisuals()
+        renderCandidateAndReadingViews()
+    }
+
+    private fun updateToolbarToggleVisuals() {
         val ctx = themedContext ?: this
         barAiActions?.visibility = if (isAiBarExpanded) View.VISIBLE else View.GONE
+        barEmojiPanel?.visibility = if (isEmojiBarExpanded) View.VISIBLE else View.GONE
         btnAiToggle?.let { btn ->
             btn.isSelected = isAiBarExpanded
             btn.setTextColor(
@@ -450,13 +583,18 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
+    private fun applyFiveToneBarVisibility() {
+        val show = currentMode == KeyboardMode.ZHUYIN && prefs.showFiveToneBar
+        rowFiveTones?.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     private fun triggerAiAction(action: AiAction) {
         commitComposingTopIfNeeded()
 
         val config = prefs.getAiConfig()
         if (!config.isConfigured) {
             aiUiState = AiUiState.MissingApiKey(getString(R.string.ai_missing_key_prompt))
-            renderBars()
+            renderCandidateAndReadingViews()
             return
         }
 
@@ -471,13 +609,13 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         if (sourceText.isBlank()) {
             aiUiState = AiUiState.Error(getString(R.string.ai_no_text_prompt))
-            renderBars()
+            renderCandidateAndReadingViews()
             return
         }
 
         aiRequestJob?.cancel()
         aiUiState = AiUiState.Loading(action.label)
-        renderBars()
+        renderCandidateAndReadingViews()
 
         aiRequestJob = serviceScope.launch {
             val result = aiClient.processText(config, action, sourceText)
@@ -488,10 +626,10 @@ class Zhuyin9GridImeService : InputMethodService() {
                     resultText = output,
                     wasSelection = wasSelection
                 )
-                renderBars()
+                renderCandidateAndReadingViews()
             }.onFailure { err ->
                 aiUiState = AiUiState.Error(err.message ?: "AI 處理失敗")
-                renderBars()
+                renderCandidateAndReadingViews()
             }
         }
     }
@@ -508,8 +646,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         aiUiState = AiUiState.Idle
         isAiBarExpanded = false
-        updateAiToggleVisual()
-        renderBars()
+        updateToolbarToggleVisuals()
+        renderCandidateAndReadingViews()
     }
 
     private fun cancelAiState() {
@@ -527,24 +665,12 @@ class Zhuyin9GridImeService : InputMethodService() {
         runCatching { startActivity(intent) }
     }
 
-    private fun setupZhuyinKeys(root: View) {
-        val digitKeyIds = mapOf(
-            '1' to R.id.key_1,
-            '2' to R.id.key_2,
-            '3' to R.id.key_3,
-            '4' to R.id.key_4,
-            '5' to R.id.key_5,
-            '6' to R.id.key_6,
-            '7' to R.id.key_7,
-            '8' to R.id.key_8,
-            '9' to R.id.key_9,
-            '0' to R.id.key_0
-        )
-
-        for ((digit, id) in digitKeyIds) {
-            attachFlickAndLongPressKey(root.findViewById(id), digit)
+    private fun setupZhuyinPanelControls(root: View) {
+        // Persistent five-tone row
+        btnTone1?.setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            onToneKeyTapped(ZhuyinTone.FIRST)
         }
-
         btnTone2?.setOnClickListener { v ->
             performKeyFeedback(v, false)
             onToneKeyTapped(ZhuyinTone.SECOND)
@@ -562,32 +688,60 @@ class Zhuyin9GridImeService : InputMethodService() {
             onToneKeyTapped(ZhuyinTone.NEUTRAL)
         }
 
-        root.findViewById<View>(R.id.btn_clear).setOnClickListener { v ->
+        // Left idle column: 123 / #@& / 。， / 中/英
+        root.findViewById<View>(R.id.key_left_123).setOnClickListener { v ->
             performKeyFeedback(v, false)
-            cancelAiState()
-            lastCommittedWord = null
-            clearComposingState(updateConnection = true)
+            commitComposingTopIfNeeded()
+            symbolPageIndex = 0
+            themedContext?.let { buildSymbolsPanel(it) }
+            applyKeyboardHeight()
+            switchMode(KeyboardMode.SYMBOLS)
         }
-
-        attachRepeatableBackspace(root.findViewById(R.id.key_backspace))
-
-        root.findViewById<View>(R.id.key_comma).setOnClickListener { v ->
+        root.findViewById<View>(R.id.key_left_sym).setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            commitComposingTopIfNeeded()
+            symbolPageIndex = 1
+            themedContext?.let { buildSymbolsPanel(it) }
+            applyKeyboardHeight()
+            switchMode(KeyboardMode.SYMBOLS)
+        }
+        val leftPunct = root.findViewById<View>(R.id.key_left_punct)
+        leftPunct.setOnClickListener { v ->
             performKeyFeedback(v, false)
             commitComposingTopIfNeeded()
             lastCommittedWord = null
             currentInputConnection?.commitText("，", 1)
         }
-
-        root.findViewById<View>(R.id.key_period).setOnClickListener { v ->
-            performKeyFeedback(v, false)
+        leftPunct.setOnLongClickListener { v ->
+            performKeyFeedback(v, true)
             commitComposingTopIfNeeded()
             lastCommittedWord = null
             currentInputConnection?.commitText("。", 1)
+            true
+        }
+        root.findViewById<View>(R.id.key_left_lang).setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            commitComposingTopIfNeeded()
+            switchMode(KeyboardMode.ABC)
         }
 
+        // Center bottom Space key
         keySpace?.setOnClickListener { v ->
             performKeyFeedback(v, false)
             onZhuyinSpaceTapped()
+        }
+
+        // Right function column: ⌫ / 重輸(復原) / 不限 / ↵
+        attachRepeatableBackspace(root.findViewById(R.id.key_backspace))
+
+        keyRetype?.setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            onRetypeOrUndoTapped()
+        }
+
+        keyAnyTone?.setOnClickListener { v ->
+            performKeyFeedback(v, false)
+            onAnyToneTapped()
         }
 
         val zhuyinEnter = root.findViewById<TextView>(R.id.key_enter)
@@ -596,30 +750,47 @@ class Zhuyin9GridImeService : InputMethodService() {
             performKeyFeedback(v, false)
             onEnterKeyTapped()
         }
-
-        root.findViewById<View>(R.id.key_mode_num).setOnClickListener { v ->
-            performKeyFeedback(v, false)
-            commitComposingTopIfNeeded()
-            switchMode(KeyboardMode.SYMBOLS)
-        }
-
-        root.findViewById<View>(R.id.key_mode_abc).setOnClickListener { v ->
-            performKeyFeedback(v, false)
-            commitComposingTopIfNeeded()
-            switchMode(KeyboardMode.ABC)
-        }
     }
 
     /**
-     * Unified touch gesture handler for 9-grid Zhuyin keys:
-     * - Quick tap: fuzzy T9 digit input
-     * - Directional flick (left / up / right / down): direct precise single-symbol input with live preview
-     * - Long press: pops up symbol picker menu above the key
-     * All pressed states, runnables, and floating popups are centrally tracked and guaranteed
-     * to clear on ACTION_UP, ACTION_CANCEL, window hide, mode switch, and onFinishInputView.
+     * Dynamically binds all 11 center keypad slots to the active [ZhuyinLayoutPreset].
+     * For 10-group presets (Samsung / Traditional), slot 10 turns into an emoji shortcut key.
      */
+    private fun bindMainGridSlots(preset: ZhuyinLayoutPreset) {
+        val ctx = themedContext ?: return
+        for (slotIdx in mainSlotButtons.indices) {
+            val btn = mainSlotButtons[slotIdx]
+            val slotSpec = preset.gridSlots.getOrNull(slotIdx)
+            if (slotSpec != null) {
+                btn.text = slotSpec.symbols
+                btn.setBackgroundResource(R.drawable.bg_key_primary)
+                btn.setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_text))
+                btn.setTextSize(
+                    TypedValue.COMPLEX_UNIT_SP,
+                    if (slotSpec.symbols.length >= 4) 15.5f else 17f
+                )
+                btn.setOnClickListener(null)
+                attachFlickAndLongPressKey(btn, slotSpec.keyCode, preset)
+            } else {
+                btn.text = "☺"
+                btn.setBackgroundResource(R.drawable.bg_key_function)
+                btn.setTextColor(ContextCompat.getColor(ctx, R.color.kb_func_text))
+                btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
+                btn.setOnTouchListener(null)
+                btn.setOnClickListener { v ->
+                    performKeyFeedback(v, false)
+                    toggleEmojiStrip()
+                }
+            }
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachFlickAndLongPressKey(keyView: View, digit: Char) {
+    private fun attachFlickAndLongPressKey(
+        keyView: View,
+        keyCode: Char,
+        preset: ZhuyinLayoutPreset
+    ) {
         val flickThresholdPx = dp(FLICK_THRESHOLD_DP).toFloat()
         var downX = 0f
         var downY = 0f
@@ -645,7 +816,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         clearPressedView(v)
                         dismissFlickPreviewPopup()
                         performKeyFeedback(v, isLongPress = true)
-                        showSymbolPickerPopup(v, digit)
+                        showSymbolPickerPopup(v, keyCode, preset)
                     }
                     activeLongPressRunnable = runnable
                     mainHandler.postDelayed(runnable, LONG_PRESS_DELAY_MS)
@@ -666,7 +837,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         } else {
                             if (dy < 0f) ZhuyinLayout.FlickDirection.UP else ZhuyinLayout.FlickDirection.DOWN
                         }
-                        val targetSymbol = ZhuyinLayout.symbolForFlick(digit, direction)
+                        val targetSymbol = preset.symbolForFlick(keyCode, direction)
                         if (targetSymbol != null && targetSymbol != flickSymbol) {
                             flickTriggered = true
                             flickSymbol = targetSymbol
@@ -692,7 +863,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                             onExactSymbolChosen(chosen)
                         } else {
                             performKeyFeedback(v, isLongPress = false)
-                            onDigitKeyTapped(digit)
+                            onKeyCodeTapped(keyCode)
                             v.performClick()
                         }
                     }
@@ -828,7 +999,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     weight = 1f,
                     isFunction = false,
                     isAccent = false,
-                    marginEndDp = if (index < symbols.lastIndex) 3 else 0
+                    marginEndDp = if (index < symbols.lastIndex) 4 else 0
                 )
                 btn.setOnClickListener { v ->
                     performKeyFeedback(v, false)
@@ -843,19 +1014,18 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val row4 = createHorizontalRow(ctx)
         val pageToggleLabel = if (symbolPageIndex == 0) "1/2" else "2/2"
-        val btnPage = createFlatKeyView(ctx, pageToggleLabel, 1.3f, true, false, 3)
+        val btnPage = createFlatKeyView(ctx, pageToggleLabel, 1.3f, true, false, 4)
         btnPage.setOnClickListener { v ->
             performKeyFeedback(v, false)
             symbolPageIndex = if (symbolPageIndex == 0) 1 else 0
             buildSymbolsPanel(ctx)
             applyKeyboardHeight()
             updateEnterKeyLabels()
-            renderBars()
         }
         row4.addView(btnPage)
 
         for (sym in row4Mid) {
-            val btn = createFlatKeyView(ctx, sym, 1f, false, false, 3)
+            val btn = createFlatKeyView(ctx, sym, 1f, false, false, 4)
             btn.setOnClickListener { v ->
                 performKeyFeedback(v, false)
                 cancelAiState()
@@ -872,17 +1042,17 @@ class Zhuyin9GridImeService : InputMethodService() {
         panel.addView(row4)
 
         val bottomRow = createHorizontalRow(ctx, marginBottomDp = 0)
-        val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.3f, true, false, 4)
+        val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.3f, true, false, 5)
         btnZhuyin.setOnClickListener { v ->
             performKeyFeedback(v, false)
             switchMode(KeyboardMode.ZHUYIN)
         }
-        val btnAbc = createFlatKeyView(ctx, getString(R.string.key_mode_abc), 1.1f, true, false, 4)
+        val btnAbc = createFlatKeyView(ctx, getString(R.string.key_mode_abc), 1.1f, true, false, 5)
         btnAbc.setOnClickListener { v ->
             performKeyFeedback(v, false)
             switchMode(KeyboardMode.ABC)
         }
-        val btnSpace = createFlatKeyView(ctx, getString(R.string.key_space), 2.5f, false, false, 4)
+        val btnSpace = createFlatKeyView(ctx, getString(R.string.key_space), 2.5f, false, false, 5)
         btnSpace.setOnClickListener { v ->
             performKeyFeedback(v, false)
             currentInputConnection?.commitText(" ", 1)
@@ -927,7 +1097,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val row1 = createHorizontalRow(ctx)
         row1Keys.forEachIndexed { idx, letter ->
-            row1.addView(createAbcLetterButton(ctx, letter, if (idx < row1Keys.lastIndex) 3 else 0))
+            row1.addView(createAbcLetterButton(ctx, letter, if (idx < row1Keys.lastIndex) 4 else 0))
         }
         abcRows.add(row1)
         panel.addView(row1)
@@ -935,7 +1105,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val row2 = createHorizontalRow(ctx)
         row2.setPadding(dp(14), 0, dp(14), 0)
         row2Keys.forEachIndexed { idx, letter ->
-            row2.addView(createAbcLetterButton(ctx, letter, if (idx < row2Keys.lastIndex) 3 else 0))
+            row2.addView(createAbcLetterButton(ctx, letter, if (idx < row2Keys.lastIndex) 4 else 0))
         }
         abcRows.add(row2)
         panel.addView(row2)
@@ -956,7 +1126,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         row3.addView(shiftBtn)
 
         row3Keys.forEach { letter ->
-            row3.addView(createAbcLetterButton(ctx, letter, 3))
+            row3.addView(createAbcLetterButton(ctx, letter, 4))
         }
 
         val backBtn = createFlatKeyView(ctx, "⌫", 1.45f, true, false, 0)
@@ -968,27 +1138,27 @@ class Zhuyin9GridImeService : InputMethodService() {
         panel.addView(row3)
 
         val row4 = createHorizontalRow(ctx, marginBottomDp = 0)
-        val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.3f, true, false, 4)
+        val btnZhuyin = createFlatKeyView(ctx, getString(R.string.key_mode_zhuyin), 1.3f, true, false, 5)
         btnZhuyin.setOnClickListener { v ->
             performKeyFeedback(v, false)
             switchMode(KeyboardMode.ZHUYIN)
         }
-        val btnNum = createFlatKeyView(ctx, getString(R.string.key_mode_num), 1.0f, true, false, 4)
+        val btnNum = createFlatKeyView(ctx, getString(R.string.key_mode_num), 1.0f, true, false, 5)
         btnNum.setOnClickListener { v ->
             performKeyFeedback(v, false)
             switchMode(KeyboardMode.SYMBOLS)
         }
-        val btnComma = createFlatKeyView(ctx, ",", 0.75f, false, false, 4)
+        val btnComma = createFlatKeyView(ctx, ",", 0.75f, false, false, 5)
         btnComma.setOnClickListener { v ->
             performKeyFeedback(v, false)
             currentInputConnection?.commitText(",", 1)
         }
-        val btnSpace = createFlatKeyView(ctx, getString(R.string.key_space), 2.3f, false, false, 4)
+        val btnSpace = createFlatKeyView(ctx, getString(R.string.key_space), 2.3f, false, false, 5)
         btnSpace.setOnClickListener { v ->
             performKeyFeedback(v, false)
             currentInputConnection?.commitText(" ", 1)
         }
-        val btnDot = createFlatKeyView(ctx, ".", 0.75f, false, false, 4)
+        val btnDot = createFlatKeyView(ctx, ".", 0.75f, false, false, 5)
         btnDot.setOnClickListener { v ->
             performKeyFeedback(v, false)
             currentInputConnection?.commitText(".", 1)
@@ -1058,7 +1228,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
-    private fun createHorizontalRow(ctx: Context, marginBottomDp: Int = 4): LinearLayout {
+    private fun createHorizontalRow(ctx: Context, marginBottomDp: Int = 5): LinearLayout {
         return LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
@@ -1114,11 +1284,12 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun applyKeyboardHeight() {
         val mode = prefs.keyboardHeightMode
-        val zhuyinRowHeight = dp(mode.keyHeightDp)
-        for (row in zhuyinRows) {
-            row.layoutParams = row.layoutParams.apply { height = zhuyinRowHeight }
+        val rowPx = dp(mode.keyHeightDp)
+        val totalZhuyinHeight = rowPx * 4 + dp(5) * 3 + dp(6)
+        panelZhuyin?.let { panel ->
+            panel.layoutParams = panel.layoutParams.apply { height = totalZhuyinHeight }
         }
-        val symHeight = dp((mode.keyHeightDp * 0.84f).toInt())
+        val symHeight = dp((mode.keyHeightDp * 0.86f).toInt())
         for (row in symbolRows) {
             row.layoutParams = row.layoutParams.apply { height = symHeight }
         }
@@ -1135,13 +1306,15 @@ class Zhuyin9GridImeService : InputMethodService() {
         panelZhuyin?.visibility = if (mode == KeyboardMode.ZHUYIN) View.VISIBLE else View.GONE
         panelSymbols?.visibility = if (mode == KeyboardMode.SYMBOLS) View.VISIBLE else View.GONE
         panelAbc?.visibility = if (mode == KeyboardMode.ABC) View.VISIBLE else View.GONE
-        renderBars()
+        applyFiveToneBarVisibility()
+        renderCandidateAndReadingViews()
     }
 
-    private fun onDigitKeyTapped(digit: Char) {
+    private fun onKeyCodeTapped(keyCode: Char) {
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
         cancelAiState()
-        inputTokens.add(InputToken.Digit(digit))
+        lastClearedTokens = emptyList()
+        inputTokens.add(InputToken.Digit(keyCode))
         lockedReading = null
         refreshCandidatesAndComposing()
     }
@@ -1149,6 +1322,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun onExactSymbolChosen(symbol: Char) {
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
         cancelAiState()
+        lastClearedTokens = emptyList()
         inputTokens.add(InputToken.ExactSymbol(symbol))
         lockedReading = null
         refreshCandidatesAndComposing()
@@ -1157,21 +1331,78 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun onToneKeyTapped(tone: ZhuyinTone) {
         cancelAiState()
         if (inputTokens.isEmpty()) {
-            tone.mark?.let { currentInputConnection?.commitText(it.toString(), 1) }
+            if (tone == ZhuyinTone.FIRST) {
+                currentInputConnection?.commitText(" ", 1)
+            } else {
+                tone.mark?.let { currentInputConnection?.commitText(it.toString(), 1) }
+            }
             return
         }
+        lastClearedTokens = emptyList()
         val last = inputTokens.last()
-        if (last is InputToken.ToneAnchor) {
-            if (last.tone == tone) {
-                inputTokens.removeAt(inputTokens.lastIndex)
-            } else {
+        when (last) {
+            is InputToken.ToneAnchor -> {
+                if (last.tone == tone) {
+                    inputTokens.removeAt(inputTokens.lastIndex)
+                } else {
+                    inputTokens[inputTokens.lastIndex] = InputToken.ToneAnchor(tone)
+                }
+            }
+
+            InputToken.SyllableBreak -> {
                 inputTokens[inputTokens.lastIndex] = InputToken.ToneAnchor(tone)
             }
-        } else {
-            inputTokens.add(InputToken.ToneAnchor(tone))
+
+            else -> {
+                inputTokens.add(InputToken.ToneAnchor(tone))
+            }
         }
         lockedReading = null
         refreshCandidatesAndComposing()
+    }
+
+    private fun onRetypeOrUndoTapped() {
+        cancelAiState()
+        if (inputTokens.isNotEmpty()) {
+            lastClearedTokens = inputTokens.toList()
+            clearComposingState(updateConnection = true)
+            return
+        }
+        if (lastClearedTokens.isNotEmpty()) {
+            inputTokens.clear()
+            inputTokens.addAll(lastClearedTokens)
+            lastClearedTokens = emptyList()
+            lockedReading = null
+            refreshCandidatesAndComposing()
+        }
+    }
+
+    private fun onAnyToneTapped() {
+        cancelAiState()
+        if (inputTokens.isEmpty()) return
+        val last = inputTokens.last()
+        when {
+            last is InputToken.ToneAnchor -> {
+                if (!prefs.autoSegment) {
+                    inputTokens[inputTokens.lastIndex] = InputToken.SyllableBreak
+                } else {
+                    inputTokens.removeAt(inputTokens.lastIndex)
+                }
+                lockedReading = null
+                refreshCandidatesAndComposing()
+            }
+
+            lockedReading != null -> {
+                lockedReading = null
+                refreshCandidatesAndComposing()
+            }
+
+            !prefs.autoSegment && last !is InputToken.SyllableBreak -> {
+                inputTokens.add(InputToken.SyllableBreak)
+                lockedReading = null
+                refreshCandidatesAndComposing()
+            }
+        }
     }
 
     private fun onZhuyinSpaceTapped() {
@@ -1181,16 +1412,25 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
-        val lastIsAnchor = inputTokens.lastOrNull() is InputToken.ToneAnchor
-        val hasMultipleTones = lastQueryResult.candidates.any { it.entry.lastTone != ZhuyinTone.FIRST }
-        if (!lastIsAnchor &&
-            lockedReading == null &&
-            lastQueryResult.hasFirstToneMatches &&
-            hasMultipleTones
-        ) {
-            inputTokens.add(InputToken.ToneAnchor(ZhuyinTone.FIRST))
+        val last = inputTokens.lastOrNull()
+        val lastIsDelimiter = last is InputToken.ToneAnchor || last is InputToken.SyllableBreak
+        if (!prefs.autoSegment && !lastIsDelimiter) {
+            if (lastQueryResult.hasFirstToneMatches) {
+                inputTokens.add(InputToken.ToneAnchor(ZhuyinTone.FIRST))
+            } else {
+                inputTokens.add(InputToken.SyllableBreak)
+            }
             refreshCandidatesAndComposing()
             return
+        }
+
+        if (!prefs.showFiveToneBar && !lastIsDelimiter && lockedReading == null) {
+            val hasMultipleTones = lastQueryResult.candidates.any { it.entry.lastTone != ZhuyinTone.FIRST }
+            if (lastQueryResult.hasFirstToneMatches && hasMultipleTones) {
+                inputTokens.add(InputToken.ToneAnchor(ZhuyinTone.FIRST))
+                refreshCandidatesAndComposing()
+                return
+            }
         }
 
         commitComposingTopIfNeeded()
@@ -1203,6 +1443,8 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
         lastCommittedWord = null
+        lastClearedTokens = emptyList()
+        updateRetypeButtonLabel()
 
         val ic = currentInputConnection ?: return
         val hasExplicitAction = currentActionId != EditorInfo.IME_ACTION_NONE &&
@@ -1267,6 +1509,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun handleBackspaceStep() {
         cancelAiState()
         if (inputTokens.isNotEmpty()) {
+            lastClearedTokens = emptyList()
             inputTokens.removeAt(inputTokens.lastIndex)
             lockedReading = null
             if (inputTokens.isEmpty()) {
@@ -1277,6 +1520,8 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
         lastCommittedWord = null
+        lastClearedTokens = emptyList()
+        updateRetypeButtonLabel()
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
@@ -1286,9 +1531,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
-    private fun showSymbolPickerPopup(anchor: View, digit: Char) {
+    private fun showSymbolPickerPopup(anchor: View, keyCode: Char, preset: ZhuyinLayoutPreset) {
         if (!anchor.isAttachedToWindow) return
-        val symbols = ZhuyinLayout.KEY_TO_SYMBOLS[digit] ?: return
+        val symbols = preset.keyToSymbols[keyCode] ?: return
         val ctx = themedContext ?: this
         dismissSymbolPopup()
 
@@ -1355,7 +1600,8 @@ class Zhuyin9GridImeService : InputMethodService() {
             toneFilter = ZhuyinTone.ANY,
             lockedReading = lockedReading,
             maxResults = 80,
-            previousCommittedWord = prevContext
+            previousCommittedWord = prevContext,
+            autoSegment = prefs.autoSegment
         )
         if (lockedReading != null && lockedReading !in result.readings) {
             lockedReading = null
@@ -1369,8 +1615,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         currentInputConnection?.setComposingText(composingPreview, 1)
 
-        updateToneAndSpaceVisuals()
-        renderBars()
+        updateToneVisuals()
+        updateRetypeButtonLabel()
+        renderCandidateAndReadingViews()
     }
 
     private fun commitCandidate(candidate: Candidate) {
@@ -1379,6 +1626,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             engine.recordCandidateSelection(candidate, lastCommittedWord)
             lastCommittedWord = candidate.segments.lastOrNull()?.word ?: candidate.entry.word
         }
+        lastClearedTokens = emptyList()
         val remaining = ZhuyinEngine.consumeCandidateTokens(inputTokens, candidate)
         if (remaining.isEmpty()) {
             clearComposingState(updateConnection = false)
@@ -1409,8 +1657,9 @@ class Zhuyin9GridImeService : InputMethodService() {
             currentInputConnection?.setComposingText("", 1)
             currentInputConnection?.finishComposingText()
         }
-        updateToneAndSpaceVisuals()
-        renderBars()
+        updateToneVisuals()
+        updateRetypeButtonLabel()
+        renderCandidateAndReadingViews()
     }
 
     private fun buildRawTokenDisplay(): String {
@@ -1426,10 +1675,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         return if (last is InputToken.ToneAnchor) last.tone else ZhuyinTone.ANY
     }
 
-    private fun updateToneAndSpaceVisuals() {
+    private fun updateToneVisuals() {
         val ctx = themedContext ?: this
         val trailingTone = trailingToneAnchor()
         val toneButtons = listOf(
+            btnTone1 to ZhuyinTone.FIRST,
             btnTone2 to ZhuyinTone.SECOND,
             btnTone3 to ZhuyinTone.THIRD,
             btnTone4 to ZhuyinTone.FOURTH,
@@ -1442,116 +1692,83 @@ class Zhuyin9GridImeService : InputMethodService() {
             btn.setTextColor(
                 ContextCompat.getColor(
                     ctx,
-                    if (selected) R.color.kb_accent_text else R.color.kb_func_text
+                    if (selected) R.color.kb_accent_text else R.color.kb_tone_text
                 )
             )
-        }
-
-        keySpace?.let { space ->
-            val tone1Selected = inputTokens.isNotEmpty() && trailingTone == ZhuyinTone.FIRST
-            space.isSelected = tone1Selected
-            space.setTextColor(
-                ContextCompat.getColor(
-                    ctx,
-                    if (tone1Selected) R.color.kb_accent_text else R.color.kb_func_text
-                )
-            )
-            space.text = when {
-                inputTokens.isEmpty() -> getString(R.string.key_space)
-                tone1Selected -> "一聲·確認"
-                else -> getString(R.string.key_space_tone1)
-            }
         }
     }
 
-    private fun renderBars() {
+    private fun updateRetypeButtonLabel() {
+        keyRetype?.text = if (inputTokens.isEmpty() && lastClearedTokens.isNotEmpty()) {
+            getString(R.string.key_undo_clear)
+        } else {
+            getString(R.string.key_retype)
+        }
+    }
+
+    private fun renderCandidateAndReadingViews() {
         val ctx = themedContext ?: return
-        val readingsBox = containerReadings ?: return
         val candidatesBox = containerCandidates ?: return
+        val readingsBox = containerLeftReadings ?: return
 
-        readingsBox.removeAllViews()
         candidatesBox.removeAllViews()
+        readingsBox.removeAllViews()
 
+        val isComposing = inputTokens.isNotEmpty() && currentMode == KeyboardMode.ZHUYIN
+        leftFuncColumn?.visibility = if (isComposing) View.GONE else View.VISIBLE
+        leftReadingScroll?.visibility = if (isComposing) View.VISIBLE else View.GONE
+
+        // Priority 1: On-demand AI state/preview inside the single candidate bar
         if (aiUiState !is AiUiState.Idle && inputTokens.isEmpty()) {
-            renderAiStatusAndPreview(ctx, readingsBox, candidatesBox)
-            scrollReadings?.scrollTo(0, 0)
+            renderAiStatusInCandidateBar(ctx, candidatesBox)
             scrollCandidates?.scrollTo(0, 0)
             return
         }
 
+        // Idle: show clean borderless common punctuations separated by thin | dividers
         if (inputTokens.isEmpty()) {
-            val hintLabel = TextView(ctx).apply {
-                text = when {
-                    isPasswordMode -> "密碼輸入模式（已停用詞頻記憶）"
-                    currentMode == KeyboardMode.ZHUYIN -> "滑動或長按精準選符 · 連打自動斷詞"
-                    currentMode == KeyboardMode.SYMBOLS -> "123 數字與符號（第 ${symbolPageIndex + 1}/2 頁）"
-                    else -> "ABC 英文模式"
+            ZhuyinLayout.QUICK_PUNCTUATIONS.forEachIndexed { idx, punct ->
+                if (idx > 0) candidatesBox.addView(createCandidateDivider(ctx))
+                val item = createBorderlessCandidateItem(ctx, punct)
+                item.setOnClickListener { v ->
+                    performKeyFeedback(v, false)
+                    lastCommittedWord = null
+                    currentInputConnection?.commitText(punct, 1)
                 }
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_subtext))
-                setPadding(dp(4), 0, dp(6), 0)
+                candidatesBox.addView(item)
             }
-            readingsBox.addView(hintLabel)
-
-            for (punct in ZhuyinLayout.QUICK_PUNCTUATIONS) {
-                val chip = TextView(ctx).apply {
-                    text = punct
-                    gravity = Gravity.CENTER
-                    isClickable = true
-                    isFocusable = true
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                    setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_text))
-                    setBackgroundResource(R.drawable.bg_chip_candidate)
-                    setPadding(dp(12), dp(4), dp(12), dp(4))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(34)
-                    ).apply {
-                        marginEnd = dp(6)
-                    }
-                    setOnClickListener { v ->
-                        performKeyFeedback(v, false)
-                        lastCommittedWord = null
-                        currentInputConnection?.commitText(punct, 1)
-                    }
-                }
-                candidatesBox.addView(chip)
-            }
-            scrollReadings?.scrollTo(0, 0)
             scrollCandidates?.scrollTo(0, 0)
             return
         }
 
-        val rawBadge = TextView(ctx).apply {
-            text = buildRawTokenDisplay()
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_subtext))
-            setPadding(dp(2), 0, dp(8), 0)
-        }
-        readingsBox.addView(rawBadge)
-
+        // Composing: populate Left Vertical Scrollable Reading Filter Column
         for (reading in lastQueryResult.readings) {
             val isLocked = reading == lockedReading
-            val chip = TextView(ctx).apply {
+            val readingItem = TextView(ctx).apply {
                 text = reading
                 gravity = Gravity.CENTER
                 isClickable = true
                 isFocusable = true
-                isSelected = isLocked
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                maxLines = 1
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (reading.length > 4) 11.5f else 13.5f)
                 setTextColor(
                     ContextCompat.getColor(
                         ctx,
-                        if (isLocked) R.color.kb_chip_selected_text else R.color.kb_chip_text
+                        if (isLocked) R.color.kb_chip_selected_text else R.color.kb_func_text
                     )
                 )
-                setBackgroundResource(R.drawable.bg_chip_reading)
-                setPadding(dp(10), dp(3), dp(10), dp(3))
+                setBackgroundResource(
+                    if (isLocked) R.drawable.bg_key_accent else android.R.color.transparent
+                )
+                setPadding(dp(4), dp(8), dp(4), dp(8))
                 layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(26)
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
                 ).apply {
-                    marginEnd = dp(6)
+                    marginStart = dp(2)
+                    marginEnd = dp(2)
+                    topMargin = dp(1)
+                    bottomMargin = dp(1)
                 }
                 setOnClickListener { v ->
                     performKeyFeedback(v, false)
@@ -1559,78 +1776,85 @@ class Zhuyin9GridImeService : InputMethodService() {
                     refreshCandidatesAndComposing()
                 }
             }
-            readingsBox.addView(chip)
-        }
+            readingsBox.addView(readingItem)
 
+            val sep = View(ctx).apply {
+                setBackgroundColor(ContextCompat.getColor(ctx, R.color.kb_divider))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    dp(1)
+                ).apply {
+                    marginStart = dp(6)
+                    marginEnd = dp(6)
+                }
+            }
+            readingsBox.addView(sep)
+        }
+        leftReadingScroll?.scrollTo(0, 0)
+
+        // Composing: populate top clean borderless candidates separated by thin | dividers
         if (lastQueryResult.candidates.isEmpty()) {
             val emptyHint = TextView(ctx).apply {
-                text = "無符合候選字（可按「清除」或調整聲調）"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                text = "無符合候選（可點「不限」或「重輸」）"
+                gravity = Gravity.CENTER_VERTICAL
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_subtext))
-                setPadding(dp(8), 0, dp(8), 0)
+                setPadding(dp(10), 0, dp(10), 0)
             }
             candidatesBox.addView(emptyHint)
         } else {
-            for (candidate in lastQueryResult.candidates) {
-                val chip = TextView(ctx).apply {
-                    text = candidate.entry.word
-                    gravity = Gravity.CENTER
-                    isClickable = true
-                    isFocusable = true
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                    setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_text))
-                    setBackgroundResource(R.drawable.bg_chip_candidate)
-                    setPadding(dp(14), dp(4), dp(14), dp(4))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(34)
-                    ).apply {
-                        marginEnd = dp(6)
-                    }
-                    setOnClickListener { v ->
-                        performKeyFeedback(v, false)
-                        commitCandidate(candidate)
-                    }
+            lastQueryResult.candidates.forEachIndexed { idx, candidate ->
+                if (idx > 0) candidatesBox.addView(createCandidateDivider(ctx))
+                val item = createBorderlessCandidateItem(ctx, candidate.entry.word)
+                item.setOnClickListener { v ->
+                    performKeyFeedback(v, false)
+                    commitCandidate(candidate)
                 }
-                candidatesBox.addView(chip)
+                candidatesBox.addView(item)
             }
         }
-
-        scrollReadings?.scrollTo(0, 0)
         scrollCandidates?.scrollTo(0, 0)
     }
 
-    private fun renderAiStatusAndPreview(
-        ctx: Context,
-        readingsBox: LinearLayout,
-        candidatesBox: LinearLayout
-    ) {
-        val statusText = TextView(ctx).apply {
-            text = when (val s = aiUiState) {
-                is AiUiState.Loading -> getString(R.string.ai_loading_prompt, s.actionLabel)
-                is AiUiState.Preview -> "✨ ${s.actionLabel}完成（點選下方結果即可一鍵替換原文）"
-                is AiUiState.MissingApiKey -> "尚未設定 AI API Key"
-                is AiUiState.Error -> "AI 工具列提示"
-                AiUiState.Idle -> ""
-            }
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_subtext))
-            setPadding(dp(4), 0, dp(6), 0)
+    private fun createBorderlessCandidateItem(ctx: Context, label: String): TextView {
+        val outValue = TypedValue()
+        ctx.theme.resolveAttribute(android.R.attr.selectableItemBackground, outValue, true)
+        return TextView(ctx).apply {
+            text = label
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(ContextCompat.getColor(ctx, R.color.kb_key_text))
+            setBackgroundResource(outValue.resourceId)
+            setPadding(dp(13), 0, dp(13), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
-        readingsBox.addView(statusText)
+    }
 
+    private fun createCandidateDivider(ctx: Context): View {
+        return View(ctx).apply {
+            setBackgroundColor(ContextCompat.getColor(ctx, R.color.kb_divider))
+            layoutParams = LinearLayout.LayoutParams(dp(1), dp(18)).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+        }
+    }
+
+    private fun renderAiStatusInCandidateBar(ctx: Context, candidatesBox: LinearLayout) {
         when (val state = aiUiState) {
             is AiUiState.Loading -> {
-                val loadingChip = createActionBannerChip(
-                    ctx = ctx,
-                    text = getString(R.string.ai_loading_prompt, state.actionLabel),
-                    isPrimary = false
+                candidatesBox.addView(
+                    createActionBannerChip(ctx, getString(R.string.ai_loading_prompt, state.actionLabel), false)
                 )
-                candidatesBox.addView(loadingChip)
             }
 
             is AiUiState.MissingApiKey -> {
-                val promptChip = createActionBannerChip(ctx, state.message, isPrimary = true)
+                val promptChip = createActionBannerChip(ctx, state.message, true)
                 promptChip.setOnClickListener { v ->
                     performKeyFeedback(v, false)
                     openSettingsActivity()
@@ -1639,21 +1863,17 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
 
             is AiUiState.Error -> {
-                val errChip = createActionBannerChip(ctx, state.message, isPrimary = false)
+                val errChip = createActionBannerChip(ctx, state.message, false)
                 errChip.setOnClickListener { v ->
                     performKeyFeedback(v, false)
                     aiUiState = AiUiState.Idle
-                    renderBars()
+                    renderCandidateAndReadingViews()
                 }
                 candidatesBox.addView(errChip)
             }
 
             is AiUiState.Preview -> {
-                val applyChip = createActionBannerChip(
-                    ctx = ctx,
-                    text = "✓ ${state.resultText}",
-                    isPrimary = true
-                )
+                val applyChip = createActionBannerChip(ctx, "✓ ${state.resultText}", true)
                 applyChip.setOnClickListener { v ->
                     performKeyFeedback(v, false)
                     applyAiPreview(state)
@@ -1664,11 +1884,11 @@ class Zhuyin9GridImeService : InputMethodService() {
             AiUiState.Idle -> Unit
         }
 
-        val dismissChip = createActionBannerChip(ctx, "✕ 關閉", isPrimary = false)
+        val dismissChip = createActionBannerChip(ctx, "✕", false)
         dismissChip.setOnClickListener { v ->
             performKeyFeedback(v, false)
             cancelAiState()
-            renderBars()
+            renderCandidateAndReadingViews()
         }
         candidatesBox.addView(dismissChip)
     }
@@ -1693,7 +1913,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             setPadding(dp(12), dp(4), dp(12), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(34)
+                dp(32)
             ).apply {
                 marginEnd = dp(6)
             }
@@ -1740,5 +1960,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val AI_CONTEXT_CHAR_LIMIT = 200
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
+
+        private val QUICK_EMOJIS = listOf(
+            "😀", "😂", "😊", "😍", "🥰", "🤔", "😅", "👍",
+            "❤️", "🎉", "🔥", "🙏", "😭", "🤣", "😎", "✨"
+        )
     }
 }
