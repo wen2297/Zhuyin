@@ -142,7 +142,8 @@ class ViterbiDecoder(
 
             trie.walkMatchesFrom(parsed.digits, i) { j, rawEntries ->
                 spanBuffer.clear()
-                collectTopSpanEntries(rawEntries, parsed, i, j, maxEdgesPerSpan, hasUnigrams, spanBuffer)
+                val spanLimit = if (n >= 6 && j - i <= 3) SINGLE_CHAR_LONG_SENTENCE_LIMIT else maxEdgesPerSpan
+                collectTopSpanEntries(rawEntries, parsed, i, j, spanLimit, hasUnigrams, spanBuffer)
                 if (spanBuffer.isEmpty()) return@walkMatchesFrom
 
                 val isFullSpan = (i == 0 && j == n)
@@ -299,8 +300,9 @@ class ViterbiDecoder(
     }
 
     companion object {
-        const val DEFAULT_BEAM_WIDTH = 16
+        const val DEFAULT_BEAM_WIDTH = 12
         const val MAX_EDGES_PER_SPAN = 12
+        private const val SINGLE_CHAR_LONG_SENTENCE_LIMIT = 6
 
         private const val MULTI_CHAR_PHRASE_BONUS = 1.8
         private const val FULL_SPAN_PHRASE_BONUS = 2.0

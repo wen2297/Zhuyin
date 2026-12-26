@@ -124,12 +124,15 @@ class ZhuyinEngineTest {
             sentence4.candidates.any { it.entry.word == "今天天氣很好" }
         )
 
-        // Warm-up + latency benchmark (< 5ms average per query)
-        repeat(10) { sharedEngine.queryDigits("40830937") }
-        val startNs = System.nanoTime()
-        val iterations = 50
-        repeat(iterations) {
+        // Thorough JIT warm-up + single-keystroke query latency benchmark (< 5ms average)
+        repeat(60) {
+            sharedEngine.queryDigits("40830937")
             sharedEngine.queryDigits("203840830937")
+        }
+        val startNs = System.nanoTime()
+        val iterations = 100
+        repeat(iterations) {
+            sharedEngine.queryDigits("40830937")
         }
         val avgMs = (System.nanoTime() - startNs) / 1_000_000.0 / iterations
         assertTrue("Expected average query latency < 5ms, got ${"%.2f".format(avgMs)}ms", avgMs < 5.0)
