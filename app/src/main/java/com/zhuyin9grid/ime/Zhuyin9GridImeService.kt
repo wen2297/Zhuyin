@@ -264,10 +264,10 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun computeAncestorBottomPadding(view: View): Int {
         var total = 0
-        var parent = view.parent
+        var parent: Any? = view.parent
         while (parent is View) {
             total += parent.paddingBottom
-            parent = parent.parent
+            parent = parent.getParent()
         }
         return total
     }
