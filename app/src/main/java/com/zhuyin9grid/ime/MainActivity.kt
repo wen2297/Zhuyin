@@ -2,13 +2,20 @@ package com.zhuyin9grid.ime
 
 import android.content.Intent
 import android.content.res.Configuration
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -19,11 +26,32 @@ import com.google.android.material.button.MaterialButtonToggleGroup
 import com.google.android.material.materialswitch.MaterialSwitch
 import com.google.android.material.radiobutton.MaterialRadioButton
 import com.google.android.material.slider.Slider
+import java.nio.charset.StandardCharsets
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var prefs: ImePreferences
+    private lateinit var userDictStore: UserDictionaryStore
     private lateinit var tvImeStatus: TextView
+    private lateinit var tvLexiconStats: TextView
+    private lateinit var tvLexiconActionStatus: TextView
+    private lateinit var containerLexiconList: LinearLayout
+
+    private val exportJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            handleExportToUri(uri)
+        }
+    }
+
+    private val importJsonLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            handleImportFromUri(uri)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -61,7 +89,11 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(scrollView)
 
         prefs = ImePreferences(this)
+        userDictStore = prefs.createUserDictionaryStore(notifyChanges = true)
         tvImeStatus = findViewById(R.id.tv_ime_status)
+        tvLexiconStats = findViewById(R.id.tv_lexicon_stats)
+        tvLexiconActionStatus = findViewById(R.id.tv_lexicon_action_status)
+        containerLexiconList = findViewById(R.id.container_lexicon_list)
 
         val btnEnableIme = findViewById<MaterialButton>(R.id.btn_enable_ime)
         val btnSwitchIme = findViewById<MaterialButton>(R.id.btn_switch_ime)
@@ -75,6 +107,7 @@ class MainActivity : AppCompatActivity() {
         setupThemeSection()
         setupInputBehaviorSection()
         setupLayoutPresetSection()
+        setupLexiconBackupSection()
 
         btnEnableIme.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -145,23 +178,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupInputBehaviorSection() {
-        val toggleKeycapStyle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_keycap_style)
+        val toggleFontSize = findViewById<MaterialButtonToggleGroup>(R.id.toggle_key_font_size)
         val switchFiveTone = findViewById<MaterialSwitch>(R.id.switch_five_tone)
         val switchAutoSegment = findViewById<MaterialSwitch>(R.id.switch_auto_segment)
 
-        toggleKeycapStyle.check(
-            if (prefs.keyCapStyle == KeyCapStyle.SINGLE_LINE) {
-                R.id.btn_keycap_single
-            } else {
-                R.id.btn_keycap_grid
-            }
-        )
-        toggleKeycapStyle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+        val initialFontId = when (prefs.keyFontSizeMode) {
+            KeyFontSizeMode.SMALL -> R.id.btn_font_small
+            KeyFontSizeMode.MEDIUM -> R.id.btn_font_medium
+            KeyFontSizeMode.LARGE -> R.id.btn_font_large
+        }
+        toggleFontSize.check(initialFontId)
+        toggleFontSize.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
-            prefs.keyCapStyle = if (checkedId == R.id.btn_keycap_single) {
-                KeyCapStyle.SINGLE_LINE
-            } else {
-                KeyCapStyle.GRID_2X2
+            prefs.keyFontSizeMode = when (checkedId) {
+                R.id.btn_font_small -> KeyFontSizeMode.SMALL
+                R.id.btn_font_large -> KeyFontSizeMode.LARGE
+                else -> KeyFontSizeMode.MEDIUM
             }
         }
 
@@ -201,9 +233,168 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupLexiconBackupSection() {
+        val etCode = findViewById<EditText>(R.id.et_custom_code)
+        val etPhrase = findViewById<EditText>(R.id.et_custom_phrase)
+        val btnAdd = findViewById<MaterialButton>(R.id.btn_add_phrase)
+        val btnExport = findViewById<MaterialButton>(R.id.btn_export_json)
+        val btnImport = findViewById<MaterialButton>(R.id.btn_import_json)
+
+        btnAdd.setOnClickListener {
+            val code = etCode.text?.toString()?.trim().orEmpty()
+            val phrase = etPhrase.text?.toString()?.trim().orEmpty()
+            if (code.isNotEmpty() && phrase.isNotEmpty()) {
+                userDictStore.addCustomPhrase(code, phrase)
+                etCode.text?.clear()
+                etPhrase.text?.clear()
+                showLexiconStatus("已新增常用短語：$code → $phrase")
+                refreshLexiconUi()
+            }
+        }
+
+        btnExport.setOnClickListener {
+            exportJsonLauncher.launch(UserDictionaryStore.DEFAULT_EXPORT_FILENAME)
+        }
+
+        btnImport.setOnClickListener {
+            importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        }
+
+        refreshLexiconUi()
+    }
+
+    private fun handleExportToUri(uri: Uri) {
+        runCatching {
+            userDictStore.reloadFromDisk()
+            val json = userDictStore.exportToJson()
+            contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(json.toByteArray(StandardCharsets.UTF_8))
+            } ?: error("無法寫入目標檔案")
+            showLexiconStatus(getString(R.string.lexicon_export_success, userDictStore.totalRecordCount()))
+        }.onFailure { err ->
+            showLexiconStatus(getString(R.string.lexicon_export_failed, err.localizedMessage ?: "未知錯誤"))
+        }
+    }
+
+    private fun handleImportFromUri(uri: Uri) {
+        runCatching {
+            val json = contentResolver.openInputStream(uri)?.use { input ->
+                input.readBytes().toString(StandardCharsets.UTF_8)
+            } ?: error("無法讀取所選檔案")
+            val summary = userDictStore.importFromJson(json)
+            showLexiconStatus(
+                getString(
+                    R.string.lexicon_import_success,
+                    summary.addedOrUpdatedUnigrams,
+                    summary.addedOrUpdatedBigrams,
+                    summary.addedCustomPhrases
+                )
+            )
+            refreshLexiconUi()
+        }.onFailure { err ->
+            showLexiconStatus(getString(R.string.lexicon_import_failed, err.localizedMessage ?: "JSON 格式錯誤"))
+        }
+    }
+
+    private fun showLexiconStatus(msg: String) {
+        tvLexiconActionStatus.text = msg
+        tvLexiconActionStatus.visibility = View.VISIBLE
+    }
+
+    private fun refreshLexiconUi() {
+        userDictStore.reloadFromDisk()
+        tvLexiconStats.text = getString(
+            R.string.lexicon_stats_format,
+            userDictStore.totalLearnedWordCount(),
+            userDictStore.totalBigramCount(),
+            userDictStore.totalCustomPhraseCount()
+        )
+
+        containerLexiconList.removeAllViews()
+        val customList = userDictStore.getCustomPhrases()
+        val topLearned = userDictStore.getTopLearnedWords(limit = 20)
+
+        if (customList.isEmpty() && topLearned.isEmpty()) {
+            val emptyTv = TextView(this).apply {
+                text = getString(R.string.lexicon_empty_hint)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_on_surface_variant))
+                setPadding(0, dp(4), 0, dp(4))
+            }
+            containerLexiconList.addView(emptyTv)
+            return
+        }
+
+        for (item in customList) {
+            containerLexiconList.addView(
+                createLexiconRow(
+                    title = "${item.phrase}  (${item.code})",
+                    badge = "自訂",
+                    onDelete = {
+                        userDictStore.removeCustomPhrase(item.code, item.phrase)
+                        refreshLexiconUi()
+                    }
+                )
+            )
+        }
+
+        for (item in topLearned) {
+            containerLexiconList.addView(
+                createLexiconRow(
+                    title = "${item.word}  (${item.zhuyin})",
+                    badge = "${item.count}次",
+                    onDelete = {
+                        userDictStore.removeLearnedWord(item.word, item.zhuyin)
+                        refreshLexiconUi()
+                    }
+                )
+            )
+        }
+    }
+
+    private fun createLexiconRow(title: String, badge: String, onDelete: () -> Unit): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(2)
+                bottomMargin = dp(2)
+            }
+        }
+        val tvTitle = TextView(this).apply {
+            text = title
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_on_surface))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val tvBadge = TextView(this).apply {
+            text = badge
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_on_surface_variant))
+            setPadding(dp(6), 0, dp(8), 0)
+        }
+        val btnDel = TextView(this).apply {
+            text = getString(R.string.btn_delete_item)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_primary))
+            setPadding(dp(8), dp(6), dp(4), dp(6))
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onDelete() }
+        }
+        row.addView(tvTitle)
+        row.addView(tvBadge)
+        row.addView(btnDel)
+        return row
+    }
+
     override fun onResume() {
         super.onResume()
         updateImeStatus()
+        refreshLexiconUi()
     }
 
     private fun updateImeStatus() {
@@ -221,5 +412,13 @@ class MainActivity : AppCompatActivity() {
             tvImeStatus.isSelected = false
             tvImeStatus.setTextColor(ContextCompat.getColor(this, R.color.kb_chip_text))
         }
+    }
+
+    private fun dp(value: Int): Int {
+        return TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            resources.displayMetrics
+        ).toInt()
     }
 }

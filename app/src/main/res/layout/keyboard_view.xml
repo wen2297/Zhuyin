@@ -38,7 +38,7 @@
         android:layout_height="44dp"
         android:layout_marginBottom="4dp">
 
-        <!-- Idle Toolbar: Emoji | Lang Switch | Quick punctuations | Settings + Collapse -->
+        <!-- Idle Toolbar: Emoji | Translate | Lang Switch | Quick punctuations | Settings + Collapse -->
         <LinearLayout
             android:id="@+id/bar_top_idle"
             android:layout_width="match_parent"
@@ -48,7 +48,7 @@
 
             <ImageView
                 android:id="@+id/btn_emoji_toggle"
-                android:layout_width="38dp"
+                android:layout_width="36dp"
                 android:layout_height="36dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_emoji_panel"
@@ -58,8 +58,19 @@
                 android:src="@drawable/ic_emoji" />
 
             <ImageView
-                android:id="@+id/btn_top_lang"
+                android:id="@+id/btn_translate_toggle"
                 android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:clickable="true"
+                android:contentDescription="@string/cd_translate"
+                android:focusable="true"
+                android:padding="7dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_translate" />
+
+            <ImageView
+                android:id="@+id/btn_top_lang"
+                android:layout_width="34dp"
                 android:layout_height="36dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_switch_lang"
@@ -78,7 +89,7 @@
 
             <ImageView
                 android:id="@+id/btn_open_settings"
-                android:layout_width="36dp"
+                android:layout_width="34dp"
                 android:layout_height="36dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_settings"
@@ -89,7 +100,7 @@
 
             <ImageView
                 android:id="@+id/btn_hide_keyboard"
-                android:layout_width="36dp"
+                android:layout_width="34dp"
                 android:layout_height="36dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_hide_keyboard"
@@ -135,6 +146,125 @@
                 android:src="@drawable/ic_expand_more" />
         </LinearLayout>
     </FrameLayout>
+
+    <!-- Collapsible On-Demand Offline Translation Bar (44dp, does not compress main keypad) -->
+    <LinearLayout
+        android:id="@+id/bar_translate"
+        android:layout_width="match_parent"
+        android:layout_height="44dp"
+        android:layout_marginBottom="4dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/btn_tr_zh_en"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="5dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:singleLine="true"
+            android:text="@string/tr_dir_zh_en"
+            android:textSize="12.5sp" />
+
+        <TextView
+            android:id="@+id/btn_tr_en_zh"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="5dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:singleLine="true"
+            android:text="@string/tr_dir_en_zh"
+            android:textSize="12.5sp" />
+
+        <TextView
+            android:id="@+id/btn_tr_zh_ja"
+            android:layout_width="wrap_content"
+            android:layout_height="32dp"
+            android:layout_marginEnd="6dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:singleLine="true"
+            android:text="@string/tr_dir_zh_ja"
+            android:textSize="12.5sp" />
+
+        <View
+            android:layout_width="0dp"
+            android:layout_height="1dp"
+            android:layout_weight="1" />
+
+        <TextView
+            android:id="@+id/btn_tr_execute"
+            android:layout_width="wrap_content"
+            android:layout_height="34dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="12dp"
+            android:paddingEnd="12dp"
+            android:singleLine="true"
+            android:text="@string/tr_action_translate"
+            android:textSize="13sp" />
+    </LinearLayout>
+
+    <!-- Translation Status / One-Tap Replace Preview Strip -->
+    <LinearLayout
+        android:id="@+id/bar_translate_preview"
+        android:layout_width="match_parent"
+        android:layout_height="38dp"
+        android:layout_marginBottom="4dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <HorizontalScrollView
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:scrollbars="none">
+
+            <TextView
+                android:id="@+id/tv_tr_preview"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:layout_gravity="center_vertical"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
+                android:singleLine="true"
+                android:textSize="13.5sp" />
+        </HorizontalScrollView>
+
+        <TextView
+            android:id="@+id/btn_tr_dismiss_preview"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="4dp"
+            android:clickable="true"
+            android:focusable="true"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:text="✕"
+            android:textSize="14sp" />
+    </LinearLayout>
 
     <!-- Optional Five-Tone Bar (OFF by default; toggled in Settings) -->
     <LinearLayout
@@ -227,7 +357,7 @@
             android:paddingBottom="4dp" />
     </ScrollView>
 
-    <!-- Main 4-Row x 5-Column Gboard-Style 9-Grid Zhuyin Panel -->
+    <!-- Main 4-Row x 5-Column Gboard-Style 9-Grid Zhuyin Panel (Single-Line Compact Typography) -->
     <LinearLayout
         android:id="@+id/panel_zhuyin"
         android:layout_width="match_parent"
@@ -253,7 +383,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="，"
-                android:textSize="19sp" />
+                android:textSize="18sp" />
 
             <TextView
                 android:id="@+id/key_slot_0"
@@ -265,9 +395,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_slot_1"
@@ -279,9 +413,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_slot_2"
@@ -293,9 +431,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <ImageView
                 android:id="@+id/key_backspace"
@@ -329,7 +471,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="。"
-                android:textSize="19sp" />
+                android:textSize="18sp" />
 
             <TextView
                 android:id="@+id/key_slot_3"
@@ -341,9 +483,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_slot_4"
@@ -355,9 +501,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_slot_5"
@@ -369,9 +519,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <FrameLayout
                 android:id="@+id/key_right_2"
@@ -421,7 +575,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="？"
-                android:textSize="19sp" />
+                android:textSize="18sp" />
 
             <TextView
                 android:id="@+id/key_slot_6"
@@ -433,9 +587,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_slot_7"
@@ -447,9 +605,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_slot_8"
@@ -461,9 +623,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="18sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_right_3"
@@ -475,7 +641,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="！"
-                android:textSize="19sp" />
+                android:textSize="18sp" />
         </LinearLayout>
 
         <!-- Row 4 (10-group layouts): ?123 | Globe(ABC) | ㄧㄨㄩㄦ | 空白/一聲 | Enter -->
@@ -521,9 +687,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:paddingStart="4dp"
-                android:paddingEnd="4dp"
-                android:textSize="17.5sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14sp" />
 
             <TextView
                 android:id="@+id/key_space_ten"
@@ -536,7 +706,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="@string/key_space"
-                android:textSize="14.5sp" />
+                android:textSize="14sp" />
 
             <ImageView
                 android:id="@+id/key_enter_ten"
@@ -551,7 +721,7 @@
                 android:src="@drawable/ic_enter" />
         </LinearLayout>
 
-        <!-- Row 4 (11-group layouts): STRICT 5-column alignment with Rows 1-3: ?123 | ㄈㄌㄝ | 空格 | ㄖㄥㄩ | Enter -->
+        <!-- Row 4 (11-group layouts): STRICT 5-column alignment: ?123 | Slot 9 | 空格 | Slot 10 | Enter -->
         <LinearLayout
             android:id="@+id/row_zhuyin_4_eleven"
             android:layout_width="match_parent"
@@ -582,9 +752,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="17.5sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <TextView
                 android:id="@+id/key_space_eleven"
@@ -597,7 +771,7 @@
                 android:gravity="center"
                 android:includeFontPadding="false"
                 android:text="@string/key_space"
-                android:textSize="14.5sp" />
+                android:textSize="14sp" />
 
             <TextView
                 android:id="@+id/key_slot_10_eleven"
@@ -609,9 +783,13 @@
                 android:focusable="true"
                 android:gravity="center"
                 android:includeFontPadding="false"
-                android:lineSpacingMultiplier="0.92"
-                android:padding="4dp"
-                android:textSize="17.5sp" />
+                android:maxLines="1"
+                android:paddingStart="3dp"
+                android:paddingTop="6dp"
+                android:paddingEnd="3dp"
+                android:paddingBottom="6dp"
+                android:singleLine="true"
+                android:textSize="14.5sp" />
 
             <ImageView
                 android:id="@+id/key_enter_eleven"

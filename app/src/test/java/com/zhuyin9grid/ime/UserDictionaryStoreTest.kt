@@ -1,0 +1,121 @@
+package com.zhuyin9grid.ime
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class UserDictionaryStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun jsonSerializationAndDeserializationRoundTripPreservesAllRecords() {
+        val file = File(tempFolder.newFolder("lexicon_rt"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+
+        store.incrementUnigramCount("你好", "ㄋㄧˇㄏㄠˇ")
+        store.incrementUnigramCount("你好", "ㄋㄧˇㄏㄠˇ")
+        store.incrementUnigramCount("超讚", "ㄔㄠㄗㄢˋ")
+        store.incrementBigramCount("你好", "謝謝")
+        store.incrementBigramCount("你好", "謝謝")
+        store.incrementBigramCount("你好", "謝謝")
+        store.addCustomPhrase("ㄋㄧˇㄏㄠˇ", "你好呀\"測試\"")
+        store.addCustomPhrase("ㄅㄅ", "掰掰晚安")
+
+        val exportedJson = store.exportToJson()
+        assertTrue(exportedJson.contains("\"version\": 1"))
+        assertTrue(exportedJson.contains("你好呀\\\"測試\\\""))
+
+        // Reload in a fresh store instance backed by the same file
+        val reloaded = UserDictionaryStore(file)
+        assertEquals(2, reloaded.getUnigramCount("你好", "ㄋㄧˇㄏㄠˇ"))
+        assertEquals(1, reloaded.getUnigramCount("超讚", "ㄔㄠㄗㄢˋ"))
+        assertEquals(3, reloaded.getBigramCount("你好", "謝謝"))
+        assertEquals(2, reloaded.totalCustomPhraseCount())
+        assertTrue(reloaded.getCustomPhrases().any { it.code == "ㄋㄧˇㄏㄠˇ" && it.phrase == "你好呀\"測試\"" })
+        assertTrue(reloaded.getCustomPhrases().any { it.code == "ㄅㄅ" && it.phrase == "掰掰晚安" })
+    }
+
+    @Test
+    fun importMergesAndDeduplicatesWithoutLosingHigherCounts() {
+        val dir = tempFolder.newFolder("lexicon_merge")
+        val sourceStore = UserDictionaryStore(File(dir, "source.json"))
+        sourceStore.incrementUnigramCount("謝謝", "ㄒㄧㄝˋㄒㄧㄝ˙")
+        sourceStore.incrementUnigramCount("謝謝", "ㄒㄧㄝˋㄒㄧㄝ˙")
+        sourceStore.incrementUnigramCount("謝謝", "ㄒㄧㄝˋㄒㄧㄝ˙")
+        sourceStore.incrementUnigramCount("真的假的", "ㄓㄣㄉㄜ˙ㄐㄧㄚˇㄉㄜ˙")
+        sourceStore.incrementBigramCount("今天", "超讚")
+        sourceStore.addCustomPhrase("ㄇㄨˋ", "沒問題喔")
+        sourceStore.addCustomPhrase("ㄅㄅ", "掰掰")
+        val backupJson = sourceStore.exportToJson()
+
+        val targetStore = UserDictionaryStore(File(dir, "target.json"))
+        // Target already has a higher count for 謝謝 and one overlapping custom phrase
+        repeat(5) { targetStore.incrementUnigramCount("謝謝", "ㄒㄧㄝˋㄒㄧㄝ˙") }
+        targetStore.addCustomPhrase("ㄅㄅ", "掰掰")
+
+        val summary = targetStore.importFromJson(backupJson)
+        assertEquals(5, targetStore.getUnigramCount("謝謝", "ㄒㄧㄝˋㄒㄧㄝ˙"))
+        assertEquals(1, targetStore.getUnigramCount("真的假的", "ㄓㄣㄉㄜ˙ㄐㄧㄚˇㄉㄜ˙"))
+        assertEquals(1, targetStore.getBigramCount("今天", "超讚"))
+        assertEquals(2, targetStore.totalCustomPhraseCount())
+        assertEquals(1, summary.addedCustomPhrases)
+
+        // Importing the exact same backup again should produce zero duplicates
+        val secondSummary = targetStore.importFromJson(backupJson)
+        assertEquals(0, secondSummary.addedOrUpdatedUnigrams)
+        assertEquals(0, secondSummary.addedOrUpdatedBigrams)
+        assertEquals(0, secondSummary.addedCustomPhrases)
+        assertEquals(2, targetStore.totalCustomPhraseCount())
+    }
+
+    @Test
+    fun singleItemDeletionRemovesLearnedWordCustomPhraseAndOrphanBigrams() {
+        val file = File(tempFolder.newFolder("lexicon_del"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+
+        store.incrementUnigramCount("誤記詞", "ㄨˋㄐㄧˋㄘˊ")
+        store.incrementUnigramCount("常用詞", "ㄔㄤˊㄩㄥˋㄘˊ")
+        store.incrementBigramCount("誤記詞", "常用詞")
+        store.addCustomPhrase("ㄗㄉ", "自訂短語")
+
+        assertTrue(store.removeLearnedWord("誤記詞", "ㄨˋㄐㄧˋㄘˊ"))
+        assertFalse(store.removeLearnedWord("誤記詞", "ㄨˋㄐㄧˋㄘˊ"))
+        assertEquals(0, store.getUnigramCount("誤記詞", "ㄨˋㄐㄧˋㄘˊ"))
+        assertEquals(0, store.getBigramCount("誤記詞", "常用詞"))
+        assertEquals(1, store.getUnigramCount("常用詞", "ㄔㄤˊㄩㄥˋㄘˊ"))
+
+        assertTrue(store.removeCustomPhrase("ㄗㄉ", "自訂短語"))
+        assertEquals(0, store.totalCustomPhraseCount())
+
+        // Verify deletion persisted to disk
+        val reloaded = UserDictionaryStore(file)
+        assertEquals(0, reloaded.getUnigramCount("誤記詞", "ㄨˋㄐㄧˋㄘˊ"))
+        assertEquals(0, reloaded.totalCustomPhraseCount())
+        assertEquals(1, reloaded.getUnigramCount("常用詞", "ㄔㄤˊㄩㄥˋㄘˊ"))
+    }
+
+    @Test
+    fun customPhraseLookupMatchesAcrossZhuyinLayouts() {
+        val file = File(tempFolder.newFolder("lexicon_lookup"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+        store.addCustomPhrase("ㄋㄧˇㄏㄠˇ", "哈囉你好")
+
+        val ultra = ZhuyinLayoutPreset.ULTRA_LOW_COLLISION_11
+        val codeUltra = ultra.encodeZhuyin("ㄋㄧˇㄏㄠˇ")
+        val matchesUltra = store.findMatchingCustomPhrases(codeUltra, ultra)
+        assertEquals(1, matchesUltra.size)
+        assertEquals("哈囉你好", matchesUltra.first().phrase)
+
+        val trad = ZhuyinLayoutPreset.TRADITIONAL_10
+        val codeTrad = trad.encodeZhuyin("ㄋㄧˇㄏㄠˇ")
+        val matchesTrad = store.findMatchingCustomPhrases(codeTrad, trad)
+        assertEquals(1, matchesTrad.size)
+        assertEquals("哈囉你好", matchesTrad.first().phrase)
+    }
+}

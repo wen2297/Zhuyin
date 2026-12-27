@@ -14,12 +14,26 @@ enum class KeyboardHeightMode(val prefValue: String, val keyHeightDp: Int) {
     }
 }
 
-class ImePreferences(context: Context) {
-    private val prefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+enum class KeyFontSizeMode(val prefValue: String, val baseSp: Float) {
+    SMALL("small", 13.0f),
+    MEDIUM("medium", 14.5f),
+    LARGE("large", 16.0f);
 
-    private val userFreqPrefs: SharedPreferences =
-        context.applicationContext.getSharedPreferences(USER_FREQ_PREFS_NAME, Context.MODE_PRIVATE)
+    fun spForSymbolCount(count: Int): Float =
+        if (count >= 4) (baseSp - 1.0f).coerceAtLeast(12.0f) else baseSp
+
+    companion object {
+        val DEFAULT: KeyFontSizeMode = MEDIUM
+
+        fun fromPrefValue(value: String?): KeyFontSizeMode =
+            entries.firstOrNull { it.prefValue == value } ?: DEFAULT
+    }
+}
+
+class ImePreferences(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs: SharedPreferences =
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
     var layoutPreset: ZhuyinLayoutPreset
         get() = ZhuyinLayoutPreset.fromPrefValue(
@@ -33,11 +47,11 @@ class ImePreferences(context: Context) {
         )
         set(value) = prefs.edit().putString(KEY_THEME_PRESET, value.prefValue).apply()
 
-    var keyCapStyle: KeyCapStyle
-        get() = KeyCapStyle.fromPrefValue(
-            prefs.getString(KEY_KEYCAP_STYLE, KeyCapStyle.DEFAULT.prefValue)
+    var keyFontSizeMode: KeyFontSizeMode
+        get() = KeyFontSizeMode.fromPrefValue(
+            prefs.getString(KEY_KEY_FONT_SIZE, KeyFontSizeMode.DEFAULT.prefValue)
         )
-        set(value) = prefs.edit().putString(KEY_KEYCAP_STYLE, value.prefValue).apply()
+        set(value) = prefs.edit().putString(KEY_KEY_FONT_SIZE, value.prefValue).apply()
 
     var showFiveToneBar: Boolean
         get() = prefs.getBoolean(KEY_SHOW_FIVE_TONE_BAR, false)
@@ -63,6 +77,11 @@ class ImePreferences(context: Context) {
             .putInt(KEY_EXTRA_BOTTOM_PADDING_DP, value.coerceIn(0, MAX_EXTRA_BOTTOM_PADDING_DP))
             .apply()
 
+    fun bumpLexiconVersion() {
+        val next = prefs.getLong(KEY_LEXICON_VERSION, 0L) + 1L
+        prefs.edit().putLong(KEY_LEXICON_VERSION, next).apply()
+    }
+
     fun getRecentEmojis(): List<String> {
         val raw = prefs.getString(KEY_RECENT_EMOJIS, "") ?: ""
         if (raw.isEmpty()) return emptyList()
@@ -79,46 +98,15 @@ class ImePreferences(context: Context) {
         prefs.edit().putString(KEY_RECENT_EMOJIS, current.joinToString("\u001F")).apply()
     }
 
-    fun createUserFrequencyStore(): UserFrequencyStore = object : UserFrequencyStore {
-        private val unigramCache = HashMap<String, Int>()
-        private val bigramCache = HashMap<String, Int>()
-
-        init {
-            for ((key, value) in userFreqPrefs.all) {
-                val count = value as? Int ?: continue
-                if (count <= 0) continue
-                when {
-                    key.startsWith("U|") -> unigramCache[key] = count
-                    key.startsWith("B|") -> bigramCache[key] = count
-                }
+    fun createUserDictionaryStore(notifyChanges: Boolean = false): UserDictionaryStore =
+        UserDictionaryStore(
+            context = appContext,
+            onExternalMutation = if (notifyChanges) {
+                { bumpLexiconVersion() }
+            } else {
+                null
             }
-        }
-
-        override val hasUnigrams: Boolean get() = unigramCache.isNotEmpty()
-        override val hasBigrams: Boolean get() = bigramCache.isNotEmpty()
-
-        override fun getUnigramCount(word: String, zhuyin: String): Int =
-            if (unigramCache.isEmpty()) 0 else (unigramCache["U|$word|$zhuyin"] ?: 0)
-
-        override fun incrementUnigramCount(word: String, zhuyin: String): Int {
-            val key = "U|$word|$zhuyin"
-            val next = (unigramCache[key] ?: 0) + 1
-            unigramCache[key] = next
-            userFreqPrefs.edit().putInt(key, next).apply()
-            return next
-        }
-
-        override fun getBigramCount(prevWord: String, nextWord: String): Int =
-            if (bigramCache.isEmpty()) 0 else (bigramCache["B|$prevWord>$nextWord"] ?: 0)
-
-        override fun incrementBigramCount(prevWord: String, nextWord: String): Int {
-            val key = "B|$prevWord>$nextWord"
-            val next = (bigramCache[key] ?: 0) + 1
-            bigramCache[key] = next
-            userFreqPrefs.edit().putInt(key, next).apply()
-            return next
-        }
-    }
+        )
 
     fun registerOnPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener
@@ -136,15 +124,15 @@ class ImePreferences(context: Context) {
         const val MAX_EXTRA_BOTTOM_PADDING_DP = 32
         private const val MAX_RECENT_EMOJIS = 14
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
-        private const val USER_FREQ_PREFS_NAME = "zhuyin9grid_user_freq"
         const val KEY_LAYOUT_PRESET = "zhuyin_layout_preset"
         const val KEY_THEME_PRESET = "keyboard_theme_preset"
-        const val KEY_KEYCAP_STYLE = "keyboard_keycap_style"
+        const val KEY_KEY_FONT_SIZE = "keyboard_key_font_size"
         const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"
+        const val KEY_LEXICON_VERSION = "user_lexicon_version"
         private const val KEY_RECENT_EMOJIS = "recent_emojis"
     }
 }

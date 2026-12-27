@@ -62,7 +62,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private lateinit var prefs: ImePreferences
+    private lateinit var userDictStore: UserDictionaryStore
     private lateinit var engine: ZhuyinEngine
+    private val translateHelper = OfflineTranslateHelper()
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -81,10 +83,27 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var barTopComposing: View? = null
     private var containerIdlePuncts: LinearLayout? = null
     private var btnEmojiToggle: ImageView? = null
+    private var btnTranslateToggle: ImageView? = null
     private var btnTopLang: ImageView? = null
     private var btnOpenSettings: ImageView? = null
     private var btnHideKeyboard: ImageView? = null
     private var btnExpandCandidates: ImageView? = null
+
+    private var barTranslate: View? = null
+    private var btnTrZhEn: TextView? = null
+    private var btnTrEnZh: TextView? = null
+    private var btnTrZhJa: TextView? = null
+    private var btnTrExecute: TextView? = null
+    private var barTranslatePreview: View? = null
+    private var tvTrPreview: TextView? = null
+    private var btnTrDismissPreview: TextView? = null
+
+    private var isTranslateBarExpanded: Boolean = false
+    private var currentTranslateDir: TranslateDirection = TranslateDirection.ZH_TO_EN
+    private var pendingTranslateOriginal: String? = null
+    private var pendingTranslateWasSelection: Boolean = false
+    private var pendingTranslateResult: String? = null
+    private var translateRequestId: Long = 0L
 
     private var rowFiveTones: View? = null
     private var btnTone1: TextView? = null
@@ -161,7 +180,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private var activeLayoutPreset: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
     private var activeThemePreset: KeyboardThemePreset = KeyboardThemePreset.DEFAULT
-    private var activeKeyCapStyle: KeyCapStyle = KeyCapStyle.DEFAULT
+    private var activeKeyFontSize: KeyFontSizeMode = KeyFontSizeMode.DEFAULT
     private var currentMode: KeyboardMode = KeyboardMode.ZHUYIN
     private var currentEmojiTab: EmojiTab = EmojiTab.EMOJI
     private var emojiGridNeedsRebuild: Boolean = true
@@ -194,9 +213,9 @@ class Zhuyin9GridImeService : InputMethodService() {
                     mainHandler.post { applyThemeLive(prefs.themePreset) }
                 }
 
-                ImePreferences.KEY_KEYCAP_STYLE -> {
+                ImePreferences.KEY_KEY_FONT_SIZE -> {
                     mainHandler.post {
-                        activeKeyCapStyle = prefs.keyCapStyle
+                        activeKeyFontSize = prefs.keyFontSizeMode
                         bindMainGridSlots(activeLayoutPreset)
                         rootView?.requestLayout()
                     }
@@ -212,6 +231,15 @@ class Zhuyin9GridImeService : InputMethodService() {
 
                 ImePreferences.KEY_AUTO_SEGMENT -> {
                     mainHandler.post {
+                        if (inputTokens.isNotEmpty()) {
+                            scheduleCandidatesRefresh()
+                        }
+                    }
+                }
+
+                ImePreferences.KEY_LEXICON_VERSION -> {
+                    serviceScope.launch {
+                        withContext(Dispatchers.IO) { userDictStore.reloadFromDisk() }
                         if (inputTokens.isNotEmpty()) {
                             scheduleCandidatesRefresh()
                         }
@@ -237,9 +265,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         prefs = ImePreferences(this)
         activeLayoutPreset = prefs.layoutPreset
         activeThemePreset = prefs.themePreset
-        activeKeyCapStyle = prefs.keyCapStyle
+        activeKeyFontSize = prefs.keyFontSizeMode
         prefs.registerOnPreferenceChangeListener(preferenceChangeListener)
-        engine = ZhuyinEngine(prefs.createUserFrequencyStore(), initialLayout = activeLayoutPreset)
+        userDictStore = prefs.createUserDictionaryStore(notifyChanges = false)
+        engine = ZhuyinEngine(userDictStore, initialLayout = activeLayoutPreset)
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         loadDictionaryAsync(activeLayoutPreset)
     }
@@ -324,7 +353,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         themedContext = ctx
         activeLayoutPreset = prefs.layoutPreset
         activeThemePreset = prefs.themePreset
-        activeKeyCapStyle = prefs.keyCapStyle
+        activeKeyFontSize = prefs.keyFontSizeMode
         activePalette = KeyboardThemePalette.resolve(ctx, activeThemePreset)
 
         val view = LayoutInflater.from(ctx).inflate(R.layout.keyboard_view, null)
@@ -355,14 +384,14 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onWindowShown() {
         super.onWindowShown()
         val desiredTheme = prefs.themePreset
-        val desiredKeyStyle = prefs.keyCapStyle
+        val desiredFontSize = prefs.keyFontSizeMode
         if (desiredTheme != activeThemePreset) {
             applyThemeLive(desiredTheme)
         } else {
             configureImeWindow()
         }
-        if (desiredKeyStyle != activeKeyCapStyle) {
-            activeKeyCapStyle = desiredKeyStyle
+        if (desiredFontSize != activeKeyFontSize) {
+            activeKeyFontSize = desiredFontSize
             bindMainGridSlots(activeLayoutPreset)
         }
         applyLayoutPresetLive(prefs.layoutPreset)
@@ -446,19 +475,20 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         resetAllKeyInteractions()
+        dismissTranslatePreview()
         isCandidatesExpanded = false
         lastCommittedWord = null
         lastClearedTokens = emptyList()
 
         val desiredTheme = prefs.themePreset
-        val desiredKeyStyle = prefs.keyCapStyle
+        val desiredFontSize = prefs.keyFontSizeMode
         if (desiredTheme != activeThemePreset) {
             applyThemeLive(desiredTheme)
         } else {
             configureImeWindow()
         }
-        if (desiredKeyStyle != activeKeyCapStyle) {
-            activeKeyCapStyle = desiredKeyStyle
+        if (desiredFontSize != activeKeyFontSize) {
+            activeKeyFontSize = desiredFontSize
             bindMainGridSlots(activeLayoutPreset)
         }
         applyLayoutPresetLive(prefs.layoutPreset)
@@ -543,6 +573,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onFinishInputView(finishingInput: Boolean) {
         super.onFinishInputView(finishingInput)
         resetAllKeyInteractions()
+        dismissTranslatePreview()
         isCandidatesExpanded = false
         clearComposingState(updateConnection = false)
     }
@@ -550,6 +581,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onDestroy() {
         prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
         resetAllKeyInteractions()
+        translateHelper.release()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -561,10 +593,20 @@ class Zhuyin9GridImeService : InputMethodService() {
         barTopComposing = view.findViewById(R.id.bar_top_composing)
         containerIdlePuncts = view.findViewById(R.id.container_idle_puncts)
         btnEmojiToggle = view.findViewById(R.id.btn_emoji_toggle)
+        btnTranslateToggle = view.findViewById(R.id.btn_translate_toggle)
         btnTopLang = view.findViewById(R.id.btn_top_lang)
         btnOpenSettings = view.findViewById(R.id.btn_open_settings)
         btnHideKeyboard = view.findViewById(R.id.btn_hide_keyboard)
         btnExpandCandidates = view.findViewById(R.id.btn_expand_candidates)
+
+        barTranslate = view.findViewById(R.id.bar_translate)
+        btnTrZhEn = view.findViewById(R.id.btn_tr_zh_en)
+        btnTrEnZh = view.findViewById(R.id.btn_tr_en_zh)
+        btnTrZhJa = view.findViewById(R.id.btn_tr_zh_ja)
+        btnTrExecute = view.findViewById(R.id.btn_tr_execute)
+        barTranslatePreview = view.findViewById(R.id.bar_translate_preview)
+        tvTrPreview = view.findViewById(R.id.tv_tr_preview)
+        btnTrDismissPreview = view.findViewById(R.id.btn_tr_dismiss_preview)
 
         rowFiveTones = view.findViewById(R.id.row_five_tones)
         btnTone1 = view.findViewById(R.id.btn_tone_1)
@@ -763,6 +805,8 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         // Top toolbar buttons
         updateEmojiButtonVisual(palette, iconBtnCorner)
+        updateTranslateButtonVisual(palette, iconBtnCorner)
+        updateTranslateBarTheme(palette)
         btnTopLang?.apply {
             background = palette.buildToolbarButtonDrawable(false, iconBtnCorner)
             imageTintList = ColorStateList.valueOf(palette.toolbarIconTint)
@@ -872,6 +916,45 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
+    private fun updateTranslateButtonVisual(palette: KeyboardThemePalette, cornerPx: Float = dpFloat(18)) {
+        btnTranslateToggle?.apply {
+            background = palette.buildToolbarButtonDrawable(isTranslateBarExpanded, cornerPx)
+            imageTintList = ColorStateList.valueOf(
+                if (isTranslateBarExpanded) palette.toolbarActiveTint else palette.toolbarIconTint
+            )
+        }
+    }
+
+    private fun updateTranslateBarTheme(palette: KeyboardThemePalette) {
+        val pillCorner = dpFloat(16)
+        val dirBindings = listOf(
+            btnTrZhEn to TranslateDirection.ZH_TO_EN,
+            btnTrEnZh to TranslateDirection.EN_TO_ZH,
+            btnTrZhJa to TranslateDirection.ZH_TO_JA
+        )
+        for ((btn, dir) in dirBindings) {
+            if (btn == null) continue
+            val selected = currentTranslateDir == dir
+            btn.background = palette.buildChipDrawable(selected, pillCorner)
+            btn.setTextColor(if (selected) palette.keyAccentText else palette.keyFuncText)
+            btn.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        }
+        btnTrExecute?.apply {
+            background = palette.buildAccentKeyDrawable(pillCorner, dp(KEY_SHADOW_DP))
+            setTextColor(palette.keyAccentText)
+            setTypeface(null, Typeface.BOLD)
+        }
+        tvTrPreview?.apply {
+            val hasResult = pendingTranslateResult != null
+            background = palette.buildChipDrawable(hasResult, pillCorner)
+            setTextColor(if (hasResult) palette.keyAccentText else palette.keyFuncText)
+        }
+        btnTrDismissPreview?.apply {
+            background = palette.buildToolbarButtonDrawable(false, dpFloat(14))
+            setTextColor(palette.toolbarIconTint)
+        }
+    }
+
     private fun populateIdleToolbarPunctuations(ctx: Context, palette: KeyboardThemePalette) {
         val box = containerIdlePuncts ?: return
         box.removeAllViews()
@@ -910,6 +993,49 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
         }
 
+        btnTranslateToggle?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener {
+                isTranslateBarExpanded = !isTranslateBarExpanded
+                barTranslate?.visibility = if (isTranslateBarExpanded) View.VISIBLE else View.GONE
+                if (!isTranslateBarExpanded) {
+                    dismissTranslatePreview()
+                }
+                val palette = currentPalette()
+                updateTranslateButtonVisual(palette)
+                updateTranslateBarTheme(palette)
+            }
+        }
+
+        val dirClicks = listOf(
+            btnTrZhEn to TranslateDirection.ZH_TO_EN,
+            btnTrEnZh to TranslateDirection.EN_TO_ZH,
+            btnTrZhJa to TranslateDirection.ZH_TO_JA
+        )
+        for ((btn, dir) in dirClicks) {
+            if (btn == null) continue
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener {
+                currentTranslateDir = dir
+                updateTranslateBarTheme(currentPalette())
+            }
+        }
+
+        btnTrExecute?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener { executeOfflineTranslation() }
+        }
+
+        tvTrPreview?.let { tv ->
+            attachCrispDownHaptic(tv)
+            tv.setOnClickListener { applyPendingTranslation() }
+        }
+
+        btnTrDismissPreview?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener { dismissTranslatePreview() }
+        }
+
         btnTopLang?.let { btn ->
             attachCrispDownHaptic(btn)
             btn.setOnClickListener {
@@ -942,6 +1068,79 @@ class Zhuyin9GridImeService : InputMethodService() {
                 renderTopBarsAndCandidates()
             }
         }
+    }
+
+    private fun executeOfflineTranslation() {
+        commitComposingTopIfNeeded()
+        val ic = currentInputConnection
+        val selected = ic?.getSelectedText(0)?.toString().orEmpty()
+        val wasSelection = selected.isNotBlank()
+        val sourceText = if (wasSelection) {
+            selected
+        } else {
+            ic?.getTextBeforeCursor(TRANSLATE_CONTEXT_CHAR_LIMIT, 0)?.toString().orEmpty()
+        }
+
+        if (sourceText.isBlank()) {
+            showTranslatePreview(getString(R.string.tr_no_text), resultText = null)
+            return
+        }
+
+        pendingTranslateOriginal = sourceText
+        pendingTranslateWasSelection = wasSelection
+        pendingTranslateResult = null
+        val reqId = ++translateRequestId
+
+        showTranslatePreview(getString(R.string.tr_translating), resultText = null)
+        translateHelper.translate(
+            direction = currentTranslateDir,
+            sourceText = sourceText,
+            onDownloadingModel = {
+                if (reqId == translateRequestId) {
+                    showTranslatePreview(getString(R.string.tr_downloading_model), resultText = null)
+                }
+            },
+            onSuccess = { translated ->
+                if (reqId == translateRequestId) {
+                    showTranslatePreview("✓ $translated", resultText = translated)
+                }
+            },
+            onError = { errMsg ->
+                if (reqId == translateRequestId) {
+                    showTranslatePreview(errMsg, resultText = null)
+                }
+            }
+        )
+    }
+
+    private fun showTranslatePreview(displayText: String, resultText: String?) {
+        pendingTranslateResult = resultText
+        tvTrPreview?.text = displayText
+        barTranslatePreview?.visibility = View.VISIBLE
+        updateTranslateBarTheme(currentPalette())
+    }
+
+    private fun applyPendingTranslation() {
+        val translated = pendingTranslateResult ?: return
+        val original = pendingTranslateOriginal ?: return
+        val ic = currentInputConnection ?: return
+
+        if (pendingTranslateWasSelection) {
+            ic.commitText(translated, 1)
+        } else {
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(original.length, 0)
+            ic.commitText(translated, 1)
+            ic.endBatchEdit()
+        }
+        dismissTranslatePreview()
+    }
+
+    private fun dismissTranslatePreview() {
+        translateRequestId++
+        pendingTranslateOriginal = null
+        pendingTranslateResult = null
+        barTranslatePreview?.visibility = View.GONE
     }
 
     private fun openSettingsActivity() {
@@ -1226,22 +1425,22 @@ class Zhuyin9GridImeService : InputMethodService() {
      */
     private fun bindMainGridSlots(preset: ZhuyinLayoutPreset) {
         val isEleven = preset.isElevenKeyLayout
-        val style = activeKeyCapStyle
+        val fontSize = activeKeyFontSize
+
+        fun styleZhuyinKey(btn: TextView, spec: KeySlotSpec) {
+            btn.maxLines = 1
+            btn.isSingleLine = true
+            btn.gravity = Gravity.CENTER
+            btn.text = spec.symbols
+            btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSize.spForSymbolCount(spec.symbols.length))
+            btn.setOnClickListener(null)
+            attachFlickAndLongPressKey(btn, spec.keyCode, preset)
+        }
 
         for (slotIdx in 0..8) {
             val btn = main3x3Buttons.getOrNull(slotIdx) ?: continue
             val spec = preset.gridSlots.getOrNull(slotIdx) ?: continue
-            btn.text = ZhuyinLayoutPreset.formatKeyCapLabel(spec.symbols, style, forceSingleLine = false)
-            btn.setTextSize(
-                TypedValue.COMPLEX_UNIT_SP,
-                if (style == KeyCapStyle.SINGLE_LINE) {
-                    if (spec.symbols.length >= 4) 15.5f else 17.5f
-                } else {
-                    18f
-                }
-            )
-            btn.setOnClickListener(null)
-            attachFlickAndLongPressKey(btn, spec.keyCode, preset)
+            styleZhuyinKey(btn, spec)
         }
 
         rowZhuyin4Ten?.visibility = if (isEleven) View.GONE else View.VISIBLE
@@ -1252,29 +1451,14 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         if (isEleven) {
             if (spec9 != null) {
-                keySlot9Eleven?.let { btn ->
-                    btn.text = ZhuyinLayoutPreset.formatKeyCapLabel(spec9.symbols, style, forceSingleLine = false)
-                    btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (style == KeyCapStyle.SINGLE_LINE) 16.5f else 17.5f)
-                    btn.setOnClickListener(null)
-                    attachFlickAndLongPressKey(btn, spec9.keyCode, preset)
-                }
+                keySlot9Eleven?.let { styleZhuyinKey(it, spec9) }
             }
             if (spec10 != null) {
-                keySlot10Eleven?.let { btn ->
-                    btn.text = ZhuyinLayoutPreset.formatKeyCapLabel(spec10.symbols, style, forceSingleLine = false)
-                    btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (style == KeyCapStyle.SINGLE_LINE) 16.5f else 17.5f)
-                    btn.setOnClickListener(null)
-                    attachFlickAndLongPressKey(btn, spec10.keyCode, preset)
-                }
+                keySlot10Eleven?.let { styleZhuyinKey(it, spec10) }
             }
         } else {
             if (spec9 != null) {
-                keySlot9Ten?.let { btn ->
-                    btn.text = ZhuyinLayoutPreset.formatKeyCapLabel(spec9.symbols, style, forceSingleLine = true)
-                    btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
-                    btn.setOnClickListener(null)
-                    attachFlickAndLongPressKey(btn, spec9.keyCode, preset)
-                }
+                keySlot9Ten?.let { styleZhuyinKey(it, spec9) }
             }
         }
     }
@@ -2291,7 +2475,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         queryJob = serviceScope.launch {
             val result = withContext(Dispatchers.Default) {
-                engine.query(
+                val base = engine.query(
                     tokens = snapshotTokens,
                     toneFilter = ZhuyinTone.ANY,
                     lockedReading = snapshotLocked,
@@ -2299,6 +2483,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     previousCommittedWord = snapshotPrev,
                     autoSegment = snapshotAutoSeg
                 )
+                mergeCustomPhraseCandidates(base, snapshotTokens)
             }
             if (gen != queryGeneration) return@launch
             isQueryPending = false
@@ -2316,7 +2501,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         queryJob?.cancel()
         queryGeneration++
         isQueryPending = false
-        val result = engine.query(
+        val base = engine.query(
             tokens = inputTokens,
             toneFilter = ZhuyinTone.ANY,
             lockedReading = lockedReading,
@@ -2324,7 +2509,48 @@ class Zhuyin9GridImeService : InputMethodService() {
             previousCommittedWord = if (isPasswordMode) null else lastCommittedWord,
             autoSegment = prefs.autoSegment
         )
-        applyQueryResult(result)
+        applyQueryResult(mergeCustomPhraseCandidates(base, inputTokens))
+    }
+
+    private fun mergeCustomPhraseCandidates(base: QueryResult, tokens: List<InputToken>): QueryResult {
+        if (!userDictStore.totalCustomPhraseCount().let { it > 0 }) return base
+        val keySeq = buildString(tokens.size) {
+            for (t in tokens) {
+                if (t is InputToken.Digit || t is InputToken.ExactSymbol) {
+                    append(t.keyCodeFor(activeLayoutPreset))
+                }
+            }
+        }
+        val matches = userDictStore.findMatchingCustomPhrases(keySeq, activeLayoutPreset)
+        if (matches.isEmpty()) return base
+
+        val existingWords = base.candidates.mapTo(HashSet(base.candidates.size)) { it.entry.word }
+        val prepended = ArrayList<Candidate>(matches.size + base.candidates.size)
+        for (item in matches) {
+            if (item.phrase in existingWords) continue
+            val customEntry = DictEntry(
+                word = item.phrase,
+                zhuyin = item.code,
+                phoneticOnly = item.code,
+                t9Key = keySeq,
+                initialsKey = keySeq.take(1),
+                syllables = emptyList(),
+                lastTone = ZhuyinTone.FIRST,
+                baseFreq = 900_000
+            )
+            prepended.add(
+                Candidate(
+                    entry = customEntry,
+                    tier = MatchTier.EXACT,
+                    score = Long.MAX_VALUE / 4,
+                    consumedTokenCount = tokens.size,
+                    segments = listOf(customEntry)
+                )
+            )
+        }
+        if (prepended.isEmpty()) return base
+        prepended.addAll(base.candidates)
+        return base.copy(candidates = prepended)
     }
 
     private fun applyQueryResult(result: QueryResult) {
@@ -2597,6 +2823,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val FLICK_THRESHOLD_DP = 26
         private const val LONG_PRESS_DELAY_MS = 380L
         private const val MAX_COMPOSING_TOKENS = 40
+        private const val TRANSLATE_CONTEXT_CHAR_LIMIT = 200
         private const val CANDIDATE_POOL_SIZE = 22
         private const val READING_POOL_SIZE = 10
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L

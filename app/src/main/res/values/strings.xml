@@ -5,7 +5,7 @@
     <string name="subtype_zhuyin_9grid">繁體中文（九宮格注音）</string>
 
     <string name="main_title">九宮格注音輸入法</string>
-    <string name="main_subtitle">100% 純離線 · Material You 主題 · Viterbi 低撞音連打 · 表情顏文字</string>
+    <string name="main_subtitle">極致低撞音 11 組 · Material You · 離線翻譯 · 雲端詞庫備份</string>
 
     <string name="section_setup">快速啟用步驟</string>
     <string name="step1_enable_ime">步驟 1：前往系統設定啟用輸入法</string>
@@ -17,12 +17,13 @@
     <string name="theme_summary">支援跟隨桌布動態取色，切換後下方鍵盤與底部系統圖示對比立即同步。</string>
 
     <string name="section_layout_preset">九宮格分組（即時切換生效）</string>
-    <string name="layout_preset_summary">預設採標準 4×5 九宮格，亦可切換 4 套聲韻混編低撞音方案，背景自動重建索引。</string>
+    <string name="layout_preset_summary">內建極致低撞音 11 組與多套聲韻混編方案，切換後背景自動重建索引。</string>
 
     <string name="section_input_behavior">排版與輸入行為</string>
-    <string name="pref_keycap_style">鍵帽字體排版</string>
-    <string name="keycap_style_grid">2×2 雙行</string>
-    <string name="keycap_style_single">單行寬鬆</string>
+    <string name="pref_key_font_size">按鍵字體大小</string>
+    <string name="font_size_small">小 (13sp)</string>
+    <string name="font_size_medium">適中 (14.5sp)</string>
+    <string name="font_size_large">大 (16sp)</string>
     <string name="pref_five_tone_title">五聲常駐橫列</string>
     <string name="pref_five_tone_summary">於候選列下方常駐「ˉ一 ˊ二 ˇ三 ˋ四 ˙輕」快捷列，關閉可保持極簡 4 排高度</string>
     <string name="pref_auto_segment_title">自動切字連打</string>
@@ -39,8 +40,31 @@
     <string name="pref_bottom_inset_summary">在系統手勢列與底部導覽欄避讓之外再增加額外底距</string>
     <string name="bottom_inset_value_format">+%1$d dp</string>
 
-    <string name="test_input_hint">試打看看…（切換主題、排版或分組，鍵盤即時更新）</string>
+    <string name="section_lexicon_backup">習慣用語管理與備份</string>
+    <string name="lexicon_cloud_backup_note">已啟用 Android 原生 Google 帳號雲端自動備份（user_lexicon.json），亦可手動匯出 JSON 存至 Google 雲端硬碟。</string>
+    <string name="lexicon_stats_format">已記錄 %1$d 筆習慣詞 · %2$d 筆雙詞搭配 · %3$d 筆自訂短語</string>
+    <string name="lexicon_hint_code">注音或代碼（例：ㄋㄧˇㄏㄠˇ）</string>
+    <string name="lexicon_hint_phrase">常用詞／短句</string>
+    <string name="btn_add_phrase">新增</string>
+    <string name="btn_export_json">匯出備份 (JSON)</string>
+    <string name="btn_import_json">匯入還原 (JSON)</string>
+    <string name="btn_delete_item">刪除</string>
+    <string name="lexicon_empty_hint">尚未累積習慣用語，開始打字或手動新增後將顯示於此。</string>
+    <string name="lexicon_export_success">已匯出習慣用語備份（共 %1$d 筆）</string>
+    <string name="lexicon_export_failed">匯出失敗：%1$s</string>
+    <string name="lexicon_import_success">匯入完成：更新 %1$d 筆習慣詞、%2$d 筆搭配、新增 %3$d 筆短語</string>
+    <string name="lexicon_import_failed">匯入失敗：%1$s</string>
+
+    <string name="test_input_hint">試打看看…（切換主題、字體大小或分組，鍵盤即時更新）</string>
     <string name="btn_clear_test">清除</string>
+
+    <string name="tr_dir_zh_en">中→英</string>
+    <string name="tr_dir_en_zh">英→中</string>
+    <string name="tr_dir_zh_ja">中→日</string>
+    <string name="tr_action_translate">翻譯並替換</string>
+    <string name="tr_downloading_model">正在下載離線語言包…</string>
+    <string name="tr_translating">離線翻譯中…</string>
+    <string name="tr_no_text">目前輸入框無可翻譯的文字</string>
 
     <string name="no_candidates_hint">無符合候選（可點重打圖示清除）</string>
     <string name="key_retype">重打</string>
@@ -67,6 +91,7 @@
     <string name="cd_backspace">刪除</string>
     <string name="cd_shift">大小寫切換</string>
     <string name="cd_emoji_panel">表情、顏文字與符號</string>
+    <string name="cd_translate">離線翻譯</string>
     <string name="cd_settings">輸入法設定</string>
     <string name="cd_hide_keyboard">收起鍵盤</string>
     <string name="cd_expand_candidates">展開候選字</string>
