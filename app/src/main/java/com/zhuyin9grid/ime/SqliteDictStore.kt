@@ -360,7 +360,8 @@ class SqliteDictStore(context: Context) : DictLookup {
                 database.compileStatement(
                     "INSERT OR REPLACE INTO bigrams (prev_word, next_word, score) VALUES (?, ?, ?)"
                 ).use { stmt ->
-                    appContext.assets.open(BIGRAMS_ASSET).bufferedReader().useLines { lines ->
+                    for (asset in BIGRAM_ASSETS) {
+                      appContext.assets.open(asset).bufferedReader().useLines { lines ->
                         for (line in lines) {
                             val parts = line.split('\t')
                             val score = if (parts.size == 3) parts[2].toLongOrNull() else null
@@ -372,6 +373,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                                 stmt.executeInsert()
                             }
                         }
+                      }
                     }
                 }
                 database.setTransactionSuccessful()
@@ -382,9 +384,108 @@ class SqliteDictStore(context: Context) : DictLookup {
                 database.execSQL("ALTER TABLE entries ADD COLUMN $INITIALS_READING_COLUMN TEXT")
                 populateInitialsReadingLocked(database)
             }
+            insertSupplementaryLexiconLocked(database)
             writeMetaLocked(database, META_DERIVED_VERSION, DERIVED_VERSION.toString())
         }.onFailure {
             android.util.Log.e(TAG, "Derived tables build failed: ${it.message}", it)
+        }
+    }
+
+
+    /**
+     * Inserts self-authored supplementary entries (idioms, Taiwan
+     * colloquial, places, food, farm terms, proper nouns) that the bundled
+     * lexicon is missing. Existing (word, reading) rows are left untouched
+     * so shipped frequencies never shift under the decoder tuning; eval
+     * showed boosting existing rows hurts top-1, adding only missing rows
+     * helps. All layout code columns that already exist are filled so the
+     * new rows are reachable under every layout the user has enabled.
+     */
+    private fun insertSupplementaryLexiconLocked(database: SQLiteDatabase) {
+        val columns = HashSet<String>()
+        database.rawQuery("PRAGMA table_info(entries)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            while (c.moveToNext()) columns.add(c.getString(nameIdx))
+        }
+        // Map each existing code column to the preset whose encoding it holds.
+        val gridColumns = ArrayList<Pair<String, ZhuyinLayoutPreset>>()
+        val initialsColumns = ArrayList<Pair<String, ZhuyinLayoutPreset>>()
+        for (preset in ZhuyinLayoutPreset.entries) {
+            val metaId = ZhuyinEngineHolder.layoutMetaId(preset)
+            val gridCol = gridColumnForLayout(metaId)
+            if (gridCol in columns) gridColumns.add(gridCol to preset)
+            val initialsCol = initialsColumnForLayout(metaId)
+            if (initialsCol in columns) initialsColumns.add(initialsCol to preset)
+        }
+        val basePreset = ZhuyinLayoutPreset.entries.firstOrNull {
+            ZhuyinEngineHolder.layoutMetaId(it) == baseGridColumnLayout
+        } ?: ZhuyinLayoutPreset.DEFAULT
+
+        val extraCols = gridColumns.map { it.first } + initialsColumns.map { it.first } +
+            listOf(INITIALS_READING_COLUMN).filter { it in columns }
+        val colSql = (listOf(
+            "word", "reading", "base_reading", "grid_code", "first_char", "freq"
+        ) + extraCols).joinToString(", ")
+        val placeholders = (listOf("?", "?", "?", "?", "?", "?") +
+            extraCols.map { "?" }).joinToString(", ")
+
+        database.beginTransaction()
+        try {
+            database.compileStatement(
+                "INSERT INTO entries ($colSql) VALUES ($placeholders)"
+            ).use { stmt ->
+                appContext.assets.open(SUPPLEMENTARY_ASSET).bufferedReader().useLines { lines ->
+                    for (line in lines) {
+                        if (line.isBlank() || line.startsWith("#")) continue
+                        val parts = line.split('\t')
+                        if (parts.size != 3) continue
+                        val word = parts[0]
+                        val reading = parts[1]
+                        val freq = parts[2].toLongOrNull() ?: continue
+                        val exists = database.rawQuery(
+                            "SELECT 1 FROM entries WHERE word = ? AND reading = ? LIMIT 1",
+                            arrayOf(word, reading)
+                        ).use { it.moveToFirst() }
+                        if (exists) continue
+                        val baseReading = reading.filter { it !in TONE_MARKS }
+                        if (baseReading.isEmpty()) continue
+                        val initials = initialsOf(word, reading)
+                        var idx = 1
+                        stmt.clearBindings()
+                        stmt.bindString(idx++, word)
+                        stmt.bindString(idx++, reading)
+                        stmt.bindString(idx++, baseReading)
+                        stmt.bindString(idx++, basePreset.encodeZhuyin(baseReading))
+                        stmt.bindString(idx++, word.substring(0, 1))
+                        stmt.bindLong(idx++, freq)
+                        for ((_, preset) in gridColumns) {
+                            stmt.bindString(idx++, preset.encodeZhuyin(baseReading))
+                        }
+                        for ((_, preset) in initialsColumns) {
+                            stmt.bindString(idx++, preset.encodeZhuyin(initials))
+                        }
+                        if (INITIALS_READING_COLUMN in columns) {
+                            stmt.bindString(idx, initials)
+                        }
+                        stmt.executeInsert()
+                    }
+                }
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+        synchronized(gridQueryCache) { gridQueryCache.clear() }
+    }
+
+    private fun initialsOf(word: String, reading: String): String {
+        val syllables = ZhuyinEngine.splitSyllables(
+            reading, word.codePointCount(0, word.length)
+        ) ?: return ""
+        return buildString(syllables.size) {
+            for (syl in syllables) {
+                if (syl.phonetic.isNotEmpty()) append(syl.phonetic[0])
+            }
         }
     }
 
@@ -664,9 +765,14 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val META_LAYOUT = "layout"
         private const val META_GRID_CODE_LAYOUT = "grid_code_layout"
         private const val META_DERIVED_VERSION = "derived_version"
-        private const val DERIVED_VERSION = 1
-        private const val BIGRAMS_ASSET = "bigrams.tsv"
+        private const val DERIVED_VERSION = 2
+        private val BIGRAM_ASSETS = listOf(
+            "bigrams.tsv", "bigrams_2.tsv", "bigrams_3.tsv",
+            "bigrams_4.tsv", "bigrams_5.tsv", "bigrams_6.tsv"
+        )
+        private const val SUPPLEMENTARY_ASSET = "supplementary_lexicon.tsv"
         private const val INITIALS_READING_COLUMN = "initials_reading"
+        private val TONE_MARKS = setOf('ˊ', 'ˇ', 'ˋ', '˙', 'ˉ')
 
         /**
          * Builds a safe SQL identifier for a layout's grid-code column.

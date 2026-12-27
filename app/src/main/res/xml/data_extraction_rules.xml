@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Personal learning data stays on this device: excluded from both cloud
+     backup and device-to-device transfer. Manual JSON export in the app
+     remains available when the user explicitly chooses it. -->
 <data-extraction-rules>
     <cloud-backup>
-        <include domain="file" path="user_lexicon.json" />
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
+        <exclude domain="file" path="user_lexicon.json" />
     </cloud-backup>
     <device-transfer>
-        <include domain="file" path="user_lexicon.json" />
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
+        <exclude domain="file" path="user_lexicon.json" />
     </device-transfer>
 </data-extraction-rules>

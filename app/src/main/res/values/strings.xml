@@ -48,7 +48,7 @@
     <string name="bottom_inset_value_format">+%1$d dp</string>
 
     <string name="section_lexicon_backup">習慣用語管理與備份</string>
-    <string name="lexicon_cloud_backup_note">已啟用 Android 原生 Google 帳號雲端自動備份（user_lexicon.json），亦可手動匯出 JSON 存至 Google 雲端硬碟。</string>
+    <string name="lexicon_cloud_backup_note">習慣詞與個人搭配只儲存在這支手機，不上雲端、不自動備份；需要搬移時可手動匯出 JSON。</string>
     <string name="lexicon_stats_format">已記錄 %1$d 筆習慣詞 · %2$d 筆雙詞搭配 · %3$d 筆自訂短語</string>
     <string name="lexicon_hint_code">注音或代碼（例：ㄋㄧˇㄏㄠˇ）</string>
     <string name="lexicon_hint_phrase">常用詞／短句</string>
@@ -56,6 +56,8 @@
     <string name="btn_add_phrase">新增</string>
     <string name="btn_export_json">匯出備份 (JSON)</string>
     <string name="btn_import_json">匯入還原 (JSON)</string>
+    <string name="btn_clear_learning">清除全部學習資料</string>
+    <string name="lexicon_cleared">已清除全部學習資料（習慣詞、雙詞搭配、自訂短語）</string>
     <string name="btn_delete_item">刪除</string>
     <string name="btn_expand_lexicon">展開習慣詞清單 ⌄</string>
     <string name="btn_collapse_lexicon">收合習慣詞清單 ⌃</string>

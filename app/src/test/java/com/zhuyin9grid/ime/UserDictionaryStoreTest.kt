@@ -135,4 +135,32 @@ class UserDictionaryStoreTest {
         // 90 days = 3 half-lives -> 80 / 8 = 10
         assertEquals(10, store.getUnigramCount("舊習慣", "ㄐㄧㄡˋㄒㄧˊㄍㄨㄢˋ"))
     }
+
+    @Test
+    fun clearAllLearningRemovesEverythingAndPersists() {
+        val file = File(tempFolder.newFolder("lexicon_clear"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+        store.incrementUnigramCount("嘉玉美濃瓜", "ㄐㄧㄚㄩˋㄇㄟˇㄋㄨㄥˊㄍㄨㄚ")
+        store.incrementBigramCount("嘉玉美濃瓜", "超甜")
+        store.addCustomPhrase("ㄍㄨㄚ", "美濃瓜禮盒")
+        store.clearAllLearning()
+        assertEquals(0, store.totalLearnedWordCount())
+        assertEquals(0, store.totalBigramCount())
+        assertEquals(0, store.totalCustomPhraseCount())
+        store.flushPendingSave()
+        val reloaded = UserDictionaryStore(file)
+        assertEquals(0, reloaded.totalLearnedWordCount())
+        assertEquals(0, reloaded.getBigramCount("嘉玉美濃瓜", "超甜"))
+    }
+
+    @Test
+    fun personalBigramSurvivesReload() {
+        val file = File(tempFolder.newFolder("lexicon_pbigram"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+        repeat(3) { store.incrementBigramCount("今天", "採收") }
+        store.flushPendingSave()
+        val reloaded = UserDictionaryStore(file)
+        assertEquals(3, reloaded.getBigramCount("今天", "採收"))
+        assertEquals(listOf("採收" to 3), reloaded.getBigramsAfter("今天"))
+    }
 }

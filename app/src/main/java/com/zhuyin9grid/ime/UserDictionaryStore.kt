@@ -33,9 +33,10 @@ data class LexiconImportSummary(
 /**
  * Structured persistence store for learned Unigrams, Bigrams, and user-defined custom phrases.
  *
- * Stored in `filesDir/user_lexicon.json` so Android native Google Account Auto-Backup
- * (`data_extraction_rules.xml` & `backup_rules.xml`) backs it up automatically, while also
- * supporting manual JSON export/import (e.g. to Google Drive via Storage Access Framework).
+ * Stored in `filesDir/user_lexicon.json`, on this device only: backup rules
+ * (`data_extraction_rules.xml` & `backup_rules.xml`) explicitly exclude it
+ * from cloud backup and device transfer. The only way it leaves the phone is
+ * the user explicitly exporting JSON via Storage Access Framework.
  */
 class UserDictionaryStore(
     private val storageFile: File,
@@ -196,6 +197,17 @@ class UserDictionaryStore(
         }
         if (removed) onExternalMutation?.invoke()
         return removed
+    }
+
+    /** Deletes every learned unigram, personal bigram and custom phrase. */
+    fun clearAllLearning() {
+        synchronized(lock) {
+            unigrams.clear()
+            bigrams.clear()
+            customPhrases.clear()
+            saveLocked()
+        }
+        onExternalMutation?.invoke()
     }
 
     fun removeCustomPhrase(code: String, phrase: String): Boolean {

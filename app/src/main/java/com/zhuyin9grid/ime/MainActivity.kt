@@ -308,6 +308,12 @@ class MainActivity : AppCompatActivity() {
             importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
         }
 
+        findViewById<MaterialButton>(R.id.btn_clear_learning).setOnClickListener {
+            userDictStore.clearAllLearning()
+            showLexiconStatus(getString(R.string.lexicon_cleared))
+            refreshLexiconUi()
+        }
+
         btnToggleLexiconList.setOnClickListener {
             isLexiconExpanded = !isLexiconExpanded
             containerLexiconExpanded.visibility = if (isLexiconExpanded) View.VISIBLE else View.GONE

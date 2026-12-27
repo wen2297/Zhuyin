@@ -194,6 +194,11 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var systemNavBarBottomInsetPx: Int = 0
 
     private var isPasswordMode: Boolean = false
+
+    /** Editor requested IME_FLAG_NO_PERSONALIZED_LEARNING (e.g. incognito). */
+    private var isNoLearningMode: Boolean = false
+
+    private val learningAllowed: Boolean get() = !isPasswordMode && !isNoLearningMode
     private var currentActionId: Int = EditorInfo.IME_ACTION_NONE
     private var lastCommittedWord: String? = null
     private var isCandidatesExpanded: Boolean = false
@@ -546,6 +551,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         val variation = inputType and InputType.TYPE_MASK_VARIATION
 
         isPasswordMode = isPasswordInputType(inputClass, variation)
+        isNoLearningMode = ((info?.imeOptions ?: 0) and
+            EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+        if (!learningAllowed) lastCommittedWord = null
 
         val targetMode = when {
             isPasswordMode -> KeyboardMode.ABC
@@ -2698,7 +2706,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val snapshotTokens = inputTokens.toList()
         val snapshotLocked = lockedReading
-        val snapshotPrev = if (isPasswordMode) null else lastCommittedWord
+        val snapshotPrev = if (learningAllowed) lastCommittedWord else null
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
@@ -2753,7 +2761,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         val snapshotTokens = inputTokens.toList()
         val snapshotLocked = lockedReading
-        val snapshotPrev = if (isPasswordMode) null else lastCommittedWord
+        val snapshotPrev = if (learningAllowed) lastCommittedWord else null
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
@@ -2847,7 +2855,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun commitCandidate(candidate: Candidate) {
         currentInputConnection?.commitText(candidate.entry.word, 1)
         val committedTail = candidate.segments.lastOrNull()?.word ?: candidate.entry.word
-        if (!isPasswordMode) {
+        if (learningAllowed) {
             engine.recordCandidateSelection(candidate, lastCommittedWord)
             lastCommittedWord = committedTail
         }
@@ -2855,7 +2863,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         isCandidatesExpanded = false
         val remaining = ZhuyinEngine.consumeCandidateTokens(inputTokens, candidate)
         if (remaining.isEmpty()) {
-            val associations = if (!isPasswordMode) {
+            val associations = if (learningAllowed) {
                 engine.getNextWordAssociations(committedTail, maxResults = CANDIDATE_POOL_SIZE)
             } else {
                 emptyList()
@@ -2872,7 +2880,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun commitAssociationWord(word: String) {
         currentInputConnection?.commitText(word, 1)
-        if (!isPasswordMode) {
+        if (learningAllowed) {
             val prev = lastCommittedWord
             if (!prev.isNullOrEmpty()) {
                 userDictStore.incrementBigramCount(prev, word)

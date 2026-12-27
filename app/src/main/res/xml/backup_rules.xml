@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Personal learning data (user_lexicon.json, legacy user-freq prefs) is
+     deliberately NOT backed up: it stays on this device only. Only IME
+     settings shared preferences are included. -->
 <full-backup-content>
-    <include domain="file" path="user_lexicon.json" />
     <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
+    <exclude domain="file" path="user_lexicon.json" />
 </full-backup-content>

@@ -306,6 +306,8 @@ class ViterbiDecoder(
         private const val USER_UNIGRAM_SCORE = 2.0
         private const val USER_BIGRAM_SCORE = 2.5
         // Corpus bigram weight: eval-neutral at 0.5, harmful at >=2.
-        private const val CORPUS_BIGRAM_WEIGHT = 0.5
+        // Tuned on eval/sentences.txt with libchewing chewing_v4 corpus bigrams:
+        // bw=1.0 -> 57.6% top-1 (bw=0.5 -> 54.9%, bw=1.5 -> 52.4%).
+        private const val CORPUS_BIGRAM_WEIGHT = 1.0
     }
 }

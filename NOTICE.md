@@ -34,9 +34,35 @@ later (LGPL-3.0-or-later)** 授權，完整條款見 [LICENSE](LICENSE)
 
 ### 語料 bigram（assets/bigrams.tsv）
 
-由 `scripts/build_bigram.py` 從上列內建詞庫本身衍生（多字詞條拆分
-為詞庫內詞彙的相鄰搭配，PMI 加權），未引入新的外部語料；授權
-隨詞庫來源（LGPL）辦理。
+兩部分合併（取較高分，`scripts/build_bigram.py` 可重現建置流程）：
+
+1. **libchewing-data chewing_v4 真語料 bigram**：來源
+   `dict/chewing_v4/bigram_p50.arpa`，經 0c-ime-data 專案整理為
+   `bigram/chewing-v4.tsv`（release `bigram-20261019`，SHA-256
+   `67fc25d67d002bb45421ba725d9f815df829adf521e1274f5248fa52916eecec`，
+   已核對）。授權：**Creative Commons Attribution 4.0 (CC BY 4.0)**，
+   署名 libchewing-data（新酷音詞庫）dict/chewing_v4，libchewing
+   Core Team。本專案的使用方式：只保留兩詞都在內建詞庫內的詞對，
+   以 P(詞|前詞) 換算 capped PMI 分數（0–4），每前詞上限 40 對、
+   總量上限 30 萬對。CC BY 4.0 全文：
+   <https://creativecommons.org/licenses/by/4.0/>
+2. 內建詞庫本身衍生的搭配（多字詞條拆分，PMI 加權），授權隨
+   詞庫來源（LGPL）辦理。
+
+### 補充詞庫（assets/supplementary_lexicon.tsv）
+
+成語、台灣口頭禪／網路用語、地名、食物、農事詞彙與專有名詞，
+由本專案作者自編詞表與頻率（讀音依內建詞庫單字讀音組合、多音字
+人工校正），隨本專案以 LGPL-3.0-or-later 授權。裝置端只新增內建
+詞庫缺少的詞條，不覆寫既有詞頻。
+
+### 個人學習資料
+
+使用者習慣詞、個人雙詞搭配與自訂短語只儲存在裝置本機
+（`user_lexicon.json`），備份規則明確排除雲端備份與裝置轉移；
+密碼欄位與要求無痕學習（IME_FLAG_NO_PERSONALIZED_LEARNING）的
+編輯器不記錄。INTERNET 權限僅供 ML Kit 翻譯模型下載，打字內容
+不傳送至伺服器。
 
 ### 本專案自加資料
 
