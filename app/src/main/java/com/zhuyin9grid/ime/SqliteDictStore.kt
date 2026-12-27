@@ -4,6 +4,9 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.write
 
 /**
  * Lightweight row projection returned directly from SQLite B-Tree indexes.
@@ -29,15 +32,30 @@ interface DictLookup {
 /**
  * On-device SQLite dictionary store backed by `assets/zhuyin_dict.db`.
  * Keeps zero full-table structures in JVM heap (< 5 MB RAM) and queries directly via B-Tree indexes:
- * - `idx_grid_code(grid_code, freq DESC)`
+ * - `idx_grid_code(grid_code, freq DESC)` for the layout the bundled DB was built with
+ * - one `grid_code_<layout>` column + index per additional layout, created lazily
+ *   on first use of that layout (see [ensureGridCodeColumnForLayout]); switching
+ *   back to an already-created layout is O(1) and never rewrites the table.
  * - `idx_base_reading(base_reading, freq DESC)`
  * - `idx_first_char(first_char, freq DESC)`
+ *
+ * Concurrency: queries hold the read lock, layout-column creation / DB open /
+ * close hold the write lock, so a query can never observe a half-populated
+ * grid-code column or a half-switched active layout.
  */
 class SqliteDictStore(context: Context) : DictLookup {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    private val lock = Any()
+    private val rwLock = ReentrantReadWriteLock()
+
+    /** Column currently used by [queryByGridCode]; only changed under the write lock. */
+    @Volatile
+    private var activeGridColumn: String = BASE_GRID_COLUMN
+
+    /** Layout id whose codes live in the original `grid_code` column, if known. */
+    @Volatile
+    private var baseGridColumnLayout: String? = null
 
     @Volatile
     private var db: SQLiteDatabase? = null
@@ -53,7 +71,7 @@ class SqliteDictStore(context: Context) : DictLookup {
         get() = db != null && db?.isOpen == true
 
     fun ensureDatabaseReady(): Boolean {
-        synchronized(lock) {
+        rwLock.write {
             val current = db
             if (current != null && current.isOpen) {
                 return true
@@ -75,6 +93,15 @@ class SqliteDictStore(context: Context) : DictLookup {
                 )
                 runCatching { opened.enableWriteAheadLogging() }
                 db = opened
+                // The bundled DB's grid_code column holds one layout's codes
+                // (meta 'layout' at build time; older builds overwrote it on
+                // every switch and recorded the result in the same meta key).
+                // Remember which layout it belongs to so we never overwrite it
+                // again; other layouts get their own columns.
+                baseGridColumnLayout = readMetaLocked(opened, META_GRID_CODE_LAYOUT)
+                    ?: readMetaLocked(opened, META_LAYOUT)?.also { legacy ->
+                        writeMetaLocked(opened, META_GRID_CODE_LAYOUT, legacy)
+                    }
                 cachedTotalCount = readCountLocked(opened)
                 lastError = null
                 true
@@ -118,14 +145,47 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
     }
 
-    override fun queryByGridCode(code: String, limit: Int): List<DictHit> {
+    private fun readMetaLocked(database: SQLiteDatabase, key: String): String? =
+        runCatching {
+            database.rawQuery("SELECT value FROM meta WHERE key = ? LIMIT 1", arrayOf(key)).use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+
+    private fun writeMetaLocked(database: SQLiteDatabase, key: String, value: String) {
+        database.compileStatement(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)"
+        ).use { stmt ->
+            stmt.bindString(1, key)
+            stmt.bindString(2, value)
+            stmt.executeInsert()
+        }
+    }
+
+    private fun columnExistsLocked(database: SQLiteDatabase, column: String): Boolean =
+        database.rawQuery("PRAGMA table_info(entries)", null).use { c ->
+            val nameIdx = c.getColumnIndex("name")
+            var found = false
+            while (c.moveToNext()) {
+                if (c.getString(nameIdx) == column) { found = true; break }
+            }
+            found
+        }
+
+    override fun queryByGridCode(code: String, limit: Int): List<DictHit> = rwLock.read {
+        queryByGridCodeLocked(code, limit)
+    }
+
+    private fun queryByGridCodeLocked(code: String, limit: Int): List<DictHit> {
         if (code.isEmpty() || limit <= 0) return emptyList()
         val database = db ?: return emptyList()
         if (!database.isOpen) return emptyList()
         return runCatching {
             val out = ArrayList<DictHit>(minOf(limit, 32))
+            // activeGridColumn is only ever BASE_GRID_COLUMN or a sanitized
+            // grid_code_<layout> identifier built by gridColumnForLayout().
             database.rawQuery(
-                "SELECT word, reading, freq FROM entries WHERE grid_code = ? ORDER BY freq DESC LIMIT ?",
+                "SELECT word, reading, freq FROM entries WHERE $activeGridColumn = ? ORDER BY freq DESC LIMIT ?",
                 arrayOf(code, limit.toString())
             ).use { cursor ->
                 while (cursor.moveToNext()) {
@@ -142,7 +202,11 @@ class SqliteDictStore(context: Context) : DictLookup {
         }.getOrElse { emptyList() }
     }
 
-    override fun queryByBaseReading(baseReading: String, limit: Int): List<DictHit> {
+    override fun queryByBaseReading(baseReading: String, limit: Int): List<DictHit> = rwLock.read {
+        queryByBaseReadingLocked(baseReading, limit)
+    }
+
+    private fun queryByBaseReadingLocked(baseReading: String, limit: Int): List<DictHit> {
         if (baseReading.isEmpty() || limit <= 0) return emptyList()
         val database = db ?: return emptyList()
         if (!database.isOpen) return emptyList()
@@ -166,7 +230,11 @@ class SqliteDictStore(context: Context) : DictLookup {
         }.getOrElse { emptyList() }
     }
 
-    override fun queryAssociations(firstChar: String, limit: Int): List<String> {
+    override fun queryAssociations(firstChar: String, limit: Int): List<String> = rwLock.read {
+        queryAssociationsLocked(firstChar, limit)
+    }
+
+    private fun queryAssociationsLocked(firstChar: String, limit: Int): List<String> {
         if (firstChar.isEmpty() || limit <= 0) return emptyList()
         val database = db ?: return emptyList()
         if (!database.isOpen) return emptyList()
@@ -197,7 +265,9 @@ class SqliteDictStore(context: Context) : DictLookup {
         }.getOrElse { emptyList() }
     }
 
-    override fun totalCount(): Int {
+    override fun totalCount(): Int = rwLock.read { totalCountLocked() }
+
+    private fun totalCountLocked(): Int {
         val cached = cachedTotalCount
         if (cached > 0) return cached
         val database = db ?: return 0
@@ -206,88 +276,116 @@ class SqliteDictStore(context: Context) : DictLookup {
             .getOrDefault(0)
     }
 
-    override fun currentMetaLayout(): String? {
-        val database = db ?: return null
-        if (!database.isOpen) return null
-        return runCatching {
-            database.rawQuery("SELECT value FROM meta WHERE key = 'layout' LIMIT 1", null).use { c ->
-                if (c.moveToFirst()) c.getString(0) else null
-            }
-        }.getOrNull()
+    override fun currentMetaLayout(): String? = rwLock.read {
+        val database = db ?: return@read null
+        if (!database.isOpen) return@read null
+        readMetaLocked(database, META_LAYOUT)
     }
 
     /**
-     * Re-encodes `entries.grid_code` for a different 9-grid layout preset inside a single
-     * SQLite transaction without ever loading the full dictionary into JVM heap.
+     * Makes [layoutId] the active grid layout without rewriting the table on
+     * every switch.
+     *
+     * Design: each layout owns a grid-code column. The bundled DB's original
+     * `grid_code` column belongs to whichever layout meta recorded at build /
+     * last legacy rebuild time and is never overwritten again. Any other
+     * layout gets a `grid_code_<layout>` column that is populated from
+     * `base_reading` exactly once (first use of that layout, under the write
+     * lock so concurrent queries block instead of reading half-populated
+     * codes) and indexed. Switching between already-created layouts only
+     * flips [activeGridColumn] — O(1), no UPDATE, no index churn.
+     *
+     * Trade-off: first use of a new layout still costs one full-table
+     * populate + index build, and each extra layout adds a column+index to
+     * the on-device DB (a few MB). Pre-computing all layouts into the bundled
+     * asset would remove the first-use cost but inflates the APK for layouts
+     * most users never enable; that is a packaging decision left for later.
      */
-    fun rebuildGridCodeForLayout(layoutId: String, charToKeyMap: Map<Char, Char>): Boolean {
-        synchronized(lock) {
+    fun ensureGridCodeColumnForLayout(layoutId: String, charToKeyMap: Map<Char, Char>): Boolean {
+        rwLock.write {
             val database = db ?: return false
             if (!database.isOpen) return false
-            if (currentMetaLayout() == layoutId) return true
 
-            val batch = ArrayList<Pair<Long, String>>(REBUILD_BATCH_SIZE)
-            val sb = StringBuilder(24)
+            val targetColumn = if (layoutId == baseGridColumnLayout) {
+                BASE_GRID_COLUMN
+            } else {
+                gridColumnForLayout(layoutId)
+            }
+            if (activeGridColumn == targetColumn &&
+                readMetaLocked(database, META_LAYOUT) == layoutId
+            ) {
+                return true
+            }
 
             return try {
-                database.beginTransaction()
-                try {
-                    val updateStmt = database.compileStatement(
-                        "UPDATE entries SET grid_code = ? WHERE id = ?"
-                    )
-                    updateStmt.use { stmt ->
-                        fun flushBatch() {
-                            for ((id, code) in batch) {
-                                stmt.clearBindings()
-                                stmt.bindString(1, code)
-                                stmt.bindLong(2, id)
-                                stmt.executeUpdateDelete()
-                            }
-                            batch.clear()
-                        }
-
-                        database.rawQuery("SELECT id, base_reading FROM entries", null).use { cursor ->
-                            while (cursor.moveToNext()) {
-                                val id = cursor.getLong(0)
-                                val baseReading = cursor.getString(1)
-                                sb.setLength(0)
-                                for (ch in baseReading) {
-                                    charToKeyMap[ch]?.let { sb.append(it) }
-                                }
-                                if (sb.isNotEmpty()) {
-                                    batch.add(id to sb.toString())
-                                    if (batch.size >= REBUILD_BATCH_SIZE) {
-                                        flushBatch()
-                                    }
-                                }
-                            }
-                        }
-                        if (batch.isNotEmpty()) {
-                            flushBatch()
-                        }
-                    }
-
-                    database.compileStatement(
-                        "INSERT OR REPLACE INTO meta (key, value) VALUES ('layout', ?)"
-                    ).use { metaStmt ->
-                        metaStmt.bindString(1, layoutId)
-                        metaStmt.executeInsert()
-                    }
-                    database.setTransactionSuccessful()
-                } finally {
-                    database.endTransaction()
+                if (targetColumn != BASE_GRID_COLUMN &&
+                    !columnExistsLocked(database, targetColumn)
+                ) {
+                    populateGridColumnLocked(database, targetColumn, charToKeyMap)
                 }
+                writeMetaLocked(database, META_LAYOUT, layoutId)
+                // Flip only after the column is fully populated and indexed,
+                // still under the write lock: readers see old or new, never half.
+                activeGridColumn = targetColumn
                 true
             } catch (t: Throwable) {
-                lastError = "${t.javaClass.simpleName}: ${t.message ?: "索引重建失敗"}"
-                android.util.Log.e(TAG, "Failed to rebuild grid_code for $layoutId: $lastError", t)
+                lastError = "${t.javaClass.simpleName}: ${t.message ?: "索引建立失敗"}"
+                android.util.Log.e(TAG, "Failed to prepare grid column for $layoutId: $lastError", t)
                 false
             }
         }
     }
 
+    /** Caller must hold the write lock. Creates, fills and indexes [column] in one transaction. */
+    private fun populateGridColumnLocked(
+        database: SQLiteDatabase,
+        column: String,
+        charToKeyMap: Map<Char, Char>
+    ) {
+        database.execSQL("ALTER TABLE entries ADD COLUMN $column TEXT")
+        val batch = ArrayList<Pair<Long, String>>(REBUILD_BATCH_SIZE)
+        val sb = StringBuilder(24)
+        database.beginTransaction()
+        try {
+            database.compileStatement(
+                "UPDATE entries SET $column = ? WHERE id = ?"
+            ).use { stmt ->
+                fun flushBatch() {
+                    for ((id, code) in batch) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, code)
+                        stmt.bindLong(2, id)
+                        stmt.executeUpdateDelete()
+                    }
+                    batch.clear()
+                }
+                database.rawQuery("SELECT id, base_reading FROM entries", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val id = cursor.getLong(0)
+                        val baseReading = cursor.getString(1)
+                        sb.setLength(0)
+                        for (ch in baseReading) {
+                            charToKeyMap[ch]?.let { sb.append(it) }
+                        }
+                        if (sb.isNotEmpty()) {
+                            batch.add(id to sb.toString())
+                            if (batch.size >= REBUILD_BATCH_SIZE) flushBatch()
+                        }
+                    }
+                }
+                if (batch.isNotEmpty()) flushBatch()
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+        database.execSQL(
+            "CREATE INDEX IF NOT EXISTS idx_$column ON entries($column, freq DESC)"
+        )
+    }
+
     override fun close() {
-        synchronized(lock) {
+        rwLock.write {
             runCatching { db?.close() }
             db = null
         }
@@ -301,5 +399,22 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val REBUILD_BATCH_SIZE = 1000
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val KEY_DICT_DB_VERSION = "dict_db_version"
+        private const val BASE_GRID_COLUMN = "grid_code"
+        private const val META_LAYOUT = "layout"
+        private const val META_GRID_CODE_LAYOUT = "grid_code_layout"
+
+        /**
+         * Builds a safe SQL identifier for a layout's grid-code column.
+         * Layout ids come from ZhuyinEngineHolder.layoutMetaId (fixed enum
+         * values), but sanitize anyway since the name is interpolated into SQL.
+         */
+        internal fun gridColumnForLayout(layoutId: String): String {
+            val sanitized = layoutId.lowercase()
+                .map { ch -> if (ch in 'a'..'z' || ch in '0'..'9' || ch == '_') ch else '_' }
+                .joinToString("")
+                .trim('_')
+            require(sanitized.isNotEmpty()) { "Invalid layout id: $layoutId" }
+            return "grid_code_$sanitized"
+        }
     }
 }

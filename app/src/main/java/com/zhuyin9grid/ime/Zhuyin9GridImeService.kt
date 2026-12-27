@@ -294,10 +294,12 @@ class Zhuyin9GridImeService : InputMethodService() {
             val ready = withContext(Dispatchers.IO) {
                 val ok = dictStore.ensureDatabaseReady()
                 if (ok) {
+                    // Always ensure: after a process restart the store's
+                    // active column defaults to the bundled grid_code, which
+                    // may belong to a different layout than the user's.
+                    // Already-created layout columns make this O(1).
                     val targetMeta = ZhuyinEngineHolder.layoutMetaId(initialLayout)
-                    if (dictStore.currentMetaLayout() != targetMeta) {
-                        dictStore.rebuildGridCodeForLayout(targetMeta, initialLayout.symbolToKey)
-                    }
+                    dictStore.ensureGridCodeColumnForLayout(targetMeta, initialLayout.symbolToKey)
                 }
                 ok
             }
@@ -328,7 +330,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 val ok = dictStore.ensureDatabaseReady()
                 if (ok) {
                     val targetMeta = ZhuyinEngineHolder.layoutMetaId(newPreset)
-                    dictStore.rebuildGridCodeForLayout(targetMeta, newPreset.symbolToKey)
+                    dictStore.ensureGridCodeColumnForLayout(targetMeta, newPreset.symbolToKey)
                 }
             }
             engine.setLayout(newPreset)

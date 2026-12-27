@@ -323,11 +323,13 @@ class ZhuyinEngine(
             queryCache[cacheKey]?.let { return it }
         }
 
+        // autoSegment only gates partial-prefix candidates below; ParsedInput
+        // itself always records explicit hard breaks (tone anchors / manual
+        // syllable breaks) and the decoder must never cross them.
         val parsed = ParsedInput.parse(
             rawTokens = tokens,
             layout = layout,
-            trailingToneFilter = toneFilter,
-            autoSegment = autoSegment
+            trailingToneFilter = toneFilter
         )
         if (parsed.phoneticLength == 0) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
@@ -370,6 +372,9 @@ class ZhuyinEngine(
         }
         for (hit in exactHits) {
             val entry = buildEntryFromHit(hit, layout) ?: continue
+            // A manual syllable break inside the span forbids the whole-span
+            // word too; tone anchors alone do not (they only fix the tone).
+            if (parsed.crossesManualBreak(0, parsed.phoneticLength)) break
             if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
                 consider(
                     entry = entry,
@@ -404,6 +409,7 @@ class ZhuyinEngine(
             val maxPrefix = minOf(parsed.phoneticLength - 1, 8)
             for (prefixEnd in maxPrefix downTo 1) {
                 if (!autoSegment && !parsed.hardBreaks[prefixEnd]) continue
+                if (parsed.crossesManualBreak(0, prefixEnd)) continue
                 val subHits = if (isExactMode) {
                     dictLookup.queryByBaseReading(parsed.phoneticString.substring(0, prefixEnd), 12)
                 } else {

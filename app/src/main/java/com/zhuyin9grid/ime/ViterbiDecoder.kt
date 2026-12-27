@@ -11,11 +11,34 @@ data class ParsedInput(
     val phoneticString: String,
     val toneAnchors: Array<ZhuyinTone?>,
     val hardBreaks: BooleanArray,
+    /** Subset of [hardBreaks] from explicit manual syllable breaks only (not tone anchors). */
+    val manualBreaks: BooleanArray,
     val rawCountAfterPhonetic: IntArray,
     val hasAnyBreak: Boolean,
     val hasExactSymbolConstraint: Boolean
 ) {
     val phoneticLength: Int get() = phoneticTokens.size
+
+    /**
+     * True when a hard break (manual syllable break or tone anchor) lies
+     * strictly inside the span [start, end). Such a span must never become a
+     * single decoded segment: the user explicitly segmented there.
+     * Breaks exactly at [start] or [end] are segment boundaries and are fine.
+     */
+    fun crossesHardBreak(start: Int, end: Int): Boolean {
+        for (pos in (start + 1) until end) {
+            if (pos in hardBreaks.indices && hardBreaks[pos]) return true
+        }
+        return false
+    }
+
+    /** Like [crossesHardBreak] but only for explicit manual breaks. */
+    fun crossesManualBreak(start: Int, end: Int): Boolean {
+        for (pos in (start + 1) until end) {
+            if (pos in manualBreaks.indices && manualBreaks[pos]) return true
+        }
+        return false
+    }
 
     fun matchesEntryAt(entry: DictEntry, start: Int, end: Int): Boolean {
         if (end - start != entry.phoneticOnly.length) return false
@@ -41,14 +64,14 @@ data class ParsedInput(
         fun parse(
             rawTokens: List<InputToken>,
             layout: ZhuyinLayoutPreset,
-            trailingToneFilter: ZhuyinTone = ZhuyinTone.ANY,
-            autoSegment: Boolean = true
+            trailingToneFilter: ZhuyinTone = ZhuyinTone.ANY
         ): ParsedInput {
             val phoneticTokens = ArrayList<InputToken>(rawTokens.size)
             val digitBuf = StringBuilder(rawTokens.size)
             val phoneticBuf = StringBuilder(rawTokens.size)
             val anchorsList = ArrayList<ZhuyinTone?>(rawTokens.size + 1).apply { add(null) }
             val breaksList = ArrayList<Boolean>(rawTokens.size + 1).apply { add(true) }
+            val manualBreaksList = ArrayList<Boolean>(rawTokens.size + 1).apply { add(false) }
             val rawAfterList = ArrayList<Int>(rawTokens.size + 1).apply { add(0) }
             var hasAnyBreak = false
             var hasExact = false
@@ -61,6 +84,7 @@ data class ParsedInput(
                         digitBuf.append(tok.digit)
                         anchorsList.add(null)
                         breaksList.add(false)
+                        manualBreaksList.add(false)
                         rawAfterList.add(idx + 1)
                     }
                     is InputToken.ExactSymbol -> {
@@ -70,6 +94,7 @@ data class ParsedInput(
                         phoneticBuf.append(tok.symbol)
                         anchorsList.add(null)
                         breaksList.add(false)
+                        manualBreaksList.add(false)
                         rawAfterList.add(idx + 1)
                     }
                     is InputToken.ToneAnchor -> {
@@ -82,6 +107,7 @@ data class ParsedInput(
                     InputToken.SyllableBreak -> {
                         val lastPos = breaksList.lastIndex
                         breaksList[lastPos] = true
+                        manualBreaksList[lastPos] = true
                         rawAfterList[lastPos] = idx + 1
                         hasAnyBreak = true
                     }
@@ -106,6 +132,7 @@ data class ParsedInput(
                 phoneticString = phoneticBuf.toString(),
                 toneAnchors = anchorsList.toTypedArray(),
                 hardBreaks = breaksList.toBooleanArray(),
+                manualBreaks = manualBreaksList.toBooleanArray(),
                 rawCountAfterPhonetic = rawAfterList.toIntArray(),
                 hasAnyBreak = hasAnyBreak,
                 hasExactSymbolConstraint = hasExact
@@ -153,6 +180,9 @@ class ViterbiDecoder(
             val maxEnd = minOf(n, start + maxEdgeLen)
 
             for (end in (start + 1)..maxEnd) {
+                // Never build an edge across a manual break / tone anchor:
+                // segmentation the user asked for wins over the language model.
+                if (parsed.crossesHardBreak(start, end)) continue
                 val subHits = if (exactMode) {
                     val subPhon = parsed.phoneticString.substring(start, end)
                     lookup.queryByBaseReading(subPhon, EDGE_QUERY_LIMIT)

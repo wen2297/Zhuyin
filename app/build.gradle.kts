@@ -1,7 +1,41 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Signing credentials and version overrides come from environment variables
+// (CI secrets) or the git-ignored local.properties. Never hard-code passwords
+// in this file: the repository is public.
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+
+fun configValue(envName: String, propName: String): String? =
+    System.getenv(envName)?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty(propName)?.takeIf { it.isNotBlank() }
+
+// versionCode must increase monotonically for Android upgrades. Default:
+// 1000 + git commit count (CI checks out with fetch-depth: 0). Override with
+// ZHUYIN_VERSION_CODE / version.code in local.properties when needed.
+val gitCommitCount: Int = try {
+    val proc = ProcessBuilder("git", "rev-list", "--count", "HEAD")
+        .directory(rootProject.projectDir)
+        .redirectErrorStream(true)
+        .start()
+    val out = proc.inputStream.bufferedReader().readText().trim()
+    if (proc.waitFor() == 0) out.toIntOrNull() ?: 0 else 0
+} catch (e: Exception) {
+    0
+}
+val resolvedVersionCode: Int =
+    configValue("ZHUYIN_VERSION_CODE", "version.code")?.toIntOrNull()
+        ?: (1000 + gitCommitCount)
+val resolvedVersionName: String =
+    configValue("ZHUYIN_VERSION_NAME", "version.name")
+        ?: "1.0.$gitCommitCount"
 
 android {
     namespace = "com.zhuyin9grid.ime"
@@ -11,21 +45,42 @@ android {
         applicationId = "com.zhuyin9grid.ime"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
-        val localKeystore = rootProject.file("keystore/local-dev.jks")
+        val keystorePath = configValue("ZHUYIN_KEYSTORE_PATH", "keystore.path")
+            ?: "keystore/local-dev.jks"
+        val localKeystore = rootProject.file(keystorePath)
         if (localKeystore.exists()) {
+            val storePass = configValue("ZHUYIN_KEYSTORE_PASS", "keystore.password")
+            val alias = configValue("ZHUYIN_KEY_ALIAS", "keystore.alias")
+            val keyPass = configValue("ZHUYIN_KEY_PASS", "keystore.keyPassword")
+            if (storePass == null || alias == null || keyPass == null) {
+                throw GradleException(
+                    "Keystore found at $keystorePath but signing credentials are missing. " +
+                        "Set ZHUYIN_KEYSTORE_PASS / ZHUYIN_KEY_ALIAS / ZHUYIN_KEY_PASS " +
+                        "environment variables, or keystore.password / keystore.alias / " +
+                        "keystore.keyPassword in local.properties. " +
+                        "Passwords must never be hard-coded in build.gradle.kts."
+                )
+            }
             create("localDev") {
                 storeFile = localKeystore
-                storePassword = System.getenv("ZHUYIN_KEYSTORE_PASS") ?: "zhuyin9grid-dev"
-                keyAlias = System.getenv("ZHUYIN_KEY_ALIAS") ?: "zhuyin9grid-dev"
-                keyPassword = System.getenv("ZHUYIN_KEY_PASS") ?: "zhuyin9grid-dev"
+                storePassword = storePass
+                keyAlias = alias
+                keyPassword = keyPass
             }
+        } else {
+            logger.warn(
+                "WARNING: no signing keystore at $keystorePath. " +
+                    "Debug builds use the default debug key; release builds will be UNSIGNED " +
+                    "and cannot be installed until a keystore and credentials are configured " +
+                    "(see NOTICE/README signing section)."
+            )
         }
     }
 

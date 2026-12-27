@@ -196,6 +196,91 @@ class ZhuyinEngineTest {
     }
 
     @Test
+    fun manualSyllableBreakIsNeverCrossedByDecoding() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(sampleHits(), preset)
+        )
+
+        // Without a break, 你好 is a single exact-match segment.
+        val noBreak = engine.query(
+            "ㄋㄧㄏㄠ".map { InputToken.ExactSymbol(it) },
+            useFullKeyboard = true
+        )
+        assertTrue(
+            noBreak.candidates.any { it.entry.word == "你好" && it.segments.size == 1 }
+        )
+
+        // With a manual break after ㄋㄧ, no candidate may contain a segment
+        // crossing the break: 你好 may only appear as 你+好 two segments,
+        // and the partial-prefix candidate 你 must be offered.
+        val withBreak = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄋ'),
+                InputToken.ExactSymbol('ㄧ'),
+                InputToken.SyllableBreak,
+                InputToken.ExactSymbol('ㄏ'),
+                InputToken.ExactSymbol('ㄠ')
+            ),
+            useFullKeyboard = true
+        )
+        assertFalse(
+            "manual break crossed: ${withBreak.candidates.map { it.entry.word to it.segments.size }}",
+            withBreak.candidates.any { it.entry.word == "你好" && it.segments.size == 1 }
+        )
+        assertTrue(withBreak.candidates.any { it.entry.word == "你" })
+        for (cand in withBreak.candidates) {
+            var pos = 0
+            for (seg in cand.segments) {
+                val segLen = seg.phoneticOnly.length
+                assertFalse(
+                    "segment ${seg.word} crosses manual break at 2",
+                    pos < 2 && pos + segLen > 2
+                )
+                pos += segLen
+            }
+        }
+
+        // ParsedInput-level check: break position is recorded and spans
+        // crossing it are reported, boundary-aligned spans are not.
+        val parsed = ParsedInput.parse(
+            rawTokens = listOf(
+                InputToken.ExactSymbol('ㄋ'),
+                InputToken.ExactSymbol('ㄧ'),
+                InputToken.SyllableBreak,
+                InputToken.ExactSymbol('ㄏ'),
+                InputToken.ExactSymbol('ㄠ')
+            ),
+            layout = preset
+        )
+        assertTrue(parsed.crossesHardBreak(0, 4))
+        assertTrue(parsed.crossesManualBreak(0, 4))
+        assertFalse(parsed.crossesHardBreak(0, 2))
+        assertFalse(parsed.crossesHardBreak(2, 4))
+    }
+
+    @Test
+    fun gridColumnNamesAreStableAndSanitizedPerLayout() {
+        // Each layout gets its own column so switching never rewrites the
+        // shared grid_code column; names must be safe SQL identifiers.
+        val columns = ZhuyinLayoutPreset.entries.map { preset ->
+            SqliteDictStore.gridColumnForLayout(ZhuyinEngineHolder.layoutMetaId(preset))
+        }
+        assertEquals(columns.size, columns.toSet().size)
+        assertTrue(columns.all { it.matches(Regex("grid_code_[a-z0-9_]+")) })
+        assertEquals(
+            "grid_code_htc_11",
+            SqliteDictStore.gridColumnForLayout("HTC_11")
+        )
+        assertEquals(
+            "grid_code_evil__drop_table",
+            SqliteDictStore.gridColumnForLayout("evil; DROP TABLE")
+        )
+    }
+
+    @Test
     fun personalLearningPromotesSelectedCandidate() {
         val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
         val userStore = InMemoryUserFrequencyStore()
