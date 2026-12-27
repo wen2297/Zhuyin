@@ -279,10 +279,21 @@ class ViterbiDecoder(
 
     private fun scoreEntryBase(entry: DictEntry, isFullSpan: Boolean, hasUnigrams: Boolean): Double {
         val charCount = entry.syllables.size
-        val phraseCohesionBonus = (charCount - 1) * MULTI_CHAR_PHRASE_BONUS
+        // Log-smoothed base probability: gently dampen ultra-spiky single-char frequencies so
+        // a single high-frequency character cannot interrupt a valid 2~4 char colloquial phrase.
+        val smoothedLogProb = if (charCount == 1) {
+            entry.logBaseProb * SINGLE_CHAR_PROB_DAMPING
+        } else {
+            entry.logBaseProb
+        }
+        val phraseCohesionBonus = when {
+            charCount <= 1 -> 0.0
+            charCount in 2..4 -> (charCount - 1) * MULTI_CHAR_PHRASE_BONUS + IDEAL_PHRASE_LEN_BONUS
+            else -> (charCount - 1) * MULTI_CHAR_PHRASE_BONUS
+        }
         val unigramBonus = if (hasUnigrams) userUnigramBonus(entry.word, entry.zhuyin) else 0.0
         val fullSpanBonus = if (isFullSpan && charCount >= 2) FULL_SPAN_PHRASE_BONUS else 0.0
-        return entry.logBaseProb + phraseCohesionBonus + unigramBonus + fullSpanBonus - SEGMENT_TRANSITION_PENALTY
+        return smoothedLogProb + phraseCohesionBonus + unigramBonus + fullSpanBonus - SEGMENT_TRANSITION_PENALTY
     }
 
     private fun userUnigramBonus(word: String, zhuyin: String): Double {
@@ -360,12 +371,14 @@ class ViterbiDecoder(
         const val MAX_EDGES_PER_SPAN = 12
         private const val SINGLE_CHAR_LONG_SENTENCE_LIMIT = 6
 
-        private const val MULTI_CHAR_PHRASE_BONUS = 1.8
-        private const val FULL_SPAN_PHRASE_BONUS = 2.0
-        private const val SEGMENT_TRANSITION_PENALTY = 2.2
-        private const val UNIGRAM_BASE_BONUS = 5.5
-        private const val UNIGRAM_SCALE = 3.0
-        private const val BIGRAM_BASE_BONUS = 7.0
-        private const val BIGRAM_SCALE = 4.0
+        private const val SINGLE_CHAR_PROB_DAMPING = 1.06
+        private const val MULTI_CHAR_PHRASE_BONUS = 2.4
+        private const val IDEAL_PHRASE_LEN_BONUS = 0.85
+        private const val FULL_SPAN_PHRASE_BONUS = 2.4
+        private const val SEGMENT_TRANSITION_PENALTY = 2.6
+        private const val UNIGRAM_BASE_BONUS = 5.8
+        private const val UNIGRAM_SCALE = 3.2
+        private const val BIGRAM_BASE_BONUS = 7.6
+        private const val BIGRAM_SCALE = 4.4
     }
 }

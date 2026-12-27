@@ -179,6 +179,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupLayoutPresetSection() {
         val radioGroup = findViewById<RadioGroup>(R.id.radio_group_layout_preset)
         val buttonPresetPairs = listOf(
+            R.id.rb_layout_ultra_low to ZhuyinLayoutPreset.ULTRA_LOW_COLLISION_11,
             R.id.rb_layout_traditional to ZhuyinLayoutPreset.TRADITIONAL_10,
             R.id.rb_layout_htc to ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
             R.id.rb_layout_light to ZhuyinLayoutPreset.IMPROVED_11_LIGHT,

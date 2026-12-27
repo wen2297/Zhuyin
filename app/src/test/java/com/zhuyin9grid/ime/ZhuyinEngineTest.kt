@@ -107,8 +107,54 @@ class ZhuyinEngineTest {
     }
 
     @Test
+    fun ultraLowCollision11LayoutMeetsMaxCollisionBoundAndDecodesColloquialPhrases() {
+        val preset = ZhuyinLayoutPreset.ULTRA_LOW_COLLISION_11
+        val symbols = preset.gridSlots.filterNotNull().flatMap { it.symbols.toList() }
+        assertEquals("ULTRA_LOW_COLLISION_11 must have 37 symbols", 37, symbols.size)
+        assertEquals("ULTRA_LOW_COLLISION_11 must have zero duplicates", ZhuyinLayout.ALL_37_SYMBOLS, symbols.toSet())
+
+        // Verify all canonical Taiwan Mandarin syllables have max same-code collision <= 3
+        val codeBuckets = HashMap<String, MutableList<String>>()
+        for (syllable in ValidSyllables.ALL) {
+            val code = preset.encodeZhuyin(syllable)
+            codeBuckets.getOrPut(code) { mutableListOf() }.add(syllable)
+        }
+        val worstEntry = codeBuckets.maxByOrNull { it.value.size }!!
+        assertTrue(
+            "Expected max syllable collision <= 3 for ULTRA_LOW_COLLISION_11, " +
+                "got ${worstEntry.value.size} for code '${worstEntry.key}' (${worstEntry.value})",
+            worstEntry.value.size <= 3
+        )
+
+        sharedEngine.rebuildForLayout(preset)
+        assertEquals(preset, sharedEngine.currentLayout)
+
+        val targetPhrases = listOf(
+            "你好" to "ㄋㄧˇㄏㄠˇ",
+            "九宮格" to "ㄐㄧㄡˇㄍㄨㄥㄍㄜˊ",
+            "不好意思" to "ㄅㄨˋㄏㄠˇㄧˋㄙ˙",
+            "真的假的" to "ㄓㄣㄉㄜ˙ㄐㄧㄚˇㄉㄜ˙"
+        )
+        for ((word, zhuyin) in targetPhrases) {
+            val code = preset.encodeZhuyin(zhuyin)
+            val res = sharedEngine.queryKeyCodes(code)
+            val matched = res.candidates.firstOrNull { it.entry.word == word }
+            assertNotNull(
+                "[ULTRA_LOW_COLLISION_11] Expected '$word' for '$code', got ${res.candidates.take(8).map { it.entry.word }}",
+                matched
+            )
+            assertEquals(
+                "[ULTRA_LOW_COLLISION_11] Expected '$word' to rank #1 for '$code'",
+                word,
+                res.candidates.first().entry.word
+            )
+        }
+    }
+
+    @Test
     fun mixedLayoutsAndTraditionalLayoutDecodePhrasesAndLongSentencesAccurately() {
         val layoutsToVerify = listOf(
+            ZhuyinLayoutPreset.ULTRA_LOW_COLLISION_11,
             ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
             ZhuyinLayoutPreset.IMPROVED_11_LIGHT,
             ZhuyinLayoutPreset.IMPROVED_11_MEDIUM,

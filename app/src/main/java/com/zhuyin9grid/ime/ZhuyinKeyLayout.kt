@@ -27,6 +27,24 @@ enum class ZhuyinLayoutPreset(
      */
     val gridSlots: List<KeySlotSpec?>
 ) {
+    ULTRA_LOW_COLLISION_11(
+        prefValue = "ultra_low_collision_11",
+        displayName = "極致低撞音 11 組",
+        subtitle = "數學最佳化聲韻混編 · 單音節最大同碼撞音 ≤ 3",
+        gridSlots = listOf(
+            KeySlotSpec('0', "ㄅㄘㄡ"),
+            KeySlotSpec('1', "ㄍㄊㄢ"),
+            KeySlotSpec('2', "ㄓㄐㄛㄜ"),
+            KeySlotSpec('3', "ㄆㄗㄠ"),
+            KeySlotSpec('4', "ㄎㄨㄝ"),
+            KeySlotSpec('5', "ㄔㄌㄞㄦ"),
+            KeySlotSpec('6', "ㄇㄙㄤ"),
+            KeySlotSpec('7', "ㄏㄑㄧㄟ"),
+            KeySlotSpec('8', "ㄕㄒㄩㄚ"),
+            KeySlotSpec('9', "ㄈㄉㄣ"),
+            KeySlotSpec('A', "ㄖㄋㄥ")
+        )
+    ),
     SAMSUNG_10(
         prefValue = "samsung_10",
         displayName = "三星式改良（10 組）",

@@ -334,6 +334,13 @@
                     android:orientation="vertical">
 
                     <com.google.android.material.radiobutton.MaterialRadioButton
+                        android:id="@+id/rb_layout_ultra_low"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:minHeight="44dp"
+                        android:textSize="14sp" />
+
+                    <com.google.android.material.radiobutton.MaterialRadioButton
                         android:id="@+id/rb_layout_traditional"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
