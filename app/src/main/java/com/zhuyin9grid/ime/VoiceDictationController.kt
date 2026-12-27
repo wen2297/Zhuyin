@@ -120,6 +120,9 @@ class VoiceDictationController(
         }
     }
 
+    // RECORD_AUDIO is checked by the IME service before start() is
+    // called; without it the user is routed to the permission request.
+    @android.annotation.SuppressLint("MissingPermission")
     private fun beginListening(sr: SpeechRecognizer) {
         // SpeechRecognizer must be driven from the main thread; the
         // support callback may arrive on the executor thread.
