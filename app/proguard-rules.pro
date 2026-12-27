@@ -11,3 +11,12 @@
 -dontwarn com.google.mlkit.**
 -dontwarn com.google.android.gms.**
 -dontwarn com.google.firebase.**
+# Optional annotation/utility classes referenced by ML Kit / AndroidX
+# libraries but not present at runtime; missing-class warnings for
+# these must not fail the optimized build.
+-dontwarn com.google.common.**
+-dontwarn com.google.errorprone.**
+-dontwarn com.google.j2objc.**
+-dontwarn org.checkerframework.**
+-dontwarn javax.annotation.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**

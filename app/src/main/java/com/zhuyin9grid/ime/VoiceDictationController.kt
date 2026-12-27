@@ -91,10 +91,13 @@ class VoiceDictationController(
                 executor,
                 object : android.speech.RecognitionSupportCallback {
                     override fun onSupportResult(support: android.speech.RecognitionSupport) {
-                        val onDevice = support.supportedOnDeviceLanguages
-                        val downloadable = support.supportedLanguages
+                        // installed = model ready on device; supported =
+                        // on-device model exists but may need downloading.
+                        val installed = support.installedOnDeviceLanguages
+                        val downloadable = support.supportedOnDeviceLanguages +
+                            support.pendingOnDeviceLanguages
                         when {
-                            onDevice.any { it.equals(LANGUAGE_TAG, true) ||
+                            installed.any { it.equals(LANGUAGE_TAG, true) ||
                                 it.startsWith("zh", true) } -> beginListening(sr)
                             downloadable.any { it.equals(LANGUAGE_TAG, true) ||
                                 it.startsWith("zh", true) } -> {

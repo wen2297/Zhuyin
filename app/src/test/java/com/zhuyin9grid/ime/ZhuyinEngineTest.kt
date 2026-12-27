@@ -595,14 +595,14 @@ class ZhuyinEngineTest {
     @Test
     fun orderTolerantNineGridDigitSwapFindsWo() {
         val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
-        // In every layout ㄨ and ㄛ are on different keys, so key order
-        // matters on the 9-grid too (HTC: ㄨ=8, ㄛ=3).
-        for (p in ZhuyinLayoutPreset.entries) {
-            assertTrue(
-                "${p.name}: ㄨ/ㄛ must be different keys for this test premise",
-                p.symbolToKey['ㄨ'] != p.symbolToKey['ㄛ']
-            )
-        }
+        // In the HTC layout ㄨ and ㄛ are on different keys (ㄨ=8, ㄛ=3),
+        // so key order matters on the 9-grid too. (Not true of every
+        // layout: IMPROVED_11_MEDIUM puts them on the same key, where a
+        // digit swap is meaningless.)
+        assertTrue(
+            "${preset.name}: ㄨ/ㄛ must be different keys for this test premise",
+            preset.symbolToKey['ㄨ'] != preset.symbolToKey['ㄛ']
+        )
         val engine = ZhuyinEngine(
             initialLayout = preset,
             dictLookup = FakeDictLookup(woHits(), preset)
