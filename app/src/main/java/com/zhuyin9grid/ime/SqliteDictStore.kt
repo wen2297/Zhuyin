@@ -63,6 +63,21 @@ class SqliteDictStore(context: Context) : DictLookup {
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val rwLock = ReentrantReadWriteLock()
 
+    /**
+     * Serializes layout-column creation and derived-table builds against
+     * each other (both ALTER / insert into entries) without blocking
+     * queries: readers only take [rwLock], which chunked builders release
+     * between chunks so a first-run build never stalls typing.
+     */
+    private val layoutMutex = Any()
+
+    private val derivedBuildRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val derivedCallbacks = ArrayList<() -> Unit>()
+
+    /** Cached once loaded; avoids NeuralModel's synchronized get() per pair. */
+    @Volatile
+    private var cachedNeuralModel: NeuralModel? = null
+
     /** Column currently used by [queryByGridCode]; only changed under the write lock. */
     @Volatile
     private var activeGridColumn: String = BASE_GRID_COLUMN
@@ -98,13 +113,21 @@ class SqliteDictStore(context: Context) : DictLookup {
     val isReady: Boolean
         get() = db != null && db?.isOpen == true
 
-    fun ensureDatabaseReady(): Boolean {
-        rwLock.write {
+    /**
+     * Opens the dictionary DB. With [deferDerivedTables] the one-time
+     * derived-data build (corpus bigrams, initials readings, supplementary
+     * lexicon) is NOT done here: the caller schedules
+     * [ensureDerivedTablesAsync] after the first frame so opening the
+     * keyboard never waits on ~300k bigram inserts. Queries work before
+     * the derived build finishes (bigram/initials simply return empty).
+     */
+    fun ensureDatabaseReady(deferDerivedTables: Boolean = false): Boolean {
+        val opened = rwLock.write {
             val current = db
             if (current != null && current.isOpen) {
-                return true
+                return@write true
             }
-            return try {
+            try {
                 val dbFile = appContext.getDatabasePath(DB_NAME)
                 dbFile.parentFile?.mkdirs()
 
@@ -114,31 +137,30 @@ class SqliteDictStore(context: Context) : DictLookup {
                     prefs.edit().putInt(KEY_DICT_DB_VERSION, DICT_DB_VERSION).apply()
                 }
 
-                val opened = SQLiteDatabase.openDatabase(
+                val openedDb = SQLiteDatabase.openDatabase(
                     dbFile.path,
                     null,
                     SQLiteDatabase.OPEN_READWRITE
                 )
-                runCatching { opened.enableWriteAheadLogging() }
+                runCatching { openedDb.enableWriteAheadLogging() }
                 // Read-mostly dictionary: bigger page cache + mmap so hot
                 // index pages stay resident across keystrokes.
                 runCatching {
-                    opened.execSQL("PRAGMA cache_size = -8000")
-                    opened.execSQL("PRAGMA mmap_size = 268435456")
-                    opened.execSQL("PRAGMA temp_store = MEMORY")
+                    openedDb.execSQL("PRAGMA cache_size = -8000")
+                    openedDb.execSQL("PRAGMA mmap_size = 268435456")
+                    openedDb.execSQL("PRAGMA temp_store = MEMORY")
                 }
-                db = opened
+                db = openedDb
                 // The bundled DB's grid_code column holds one layout's codes
                 // (meta 'layout' at build time; older builds overwrote it on
                 // every switch and recorded the result in the same meta key).
                 // Remember which layout it belongs to so we never overwrite it
                 // again; other layouts get their own columns.
-                baseGridColumnLayout = readMetaLocked(opened, META_GRID_CODE_LAYOUT)
-                    ?: readMetaLocked(opened, META_LAYOUT)?.also { legacy ->
-                        writeMetaLocked(opened, META_GRID_CODE_LAYOUT, legacy)
+                baseGridColumnLayout = readMetaLocked(openedDb, META_GRID_CODE_LAYOUT)
+                    ?: readMetaLocked(openedDb, META_LAYOUT)?.also { legacy ->
+                        writeMetaLocked(openedDb, META_GRID_CODE_LAYOUT, legacy)
                     }
-                cachedTotalCount = readCountLocked(opened)
-                ensureDerivedTablesLocked(opened)
+                cachedTotalCount = readCountLocked(openedDb)
                 lastError = null
                 true
             } catch (t: Throwable) {
@@ -146,6 +168,68 @@ class SqliteDictStore(context: Context) : DictLookup {
                 android.util.Log.e(TAG, "Failed to open $DB_NAME: $lastError", t)
                 false
             }
+        }
+        if (opened && !deferDerivedTables) {
+            ensureDerivedTables()
+        }
+        return opened
+    }
+
+    /** True once derived tables match [DERIVED_VERSION]. */
+    fun isDerivedReady(): Boolean = rwLock.read {
+        val database = db ?: return@read false
+        if (!database.isOpen) return@read false
+        (readMetaLocked(database, META_DERIVED_VERSION)?.toIntOrNull() ?: 0) >= DERIVED_VERSION
+    }
+
+    /**
+     * Runs the derived-table build on a low-priority daemon thread, chunked
+     * so queries interleave between chunks. [onDone] fires on that thread
+     * (also when a build was already running or already complete).
+     */
+    fun ensureDerivedTablesAsync(onDone: (() -> Unit)? = null) {
+        if (onDone != null) {
+            synchronized(derivedCallbacks) { derivedCallbacks.add(onDone) }
+        }
+        if (isDerivedReady()) {
+            drainDerivedCallbacks()
+            return
+        }
+        if (!derivedBuildRunning.compareAndSet(false, true)) return
+        Thread({
+            try {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_BACKGROUND
+                )
+                ensureDerivedTablesLockedChunked()
+            } finally {
+                derivedBuildRunning.set(false)
+                drainDerivedCallbacks()
+            }
+        }, "zhuyin-derived-build").apply { isDaemon = true }.start()
+    }
+
+    private fun drainDerivedCallbacks() {
+        val callbacks = synchronized(derivedCallbacks) {
+            val copy = derivedCallbacks.toList()
+            derivedCallbacks.clear()
+            copy
+        }
+        for (cb in callbacks) runCatching { cb() }
+    }
+
+    /** Synchronous derived build (settings screen / tests). Chunked internally. */
+    fun ensureDerivedTables(): Boolean {
+        if (isDerivedReady()) return true
+        if (!derivedBuildRunning.compareAndSet(false, true)) {
+            // Another thread is building; do not block the caller on it.
+            return false
+        }
+        return try {
+            ensureDerivedTablesLockedChunked()
+        } finally {
+            derivedBuildRunning.set(false)
+            drainDerivedCallbacks()
         }
     }
 
@@ -322,8 +406,41 @@ class SqliteDictStore(context: Context) : DictLookup {
         result
     }
 
-    override fun neuralScore(prevWord: String, nextWord: String): Double =
-        NeuralModel.get(appContext)?.score(prevWord, nextWord) ?: 0.0
+    override fun neuralScore(prevWord: String, nextWord: String): Double {
+        val model = cachedNeuralModel ?: NeuralModel.get(appContext)?.also {
+            cachedNeuralModel = it
+        } ?: return 0.0
+        return model.score(prevWord, nextWord)
+    }
+
+    /**
+     * Triggers the neural model load now (its own background thread) instead
+     * of on the first decode that has a previous word, where the load would
+     * compete with the first keystrokes. Call after the first frame.
+     */
+    fun prewarmNeuralModel() {
+        if (cachedNeuralModel == null) {
+            cachedNeuralModel = NeuralModel.get(appContext)
+        }
+    }
+
+    /**
+     * Warms the SQLite page cache + query LRU for [codes] (first-key codes
+     * and the user's most-used words) so the first real keystrokes do not
+     * pay cold-cache index walks. Chunked with yields; call from a
+     * low-priority background thread after the first frame.
+     */
+    fun prewarmGridCodes(codes: Collection<String>, limit: Int = 40) {
+        var sinceYield = 0
+        for (code in codes) {
+            if (code.isEmpty()) continue
+            queryByGridCode(code, limit)
+            if (++sinceYield >= PREWARM_CHUNK) {
+                sinceYield = 0
+                Thread.sleep(1)
+            }
+        }
+    }
 
     override fun bigramScore(prevWord: String, nextWord: String): Double {
         if (prevWord.isEmpty() || nextWord.isEmpty()) return 0.0
@@ -347,56 +464,155 @@ class SqliteDictStore(context: Context) : DictLookup {
 
     /**
      * One-time derived data, built on device so the bundled DB asset stays
-     * unchanged: corpus bigrams (from assets/bigrams.tsv, derived from the
-     * lexicon itself by scripts/build_bigram.py) and per-entry initials
-     * readings for 首音簡拼. Guarded by meta 'derived_version'.
+     * unchanged: corpus bigrams (from assets/bigrams*.tsv), per-entry
+     * initials readings for 首音簡拼, and the supplementary lexicon.
+     * Guarded by meta 'derived_version'.
+     *
+     * Chunked: the write lock is held only per chunk (asset parsing and
+     * initials computation happen outside it), with a yield between chunks,
+     * so typing queries interleave instead of blocking behind the whole
+     * ~300k-row bigram insert on first run / version bump. A crash mid-build
+     * leaves the version unbumped and the next run redoes it idempotently
+     * (bigrams are deleted first, initials only fill NULL rows,
+     * supplementary inserts skip existing rows). Caller must hold
+     * [derivedBuildRunning]; [layoutMutex] serializes against layout-column
+     * creation.
      */
-    private fun ensureDerivedTablesLocked(database: SQLiteDatabase) {
-        val version = readMetaLocked(database, META_DERIVED_VERSION)?.toIntOrNull() ?: 0
-        if (version >= DERIVED_VERSION) return
-        runCatching {
+    private fun ensureDerivedTablesLockedChunked(): Boolean {
+        val database = db ?: return false
+        if (!database.isOpen) return false
+        if (isDerivedReady()) return true
+        val startedNs = System.nanoTime()
+        val ok = synchronized(layoutMutex) {
+            runCatching {
+                buildBigramsChunked(database)
+                ensureInitialsReadingChunked(database)
+                insertSupplementaryLexiconChunked(database)
+                rwLock.write {
+                    writeMetaLocked(database, META_DERIVED_VERSION, DERIVED_VERSION.toString())
+                }
+                synchronized(gridQueryCache) { gridQueryCache.clear() }
+                synchronized(bigramCache) { bigramCache.clear() }
+                true
+            }.onFailure {
+                android.util.Log.e(TAG, "Derived tables build failed: ${it.message}", it)
+            }.getOrDefault(false)
+        }
+        android.util.Log.d(
+            "ZhuyinStartup",
+            "derivedTables ok=$ok ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+        )
+        return ok
+    }
+
+    private fun buildBigramsChunked(database: SQLiteDatabase) {
+        rwLock.write {
             database.execSQL(
                 "CREATE TABLE IF NOT EXISTS bigrams (" +
                     "prev_word TEXT NOT NULL, next_word TEXT NOT NULL, score INTEGER NOT NULL, " +
                     "PRIMARY KEY (prev_word, next_word))"
             )
-            database.beginTransaction()
-            try {
-                database.execSQL("DELETE FROM bigrams")
-                database.compileStatement(
-                    "INSERT OR REPLACE INTO bigrams (prev_word, next_word, score) VALUES (?, ?, ?)"
-                ).use { stmt ->
-                    for (asset in BIGRAM_ASSETS) {
-                      appContext.assets.open(asset).bufferedReader().useLines { lines ->
-                        for (line in lines) {
-                            val parts = line.split('\t')
-                            val score = if (parts.size == 3) parts[2].toLongOrNull() else null
-                            if (score != null) {
-                                stmt.clearBindings()
-                                stmt.bindString(1, parts[0])
-                                stmt.bindString(2, parts[1])
-                                stmt.bindLong(3, score)
-                                stmt.executeInsert()
-                            }
+            database.execSQL("DELETE FROM bigrams")
+        }
+        val chunk = ArrayList<Triple<String, String, Long>>(DERIVED_CHUNK_SIZE)
+        fun flushChunk() {
+            if (chunk.isEmpty()) return
+            rwLock.write {
+                database.beginTransaction()
+                try {
+                    database.compileStatement(
+                        "INSERT OR REPLACE INTO bigrams (prev_word, next_word, score) VALUES (?, ?, ?)"
+                    ).use { stmt ->
+                        for ((prev, next, score) in chunk) {
+                            stmt.clearBindings()
+                            stmt.bindString(1, prev)
+                            stmt.bindString(2, next)
+                            stmt.bindLong(3, score)
+                            stmt.executeInsert()
                         }
-                      }
+                    }
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
+                }
+            }
+            chunk.clear()
+            Thread.sleep(1)
+        }
+        for (asset in BIGRAM_ASSETS) {
+            appContext.assets.open(asset).bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    val parts = line.split('\t')
+                    val score = if (parts.size == 3) parts[2].toLongOrNull() else null
+                    if (score != null) {
+                        chunk.add(Triple(parts[0], parts[1], score))
+                        if (chunk.size >= DERIVED_CHUNK_SIZE) flushChunk()
                     }
                 }
-                database.setTransactionSuccessful()
-            } finally {
-                database.endTransaction()
             }
-            if (!columnExistsLocked(database, INITIALS_READING_COLUMN)) {
-                database.execSQL("ALTER TABLE entries ADD COLUMN $INITIALS_READING_COLUMN TEXT")
-                populateInitialsReadingLocked(database)
-            }
-            insertSupplementaryLexiconLocked(database)
-            writeMetaLocked(database, META_DERIVED_VERSION, DERIVED_VERSION.toString())
-        }.onFailure {
-            android.util.Log.e(TAG, "Derived tables build failed: ${it.message}", it)
         }
+        flushChunk()
     }
 
+    private fun ensureInitialsReadingChunked(database: SQLiteDatabase) {
+        val exists = rwLock.read { columnExistsLocked(database, INITIALS_READING_COLUMN) }
+        if (!exists) {
+            rwLock.write {
+                if (!columnExistsLocked(database, INITIALS_READING_COLUMN)) {
+                    database.execSQL("ALTER TABLE entries ADD COLUMN $INITIALS_READING_COLUMN TEXT")
+                }
+            }
+        }
+        // Fill only NULL rows, paginated by id: resumes a crashed build and
+        // is a no-op scan when already populated.
+        var lastId = 0L
+        while (true) {
+            val batch = rwLock.read {
+                val rows = ArrayList<Triple<Long, String, String>>(DERIVED_CHUNK_SIZE)
+                database.rawQuery(
+                    "SELECT id, word, reading FROM entries " +
+                        "WHERE id > ? AND $INITIALS_READING_COLUMN IS NULL " +
+                        "ORDER BY id LIMIT ?",
+                    arrayOf(lastId.toString(), DERIVED_CHUNK_SIZE.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        rows.add(
+                            Triple(cursor.getLong(0), cursor.getString(1), cursor.getString(2))
+                        )
+                    }
+                }
+                rows
+            }
+            if (batch.isEmpty()) break
+            lastId = batch.last().first
+            val updates = ArrayList<Pair<Long, String>>(batch.size)
+            for ((id, word, reading) in batch) {
+                val initials = initialsOf(word, reading)
+                if (initials.isNotEmpty()) updates.add(id to initials)
+            }
+            if (updates.isNotEmpty()) {
+                rwLock.write {
+                    database.beginTransaction()
+                    try {
+                        database.compileStatement(
+                            "UPDATE entries SET $INITIALS_READING_COLUMN = ? WHERE id = ?"
+                        ).use { stmt ->
+                            for ((id, initials) in updates) {
+                                stmt.clearBindings()
+                                stmt.bindString(1, initials)
+                                stmt.bindLong(2, id)
+                                stmt.executeUpdateDelete()
+                            }
+                        }
+                        database.setTransactionSuccessful()
+                    } finally {
+                        database.endTransaction()
+                    }
+                }
+            }
+            Thread.sleep(1)
+        }
+    }
 
     /**
      * Inserts self-authored supplementary entries (idioms, Taiwan
@@ -406,12 +622,16 @@ class SqliteDictStore(context: Context) : DictLookup {
      * showed boosting existing rows hurts top-1, adding only missing rows
      * helps. All layout code columns that already exist are filled so the
      * new rows are reachable under every layout the user has enabled.
+     * Chunked like the rest of the derived build.
      */
-    private fun insertSupplementaryLexiconLocked(database: SQLiteDatabase) {
-        val columns = HashSet<String>()
-        database.rawQuery("PRAGMA table_info(entries)", null).use { c ->
-            val nameIdx = c.getColumnIndex("name")
-            while (c.moveToNext()) columns.add(c.getString(nameIdx))
+    private fun insertSupplementaryLexiconChunked(database: SQLiteDatabase) {
+        val columns = rwLock.read {
+            val cols = HashSet<String>()
+            database.rawQuery("PRAGMA table_info(entries)", null).use { c ->
+                val nameIdx = c.getColumnIndex("name")
+                while (c.moveToNext()) cols.add(c.getString(nameIdx))
+            }
+            cols
         }
         // Map each existing code column to the preset whose encoding it holds.
         val gridColumns = ArrayList<Pair<String, ZhuyinLayoutPreset>>()
@@ -435,51 +655,63 @@ class SqliteDictStore(context: Context) : DictLookup {
         val placeholders = (listOf("?", "?", "?", "?", "?", "?") +
             extraCols.map { "?" }).joinToString(", ")
 
-        database.beginTransaction()
-        try {
-            database.compileStatement(
-                "INSERT INTO entries ($colSql) VALUES ($placeholders)"
-            ).use { stmt ->
-                appContext.assets.open(SUPPLEMENTARY_ASSET).bufferedReader().useLines { lines ->
-                    for (line in lines) {
-                        if (line.isBlank() || line.startsWith("#")) continue
-                        val parts = line.split('\t')
-                        if (parts.size != 3) continue
-                        val word = parts[0]
-                        val reading = parts[1]
-                        val freq = parts[2].toLongOrNull() ?: continue
-                        val exists = database.rawQuery(
-                            "SELECT 1 FROM entries WHERE word = ? AND reading = ? LIMIT 1",
-                            arrayOf(word, reading)
-                        ).use { it.moveToFirst() }
-                        if (exists) continue
-                        val baseReading = reading.filter { it !in TONE_MARKS }
-                        if (baseReading.isEmpty()) continue
-                        val initials = initialsOf(word, reading)
-                        var idx = 1
-                        stmt.clearBindings()
-                        stmt.bindString(idx++, word)
-                        stmt.bindString(idx++, reading)
-                        stmt.bindString(idx++, baseReading)
-                        stmt.bindString(idx++, basePreset.encodeZhuyin(baseReading))
-                        stmt.bindString(idx++, word.substring(0, 1))
-                        stmt.bindLong(idx++, freq)
-                        for ((_, preset) in gridColumns) {
-                            stmt.bindString(idx++, preset.encodeZhuyin(baseReading))
+        // Parse outside the lock, insert in chunks under it.
+        val parsed = ArrayList<Triple<String, String, Long>>()
+        appContext.assets.open(SUPPLEMENTARY_ASSET).bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (line.isBlank() || line.startsWith("#")) continue
+                val parts = line.split('\t')
+                if (parts.size != 3) continue
+                val freq = parts[2].toLongOrNull() ?: continue
+                parsed.add(Triple(parts[0], parts[1], freq))
+            }
+        }
+
+        var index = 0
+        while (index < parsed.size) {
+            val chunk = parsed.subList(index, minOf(parsed.size, index + SUPPLEMENTARY_CHUNK_SIZE))
+            rwLock.write {
+                database.beginTransaction()
+                try {
+                    database.compileStatement(
+                        "INSERT INTO entries ($colSql) VALUES ($placeholders)"
+                    ).use { stmt ->
+                        for ((word, reading, freq) in chunk) {
+                            val exists = database.rawQuery(
+                                "SELECT 1 FROM entries WHERE word = ? AND reading = ? LIMIT 1",
+                                arrayOf(word, reading)
+                            ).use { it.moveToFirst() }
+                            if (exists) continue
+                            val baseReading = reading.filter { it !in TONE_MARKS }
+                            if (baseReading.isEmpty()) continue
+                            val initials = initialsOf(word, reading)
+                            var idx = 1
+                            stmt.clearBindings()
+                            stmt.bindString(idx++, word)
+                            stmt.bindString(idx++, reading)
+                            stmt.bindString(idx++, baseReading)
+                            stmt.bindString(idx++, basePreset.encodeZhuyin(baseReading))
+                            stmt.bindString(idx++, word.substring(0, 1))
+                            stmt.bindLong(idx++, freq)
+                            for ((_, preset) in gridColumns) {
+                                stmt.bindString(idx++, preset.encodeZhuyin(baseReading))
+                            }
+                            for ((_, preset) in initialsColumns) {
+                                stmt.bindString(idx++, preset.encodeZhuyin(initials))
+                            }
+                            if (INITIALS_READING_COLUMN in columns) {
+                                stmt.bindString(idx, initials)
+                            }
+                            stmt.executeInsert()
                         }
-                        for ((_, preset) in initialsColumns) {
-                            stmt.bindString(idx++, preset.encodeZhuyin(initials))
-                        }
-                        if (INITIALS_READING_COLUMN in columns) {
-                            stmt.bindString(idx, initials)
-                        }
-                        stmt.executeInsert()
                     }
+                    database.setTransactionSuccessful()
+                } finally {
+                    database.endTransaction()
                 }
             }
-            database.setTransactionSuccessful()
-        } finally {
-            database.endTransaction()
+            index += chunk.size
+            Thread.sleep(1)
         }
         synchronized(gridQueryCache) { gridQueryCache.clear() }
     }
@@ -495,67 +727,26 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
     }
 
-    private fun populateInitialsReadingLocked(database: SQLiteDatabase) {
-        val batch = ArrayList<Pair<Long, String>>(REBUILD_BATCH_SIZE)
-        database.beginTransaction()
-        try {
-            database.compileStatement(
-                "UPDATE entries SET $INITIALS_READING_COLUMN = ? WHERE id = ?"
-            ).use { stmt ->
-                fun flushBatch() {
-                    for ((id, initials) in batch) {
-                        stmt.clearBindings()
-                        stmt.bindString(1, initials)
-                        stmt.bindLong(2, id)
-                        stmt.executeUpdateDelete()
-                    }
-                    batch.clear()
-                }
-                database.rawQuery("SELECT id, word, reading FROM entries", null).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val word = cursor.getString(1)
-                        val reading = cursor.getString(2)
-                        val syllables = ZhuyinEngine.splitSyllables(
-                            reading,
-                            word.codePointCount(0, word.length)
-                        ) ?: continue
-                        val initials = buildString(syllables.size) {
-                            for (syl in syllables) {
-                                if (syl.phonetic.isNotEmpty()) append(syl.phonetic[0])
-                            }
-                        }
-                        if (initials.isNotEmpty()) {
-                            batch.add(cursor.getLong(0) to initials)
-                            if (batch.size >= REBUILD_BATCH_SIZE) flushBatch()
-                        }
-                    }
-                }
-                if (batch.isNotEmpty()) flushBatch()
-            }
-            database.setTransactionSuccessful()
-        } finally {
-            database.endTransaction()
-        }
-    }
-
     /**
      * Lazily creates (once) and activates the initials-code column for a
      * layout, mirroring [ensureGridCodeColumnForLayout].
      */
     fun ensureInitialsColumnForLayout(layoutId: String, charToKeyMap: Map<Char, Char>): Boolean {
-        rwLock.write {
-            val database = db ?: return false
-            if (!database.isOpen) return false
-            if (!columnExistsLocked(database, INITIALS_READING_COLUMN)) return false
-            val targetColumn = initialsColumnForLayout(layoutId)
-            if (activeInitialsColumn == targetColumn) return true
-            return try {
-                if (!columnExistsLocked(database, targetColumn)) {
-                    populateCodeColumnLocked(
-                        database, targetColumn, INITIALS_READING_COLUMN, charToKeyMap
-                    )
+        val database = db ?: return false
+        if (!database.isOpen) return false
+        val targetColumn = initialsColumnForLayout(layoutId)
+        if (activeInitialsColumn == targetColumn) return true
+        return synchronized(layoutMutex) {
+            try {
+                val hasInitialsReading = rwLock.read {
+                    columnExistsLocked(database, INITIALS_READING_COLUMN)
                 }
-                activeInitialsColumn = targetColumn
+                if (!hasInitialsReading) return@synchronized false
+                if (activeInitialsColumn == targetColumn) return@synchronized true
+                populateCodeColumnChunked(
+                    database, targetColumn, INITIALS_READING_COLUMN, charToKeyMap
+                )
+                rwLock.write { activeInitialsColumn = targetColumn }
                 true
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "Failed to prepare initials column: ${t.message}", t)
@@ -656,9 +847,8 @@ class SqliteDictStore(context: Context) : DictLookup {
      * `grid_code` column belongs to whichever layout meta recorded at build /
      * last legacy rebuild time and is never overwritten again. Any other
      * layout gets a `grid_code_<layout>` column that is populated from
-     * `base_reading` exactly once (first use of that layout, under the write
-     * lock so concurrent queries block instead of reading half-populated
-     * codes) and indexed. Switching between already-created layouts only
+     * `base_reading` exactly once (first use of that layout, chunked so
+     * queries keep using the old column instead of blocking) and indexed. Switching between already-created layouts only
      * flips [activeGridColumn] — O(1), no UPDATE, no index churn.
      *
      * Trade-off: first use of a new layout still costs one full-table
@@ -668,32 +858,38 @@ class SqliteDictStore(context: Context) : DictLookup {
      * most users never enable; that is a packaging decision left for later.
      */
     fun ensureGridCodeColumnForLayout(layoutId: String, charToKeyMap: Map<Char, Char>): Boolean {
-        rwLock.write {
-            val database = db ?: return false
-            if (!database.isOpen) return false
-
-            val targetColumn = if (layoutId == baseGridColumnLayout) {
-                BASE_GRID_COLUMN
-            } else {
-                gridColumnForLayout(layoutId)
-            }
-            if (activeGridColumn == targetColumn &&
-                readMetaLocked(database, META_LAYOUT) == layoutId
-            ) {
-                return true
-            }
-
-            return try {
-                if (targetColumn != BASE_GRID_COLUMN &&
-                    !columnExistsLocked(database, targetColumn)
+        val database = db ?: return false
+        if (!database.isOpen) return false
+        val targetColumn = if (layoutId == baseGridColumnLayout) {
+            BASE_GRID_COLUMN
+        } else {
+            gridColumnForLayout(layoutId)
+        }
+        if (activeGridColumn == targetColumn &&
+            rwLock.read { readMetaLocked(database, META_LAYOUT) } == layoutId
+        ) {
+            return true
+        }
+        return synchronized(layoutMutex) {
+            try {
+                if (activeGridColumn == targetColumn &&
+                    rwLock.read { readMetaLocked(database, META_LAYOUT) } == layoutId
                 ) {
-                    populateCodeColumnLocked(database, targetColumn, "base_reading", charToKeyMap)
+                    return@synchronized true
                 }
-                writeMetaLocked(database, META_LAYOUT, layoutId)
-                // Flip only after the column is fully populated and indexed,
-                // still under the write lock: readers see old or new, never half.
-                activeGridColumn = targetColumn
-                synchronized(gridQueryCache) { gridQueryCache.clear() }
+                if (targetColumn != BASE_GRID_COLUMN) {
+                    // Chunked populate: queries keep using the old active
+                    // column meanwhile instead of blocking behind a
+                    // full-table UPDATE on first use of a layout.
+                    populateCodeColumnChunked(database, targetColumn, "base_reading", charToKeyMap)
+                }
+                rwLock.write {
+                    writeMetaLocked(database, META_LAYOUT, layoutId)
+                    // Flip only after the column is fully populated and
+                    // indexed: readers see old or new, never half.
+                    activeGridColumn = targetColumn
+                    synchronized(gridQueryCache) { gridQueryCache.clear() }
+                }
                 true
             } catch (t: Throwable) {
                 lastError = "${t.javaClass.simpleName}: ${t.message ?: "索引建立失敗"}"
@@ -703,53 +899,81 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
     }
 
-    /** Caller must hold the write lock. Creates, fills and indexes [column] in one transaction. */
-    private fun populateCodeColumnLocked(
+    /**
+     * Creates (if needed), fills and indexes [column] from [sourceColumn].
+     * Fill is chunked by id pagination over NULL rows only, releasing the
+     * write lock between chunks; the index build itself is one SQLite
+     * operation under the write lock. Caller must hold [layoutMutex].
+     * Resumable: a crashed populate leaves NULLs the next call fills.
+     */
+    private fun populateCodeColumnChunked(
         database: SQLiteDatabase,
         column: String,
         sourceColumn: String,
         charToKeyMap: Map<Char, Char>
     ) {
-        database.execSQL("ALTER TABLE entries ADD COLUMN $column TEXT")
-        val batch = ArrayList<Pair<Long, String>>(REBUILD_BATCH_SIZE)
-        val sb = StringBuilder(24)
-        database.beginTransaction()
-        try {
-            database.compileStatement(
-                "UPDATE entries SET $column = ? WHERE id = ?"
-            ).use { stmt ->
-                fun flushBatch() {
-                    for ((id, code) in batch) {
-                        stmt.clearBindings()
-                        stmt.bindString(1, code)
-                        stmt.bindLong(2, id)
-                        stmt.executeUpdateDelete()
-                    }
-                    batch.clear()
+        val exists = rwLock.read { columnExistsLocked(database, column) }
+        if (!exists) {
+            rwLock.write {
+                if (!columnExistsLocked(database, column)) {
+                    database.execSQL("ALTER TABLE entries ADD COLUMN $column TEXT")
                 }
-                database.rawQuery("SELECT id, $sourceColumn FROM entries", null).use { cursor ->
-                    while (cursor.moveToNext()) {
-                        val id = cursor.getLong(0)
-                        val baseReading = cursor.getString(1) ?: continue
-                        sb.setLength(0)
-                        for (ch in baseReading) {
-                            charToKeyMap[ch]?.let { sb.append(it) }
-                        }
-                        if (sb.isNotEmpty()) {
-                            batch.add(id to sb.toString())
-                            if (batch.size >= REBUILD_BATCH_SIZE) flushBatch()
-                        }
-                    }
-                }
-                if (batch.isNotEmpty()) flushBatch()
             }
-            database.setTransactionSuccessful()
-        } finally {
-            database.endTransaction()
         }
-        database.execSQL(
-            "CREATE INDEX IF NOT EXISTS idx_$column ON entries($column, freq DESC)"
-        )
+        val sb = StringBuilder(24)
+        var lastId = 0L
+        while (true) {
+            val batch = rwLock.read {
+                val rows = ArrayList<Pair<Long, String?>>(DERIVED_CHUNK_SIZE)
+                database.rawQuery(
+                    "SELECT id, $sourceColumn FROM entries " +
+                        "WHERE id > ? AND $column IS NULL ORDER BY id LIMIT ?",
+                    arrayOf(lastId.toString(), DERIVED_CHUNK_SIZE.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        rows.add(cursor.getLong(0) to cursor.getString(1))
+                    }
+                }
+                rows
+            }
+            if (batch.isEmpty()) break
+            lastId = batch.last().first
+            val updates = ArrayList<Pair<Long, String>>(batch.size)
+            for ((id, source) in batch) {
+                if (source == null) continue
+                sb.setLength(0)
+                for (ch in source) {
+                    charToKeyMap[ch]?.let { sb.append(it) }
+                }
+                if (sb.isNotEmpty()) updates.add(id to sb.toString())
+            }
+            if (updates.isNotEmpty()) {
+                rwLock.write {
+                    database.beginTransaction()
+                    try {
+                        database.compileStatement(
+                            "UPDATE entries SET $column = ? WHERE id = ?"
+                        ).use { stmt ->
+                            for ((id, code) in updates) {
+                                stmt.clearBindings()
+                                stmt.bindString(1, code)
+                                stmt.bindLong(2, id)
+                                stmt.executeUpdateDelete()
+                            }
+                        }
+                        database.setTransactionSuccessful()
+                    } finally {
+                        database.endTransaction()
+                    }
+                }
+            }
+            Thread.sleep(1)
+        }
+        rwLock.write {
+            database.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_$column ON entries($column, freq DESC)"
+            )
+        }
     }
 
     override fun close() {
@@ -764,7 +988,9 @@ class SqliteDictStore(context: Context) : DictLookup {
         const val DB_NAME = "zhuyin_dict.db"
         const val DICT_DB_VERSION = 1
         private const val COPY_BUFFER_BYTES = 8192
-        private const val REBUILD_BATCH_SIZE = 1000
+        private const val DERIVED_CHUNK_SIZE = 4000
+        private const val SUPPLEMENTARY_CHUNK_SIZE = 400
+        private const val PREWARM_CHUNK = 8
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val KEY_DICT_DB_VERSION = "dict_db_version"
         private const val BASE_GRID_COLUMN = "grid_code"

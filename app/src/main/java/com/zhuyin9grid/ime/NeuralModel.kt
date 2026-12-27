@@ -7,10 +7,12 @@ import java.util.concurrent.Executors
 /**
  * On-device neural reranking model: a small embedding language model
  * (context embedding x candidate embedding dot product, dim 48,
- * int8-quantized, ~1.5 MB) trained offline on legally distributable data
- * (Tatoeba Chinese sentences CC BY 2.0 FR + libchewing-data chewing_v4
- * corpus bigram statistics CC BY 4.0; see NOTICE.md and
- * scripts/train_neural_model.py).
+ * vocab 32,658, int8-quantized, ~4.3 MB of assets) trained offline on
+ * legally distributable data (Tatoeba Chinese sentences CC BY 2.0 FR +
+ * libchewing-data chewing_v4 corpus bigram statistics CC BY 4.0; see
+ * NOTICE.md and scripts/train_neural_model.py). Vocab was doubled from
+ * the previous 16,013; dim 96 was measured worse than dim 48 at this
+ * data scale (see eval/README.md), so dim stayed 48.
  *
  * This is deliberately NOT a Transformer: a full Transformer LM that beats
  * the corpus bigram would need far more training data/compute than is
@@ -20,8 +22,11 @@ import java.util.concurrent.Executors
  * candidate: one 48-dim dot product, no network, no cloud, personal data
  * never leaves the phone.
  *
- * Eval (eval/sentences.txt, 481 sentences): corpus bigram only 57.8%
- * top-1, + neural score x0.2 -> 62.0% (int8 quantization unchanged).
+ * Eval (scripts/eval_decoder.py, neural weight 0.2): held-out
+ * eval/sentences_v2.txt (3,000 Tatoeba sentences excluded from training)
+ * bigram only 22.6% top-1 -> + neural 30.8%; regression
+ * eval/sentences.txt (481) bigram only 57.6% -> + neural 63.0%.
+ * The two sets are not comparable to each other; see eval/README.md.
  */
 class NeuralModel private constructor(
     private val vocabIndex: Map<String, Int>,
@@ -45,13 +50,11 @@ class NeuralModel private constructor(
 
     companion object {
         private const val VOCAB_ASSET = "model_vocab.tsv"
-        private val EMB_ASSETS = listOf(
-            "model_emb_1.b64", "model_emb_2.b64", "model_emb_3.b64"
-        )
+        private val EMB_ASSETS = listOf("model_emb_1.b64", "model_emb_2.b64", "model_emb_3.b64", "model_emb_4.b64", "model_emb_5.b64")
         // Keep in sync with scripts/train_neural_model.py output meta.
         private const val DIM = 48
-        private const val CONTEXT_SCALE = 0.028414243788231076f
-        private const val CANDIDATE_SCALE = 0.03826134599099948f
+        private const val CONTEXT_SCALE = 0.023972438076349693f
+        private const val CANDIDATE_SCALE = 0.024446365401500792f
 
         /** Test-only constructor with in-memory quantized embeddings. */
         internal fun createForTest(

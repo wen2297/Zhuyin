@@ -19,6 +19,14 @@ data class BigramRecord(
     val lastUsedMs: Long = 0L
 )
 
+data class TrigramRecord(
+    val prev2: String,
+    val prev: String,
+    val next: String,
+    val count: Int,
+    val lastUsedMs: Long = 0L
+)
+
 data class CustomPhraseItem(
     val code: String,
     val phrase: String
@@ -27,7 +35,8 @@ data class CustomPhraseItem(
 data class LexiconImportSummary(
     val addedOrUpdatedUnigrams: Int,
     val addedOrUpdatedBigrams: Int,
-    val addedCustomPhrases: Int
+    val addedCustomPhrases: Int,
+    val addedOrUpdatedTrigrams: Int = 0
 )
 
 /**
@@ -41,22 +50,85 @@ data class LexiconImportSummary(
 class UserDictionaryStore(
     private val storageFile: File,
     private val legacyPrefs: SharedPreferences? = null,
-    private val onExternalMutation: (() -> Unit)? = null
+    private val onExternalMutation: (() -> Unit)? = null,
+    loadSynchronously: Boolean = true
 ) : UserFrequencyStore {
 
-    constructor(context: Context, onExternalMutation: (() -> Unit)? = null) : this(
+    constructor(
+        context: Context,
+        onExternalMutation: (() -> Unit)? = null,
+        loadSynchronously: Boolean = true
+    ) : this(
         storageFile = File(context.applicationContext.filesDir, FILE_NAME),
         legacyPrefs = context.applicationContext.getSharedPreferences(LEGACY_USER_FREQ_PREFS, Context.MODE_PRIVATE),
-        onExternalMutation = onExternalMutation
+        onExternalMutation = onExternalMutation,
+        loadSynchronously = loadSynchronously
     )
 
     private val lock = Any()
     private val unigrams = LinkedHashMap<String, LearnedWordItem>()
     private val bigrams = LinkedHashMap<String, BigramRecord>()
+    private val trigrams = LinkedHashMap<String, TrigramRecord>()
     private val customPhrases = LinkedHashMap<String, CustomPhraseItem>()
 
+    // prev -> bigram keys, so getBigramsAfter (called on every commit) is
+    // O(matches) instead of scanning + sorting every personal bigram on the
+    // caller's thread. Maintained incrementally; rebuilt on reload/import.
+    private val bigramKeysByPrev = HashMap<String, MutableSet<String>>()
+    private val trigramKeysByPair = HashMap<String, MutableSet<String>>()
+
+    // Raw (undecayed) totals for share-of-context adaptive weighting:
+    // a follow-up the user picks almost every time after a word should
+    // outrank one picked the same number of times among many alternatives.
+    private val bigramTotalsByPrev = HashMap<String, Int>()
+    private val trigramTotalsByPair = HashMap<String, Int>()
+
+    // layoutOrdinal|code -> encoded key sequence; custom phrases are matched
+    // on every query, re-encoding each phrase each time was pure waste.
+    private val encodedCustomCodeCache = HashMap<String, String>()
+
+    /**
+     * False while the initial disk load runs on a background thread.
+     * Saves are suppressed until it completes so a partial in-memory state
+     * can never overwrite the on-disk lexicon; mutations made meanwhile
+     * merge with the loaded data (max-count semantics, as in import).
+     */
+    @Volatile
+    private var initialLoadDone: Boolean = false
+    private var dirtyDuringInitialLoad: Boolean = false
+
     init {
-        reloadFromDisk()
+        if (loadSynchronously) {
+            reloadFromDisk()
+        } else {
+            // The IME service constructs this on the main thread in
+            // onCreate; parsing the personal JSON there was a startup
+            // hitch that grows with the lexicon.
+            Thread({
+                runCatching {
+                    synchronized(lock) {
+                        if (initialLoadDone) return@synchronized
+                        if (storageFile.isFile) {
+                            val raw = storageFile.readText(StandardCharsets.UTF_8)
+                            parseJsonIntoMapsLocked(raw, merge = true)
+                        } else if (legacyPrefs != null) {
+                            migrateLegacyPrefsLocked(legacyPrefs)
+                        }
+                        rebuildNgramIndexesLocked()
+                        initialLoadDone = true
+                        if (dirtyDuringInitialLoad) {
+                            dirtyDuringInitialLoad = false
+                            saveLocked()
+                        }
+                    }
+                }.onFailure {
+                    initialLoadDone = true
+                }
+            }, "user-lexicon-load").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY + 1
+            }.start()
+        }
     }
 
     override val hasUnigrams: Boolean
@@ -65,23 +137,52 @@ class UserDictionaryStore(
     override val hasBigrams: Boolean
         get() = synchronized(lock) { bigrams.isNotEmpty() }
 
+    override val hasTrigrams: Boolean
+        get() = synchronized(lock) { trigrams.isNotEmpty() }
+
     override fun getUnigramCount(word: String, zhuyin: String): Int = synchronized(lock) {
         val item = unigrams[unigramKey(word, zhuyin)] ?: return@synchronized 0
         effectiveCount(item.count, item.lastUsedMs)
     }
 
-    override fun incrementUnigramCount(word: String, zhuyin: String): Int {
-        val next = synchronized(lock) {
+    override fun incrementUnigramCount(word: String, zhuyin: String): Int =
+        incrementUnigramCount(word, zhuyin, weight = 1)
+
+    override fun incrementUnigramCount(word: String, zhuyin: String, weight: Int): Int {
+        val w = weight.coerceIn(1, MAX_LEARNING_WEIGHT)
+        return synchronized(lock) {
             val k = unigramKey(word, zhuyin)
             val existing = unigrams[k]
             val updated = (if (existing != null) {
                 effectiveCount(existing.count, existing.lastUsedMs)
-            } else 0) + 1
+            } else 0) + w
             unigrams[k] = LearnedWordItem(word, zhuyin, updated, System.currentTimeMillis())
             saveLocked()
             updated
         }
-        return next
+    }
+
+    /**
+     * Log-count plus a short-lived recency term: a word just used in this
+     * conversation is likely to recur (topic continuity), so it gets a
+     * temporary extra boost that fades within a day on top of the 30-day
+     * half-life decay already applied to the count itself.
+     */
+    override fun personalUnigramScore(word: String, zhuyin: String): Double = synchronized(lock) {
+        val item = unigrams[unigramKey(word, zhuyin)] ?: return@synchronized 0.0
+        val eff = effectiveCount(item.count, item.lastUsedMs)
+        if (eff <= 0) return@synchronized 0.0
+        var score = kotlin.math.ln(1.0 + eff)
+        if (item.lastUsedMs > 0L) {
+            val ageMs = System.currentTimeMillis() - item.lastUsedMs
+            score += when {
+                ageMs in 0 until RECENCY_10_MIN_MS -> 0.35
+                ageMs in 0 until RECENCY_1_HOUR_MS -> 0.18
+                ageMs in 0 until RECENCY_1_DAY_MS -> 0.07
+                else -> 0.0
+            }
+        }
+        score
     }
 
     override fun getBigramCount(prevWord: String, nextWord: String): Int = synchronized(lock) {
@@ -89,34 +190,123 @@ class UserDictionaryStore(
         effectiveCount(item.count, item.lastUsedMs)
     }
 
-    override fun incrementBigramCount(prevWord: String, nextWord: String): Int {
-        val next = synchronized(lock) {
+    override fun incrementBigramCount(prevWord: String, nextWord: String): Int =
+        incrementBigramCount(prevWord, nextWord, weight = 1)
+
+    override fun incrementBigramCount(prevWord: String, nextWord: String, weight: Int): Int {
+        val w = weight.coerceIn(1, MAX_LEARNING_WEIGHT)
+        return synchronized(lock) {
             val k = bigramKey(prevWord, nextWord)
             val existing = bigrams[k]
             val updated = (if (existing != null) {
                 effectiveCount(existing.count, existing.lastUsedMs)
-            } else 0) + 1
+            } else 0) + w
             bigrams[k] = BigramRecord(prevWord, nextWord, updated, System.currentTimeMillis())
+            if (existing == null) {
+                bigramKeysByPrev.getOrPut(prevWord) { HashSet() }.add(k)
+            }
+            bigramTotalsByPrev[prevWord] = (bigramTotalsByPrev[prevWord] ?: 0) + w
             saveLocked()
             updated
         }
-        return next
+    }
+
+    /**
+     * Adaptive personal bigram weight: log-count scaled by how dominant
+     * this follow-up is among everything the user has typed after
+     * [prevWord] (share in 0..1, Laplace-smoothed). Multiplier ranges
+     * 0.85 (one of many alternatives) to ~1.55 (near-deterministic habit),
+     * so consistent personal collocations strengthen with use while
+     * diffuse ones stay close to the old fixed-weight behaviour.
+     */
+    override fun personalBigramScore(prevWord: String, nextWord: String): Double = synchronized(lock) {
+        val item = bigrams[bigramKey(prevWord, nextWord)] ?: return@synchronized 0.0
+        val eff = effectiveCount(item.count, item.lastUsedMs)
+        if (eff <= 0) return@synchronized 0.0
+        val total = bigramTotalsByPrev[prevWord] ?: eff
+        val share = eff.toDouble() / (total + 2.0)
+        kotlin.math.ln(1.0 + eff) * (0.85 + 0.7 * share)
     }
 
     override fun getBigramsAfter(prevWord: String, limit: Int): List<Pair<String, Int>> = synchronized(lock) {
-        if (bigrams.isEmpty() || prevWord.isEmpty()) return emptyList()
-        bigrams.values
-            .filter { it.prev == prevWord }
+        if (prevWord.isEmpty()) return emptyList()
+        val keys = bigramKeysByPrev[prevWord] ?: return emptyList()
+        keys.mapNotNull { bigrams[it] }
             .sortedByDescending { it.count }
             .take(limit)
             .map { it.next to it.count }
     }
 
+    override fun getTrigramCount(prev2Word: String, prevWord: String, nextWord: String): Int =
+        synchronized(lock) {
+            val item = trigrams[trigramKey(prev2Word, prevWord, nextWord)]
+                ?: return@synchronized 0
+            effectiveCount(item.count, item.lastUsedMs)
+        }
+
+    override fun incrementTrigramCount(
+        prev2Word: String,
+        prevWord: String,
+        nextWord: String,
+        weight: Int
+    ): Int {
+        if (prev2Word.isEmpty() || prevWord.isEmpty() || nextWord.isEmpty()) return 0
+        val w = weight.coerceIn(1, MAX_LEARNING_WEIGHT)
+        return synchronized(lock) {
+            val k = trigramKey(prev2Word, prevWord, nextWord)
+            val existing = trigrams[k]
+            val updated = (if (existing != null) {
+                effectiveCount(existing.count, existing.lastUsedMs)
+            } else 0) + w
+            trigrams[k] = TrigramRecord(
+                prev2Word, prevWord, nextWord, updated, System.currentTimeMillis()
+            )
+            val pairKey = trigramPairKey(prev2Word, prevWord)
+            if (existing == null) {
+                trigramKeysByPair.getOrPut(pairKey) { HashSet() }.add(k)
+            }
+            trigramTotalsByPair[pairKey] = (trigramTotalsByPair[pairKey] ?: 0) + w
+            saveLocked()
+            updated
+        }
+    }
+
+    /** Same share-adaptive scaling as [personalBigramScore], per word pair. */
+    override fun personalTrigramScore(prev2Word: String, prevWord: String, nextWord: String): Double =
+        synchronized(lock) {
+            val item = trigrams[trigramKey(prev2Word, prevWord, nextWord)]
+                ?: return@synchronized 0.0
+            val eff = effectiveCount(item.count, item.lastUsedMs)
+            if (eff <= 0) return@synchronized 0.0
+            val total = trigramTotalsByPair[trigramPairKey(prev2Word, prevWord)] ?: eff
+            val share = eff.toDouble() / (total + 2.0)
+            kotlin.math.ln(1.0 + eff) * (0.9 + 0.6 * share)
+        }
+
+    override fun getTrigramsAfter(
+        prev2Word: String,
+        prevWord: String,
+        limit: Int
+    ): List<Pair<String, Int>> = synchronized(lock) {
+        if (prev2Word.isEmpty() || prevWord.isEmpty()) return emptyList()
+        val keys = trigramKeysByPair[trigramPairKey(prev2Word, prevWord)]
+            ?: return emptyList()
+        keys.mapNotNull { trigrams[it] }
+            .sortedByDescending { it.count }
+            .take(limit)
+            .map { it.next to it.count }
+    }
+
+    fun totalTrigramCount(): Int = synchronized(lock) { trigrams.size }
+
     fun reloadFromDisk() {
         synchronized(lock) {
+            initialLoadDone = true
             unigrams.clear()
             bigrams.clear()
+            trigrams.clear()
             customPhrases.clear()
+            encodedCustomCodeCache.clear()
 
             if (storageFile.isFile) {
                 runCatching {
@@ -126,7 +316,25 @@ class UserDictionaryStore(
             } else if (legacyPrefs != null) {
                 migrateLegacyPrefsLocked(legacyPrefs)
             }
+            rebuildNgramIndexesLocked()
             Unit
+        }
+    }
+
+    /** Caller must hold [lock]. Rebuilds prev/pair indexes and share totals. */
+    private fun rebuildNgramIndexesLocked() {
+        bigramKeysByPrev.clear()
+        bigramTotalsByPrev.clear()
+        for ((k, rec) in bigrams) {
+            bigramKeysByPrev.getOrPut(rec.prev) { HashSet() }.add(k)
+            bigramTotalsByPrev[rec.prev] = (bigramTotalsByPrev[rec.prev] ?: 0) + rec.count
+        }
+        trigramKeysByPair.clear()
+        trigramTotalsByPair.clear()
+        for ((k, rec) in trigrams) {
+            val pairKey = trigramPairKey(rec.prev2, rec.prev)
+            trigramKeysByPair.getOrPut(pairKey) { HashSet() }.add(k)
+            trigramTotalsByPair[pairKey] = (trigramTotalsByPair[pairKey] ?: 0) + rec.count
         }
     }
 
@@ -169,6 +377,7 @@ class UserDictionaryStore(
                     unigrams[uk] = LearnedWordItem(phrase, code, 5)
                 }
             }
+            encodedCustomCodeCache.clear()
             saveLocked()
             !existed
         }
@@ -180,7 +389,7 @@ class UserDictionaryStore(
         val removed = synchronized(lock) {
             val res = unigrams.remove(unigramKey(word, zhuyin)) != null
             if (res) {
-                // Also prune bigrams referencing a word that has no remaining learned entries
+                // Also prune n-grams referencing a word that has no remaining learned entries
                 val wordStillExists = unigrams.values.any { it.word == word }
                 if (!wordStillExists) {
                     val iter = bigrams.entries.iterator()
@@ -190,6 +399,14 @@ class UserDictionaryStore(
                             iter.remove()
                         }
                     }
+                    val triIter = trigrams.entries.iterator()
+                    while (triIter.hasNext()) {
+                        val t = triIter.next().value
+                        if (t.prev2 == word || t.prev == word || t.next == word) {
+                            triIter.remove()
+                        }
+                    }
+                    rebuildNgramIndexesLocked()
                 }
                 saveLocked()
             }
@@ -199,12 +416,15 @@ class UserDictionaryStore(
         return removed
     }
 
-    /** Deletes every learned unigram, personal bigram and custom phrase. */
+    /** Deletes every learned unigram, personal n-gram and custom phrase. */
     fun clearAllLearning() {
         synchronized(lock) {
             unigrams.clear()
             bigrams.clear()
+            trigrams.clear()
             customPhrases.clear()
+            encodedCustomCodeCache.clear()
+            rebuildNgramIndexesLocked()
             saveLocked()
         }
         onExternalMutation?.invoke()
@@ -213,7 +433,10 @@ class UserDictionaryStore(
     fun removeCustomPhrase(code: String, phrase: String): Boolean {
         val removed = synchronized(lock) {
             val res = customPhrases.remove(customKey(code, phrase)) != null
-            if (res) saveLocked()
+            if (res) {
+                encodedCustomCodeCache.clear()
+                saveLocked()
+            }
             res
         }
         if (removed) onExternalMutation?.invoke()
@@ -231,10 +454,12 @@ class UserDictionaryStore(
         if (customPhrases.isEmpty() || keyCodeSequence.isEmpty()) return emptyList()
         val matches = ArrayList<CustomPhraseItem>(limit)
         for (item in customPhrases.values) {
-            val encoded = if (item.code.all { ZhuyinLayout.isValidBopomofoChar(it) }) {
-                layout.encodeZhuyin(item.code)
-            } else {
-                item.code
+            val encoded = encodedCustomCodeCache.getOrPut("${layout.ordinal}|${item.code}") {
+                if (item.code.all { ZhuyinLayout.isValidBopomofoChar(it) }) {
+                    layout.encodeZhuyin(item.code)
+                } else {
+                    item.code
+                }
             }
             if (encoded == keyCodeSequence) {
                 matches.add(item)
@@ -246,6 +471,7 @@ class UserDictionaryStore(
 
     /** Writes any debounced save immediately (call on shutdown / in tests). */
     fun flushPendingSave() {
+        if (!initialLoadDone) return
         val json = synchronized(lock) {
             saveScheduled = false
             buildJsonLocked()
@@ -268,6 +494,8 @@ class UserDictionaryStore(
     fun importFromJson(json: String): LexiconImportSummary {
         val summary = synchronized(lock) {
             val res = parseJsonIntoMapsLocked(json, merge = true)
+            rebuildNgramIndexesLocked()
+            encodedCustomCodeCache.clear()
             saveLocked()
             res
         }
@@ -320,7 +548,12 @@ class UserDictionaryStore(
     }
 
     private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
-        Thread(r, "user-lexicon-save").apply { isDaemon = true }
+        // Below-normal priority: a debounced JSON rewrite must never compete
+        // with the keystroke query / first frame for CPU.
+        Thread(r, "user-lexicon-save").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY + 1
+        }
     }
     @Volatile
     private var saveScheduled = false
@@ -331,6 +564,10 @@ class UserDictionaryStore(
      * background thread; in-memory state is always authoritative.
      */
     private fun saveLocked() {
+        if (!initialLoadDone) {
+            dirtyDuringInitialLoad = true
+            return
+        }
         if (saveScheduled) return
         saveScheduled = true
         saveExecutor.execute {
@@ -380,6 +617,22 @@ class UserDictionaryStore(
         }
         sb.append("  ],\n")
 
+        // Schema v2 addition. Same file as unigrams/bigrams, so the existing
+        // backup exclusion (file domain not included in backup rules) covers
+        // trigrams too; older builds simply ignore the unknown array.
+        sb.append("  \"trigrams\": [\n")
+        val triList = trigrams.values.sortedByDescending { it.count }
+        triList.forEachIndexed { i, item ->
+            sb.append("    {\"prev2\": \"").append(escapeJson(item.prev2))
+                .append("\", \"prev\": \"").append(escapeJson(item.prev))
+                .append("\", \"next\": \"").append(escapeJson(item.next))
+                .append("\", \"count\": ").append(item.count)
+                .append(", \"ts\": ").append(item.lastUsedMs).append("}")
+            if (i < triList.lastIndex) sb.append(',')
+            sb.append('\n')
+        }
+        sb.append("  ],\n")
+
         sb.append("  \"customPhrases\": [\n")
         val customList = customPhrases.values.toList()
         customList.forEachIndexed { i, item ->
@@ -398,6 +651,7 @@ class UserDictionaryStore(
         val root = SimpleJsonParser(json).parseObject()
         var uniUpdated = 0
         var biUpdated = 0
+        var triUpdated = 0
         var customAdded = 0
 
         val uniArray = root["unigrams"] as? List<Any?>
@@ -440,6 +694,29 @@ class UserDictionaryStore(
             }
         }
 
+        val triArray = root["trigrams"] as? List<Any?>
+        if (triArray != null) {
+            for (elem in triArray) {
+                val obj = elem as? Map<String, Any?> ?: continue
+                val prev2Word = (obj["prev2"] as? String)?.trim().orEmpty()
+                val prevWord = (obj["prev"] as? String)?.trim().orEmpty()
+                val nextWord = (obj["next"] as? String)?.trim().orEmpty()
+                val count = (obj["count"] as? Number)?.toInt() ?: 0
+                val ts = (obj["ts"] as? Number)?.toLong() ?: 0L
+                if (prev2Word.isEmpty() || prevWord.isEmpty() ||
+                    nextWord.isEmpty() || count <= 0
+                ) continue
+
+                val k = trigramKey(prev2Word, prevWord, nextWord)
+                val prevCount = trigrams[k]?.count ?: 0
+                val mergedCount = if (merge) maxOf(prevCount, count) else count
+                if (mergedCount != prevCount || !trigrams.containsKey(k)) {
+                    trigrams[k] = TrigramRecord(prev2Word, prevWord, nextWord, mergedCount, ts)
+                    triUpdated++
+                }
+            }
+        }
+
         val customArray = root["customPhrases"] as? List<Any?>
         if (customArray != null) {
             for (elem in customArray) {
@@ -456,20 +733,27 @@ class UserDictionaryStore(
             }
         }
 
-        return LexiconImportSummary(uniUpdated, biUpdated, customAdded)
+        return LexiconImportSummary(uniUpdated, biUpdated, customAdded, triUpdated)
     }
 
     private fun unigramKey(word: String, zhuyin: String): String = "$word\u001F$zhuyin"
     private fun bigramKey(prev: String, next: String): String = "$prev\u001F$next"
+    private fun trigramKey(prev2: String, prev: String, next: String): String =
+        "$prev2\u001F$prev\u001F$next"
+    private fun trigramPairKey(prev2: String, prev: String): String = "$prev2\u001F$prev"
     private fun customKey(code: String, phrase: String): String = "$code\u001F$phrase"
 
     companion object {
         const val FILE_NAME = "user_lexicon.json"
         const val DEFAULT_EXPORT_FILENAME = "zhuyin9grid_lexicon_backup.json"
-        private const val SCHEMA_VERSION = 1
+        private const val SCHEMA_VERSION = 2
         private const val LEGACY_USER_FREQ_PREFS = "zhuyin9grid_user_freq"
         private const val DECAY_HALF_LIFE_MS = 30L * 24 * 60 * 60 * 1000
         private const val SAVE_DEBOUNCE_MS = 500L
+        private const val MAX_LEARNING_WEIGHT = 3
+        private const val RECENCY_10_MIN_MS = 10L * 60 * 1000
+        private const val RECENCY_1_HOUR_MS = 60L * 60 * 1000
+        private const val RECENCY_1_DAY_MS = 24L * 60 * 60 * 1000
 
         private fun escapeJson(s: String): String {
             val sb = StringBuilder(s.length + 8)

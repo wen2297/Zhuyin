@@ -148,19 +148,69 @@ data class QueryResult(
 interface UserFrequencyStore {
     val hasUnigrams: Boolean get() = true
     val hasBigrams: Boolean get() = true
+    val hasTrigrams: Boolean get() = false
     fun getUnigramCount(word: String, zhuyin: String): Int
     fun incrementUnigramCount(word: String, zhuyin: String): Int
+
+    /**
+     * Weighted learning: picking a non-top candidate is a stronger signal
+     * than accepting the top one, so the engine passes weight > 1 there.
+     */
+    fun incrementUnigramCount(word: String, zhuyin: String, weight: Int): Int {
+        var next = 0
+        repeat(weight.coerceAtLeast(1)) { next = incrementUnigramCount(word, zhuyin) }
+        return next
+    }
+
     fun getBigramCount(prevWord: String, nextWord: String): Int
     fun incrementBigramCount(prevWord: String, nextWord: String): Int
+
+    fun incrementBigramCount(prevWord: String, nextWord: String, weight: Int): Int {
+        var next = 0
+        repeat(weight.coerceAtLeast(1)) { next = incrementBigramCount(prevWord, nextWord) }
+        return next
+    }
+
     fun getBigramsAfter(prevWord: String, limit: Int = 8): List<Pair<String, Int>> = emptyList()
+
+    fun getTrigramCount(prev2Word: String, prevWord: String, nextWord: String): Int = 0
+
+    fun incrementTrigramCount(
+        prev2Word: String,
+        prevWord: String,
+        nextWord: String,
+        weight: Int = 1
+    ): Int = 0
+
+    fun getTrigramsAfter(
+        prev2Word: String,
+        prevWord: String,
+        limit: Int = 8
+    ): List<Pair<String, Int>> = emptyList()
+
+    /**
+     * Personal scores in log-count units. Defaults reproduce the original
+     * fixed ln(1+count) behaviour exactly; the persistent store overrides
+     * them with share-adaptive weighting and a recency term.
+     */
+    fun personalUnigramScore(word: String, zhuyin: String): Double =
+        kotlin.math.ln(1.0 + getUnigramCount(word, zhuyin))
+
+    fun personalBigramScore(prevWord: String, nextWord: String): Double =
+        kotlin.math.ln(1.0 + getBigramCount(prevWord, nextWord))
+
+    fun personalTrigramScore(prev2Word: String, prevWord: String, nextWord: String): Double =
+        kotlin.math.ln(1.0 + getTrigramCount(prev2Word, prevWord, nextWord))
 }
 
 class InMemoryUserFrequencyStore : UserFrequencyStore {
     private val unigrams = HashMap<String, Int>()
     private val bigrams = HashMap<String, Int>()
+    private val trigrams = HashMap<String, Int>()
 
     override val hasUnigrams: Boolean get() = unigrams.isNotEmpty()
     override val hasBigrams: Boolean get() = bigrams.isNotEmpty()
+    override val hasTrigrams: Boolean get() = trigrams.isNotEmpty()
 
     override fun getUnigramCount(word: String, zhuyin: String): Int =
         if (unigrams.isEmpty()) 0 else (unigrams["$word|$zhuyin"] ?: 0)
@@ -186,6 +236,37 @@ class InMemoryUserFrequencyStore : UserFrequencyStore {
         if (bigrams.isEmpty() || prevWord.isEmpty()) return emptyList()
         val prefix = "$prevWord>"
         return bigrams.entries
+            .filter { it.key.startsWith(prefix) }
+            .sortedByDescending { it.value }
+            .take(limit)
+            .map { it.key.substring(prefix.length) to it.value }
+    }
+
+    override fun getTrigramCount(prev2Word: String, prevWord: String, nextWord: String): Int =
+        if (trigrams.isEmpty()) 0
+        else (trigrams["$prev2Word>$prevWord>$nextWord"] ?: 0)
+
+    override fun incrementTrigramCount(
+        prev2Word: String,
+        prevWord: String,
+        nextWord: String,
+        weight: Int
+    ): Int {
+        if (prev2Word.isEmpty() || prevWord.isEmpty() || nextWord.isEmpty()) return 0
+        val key = "$prev2Word>$prevWord>$nextWord"
+        val next = (trigrams[key] ?: 0) + weight.coerceAtLeast(1)
+        trigrams[key] = next
+        return next
+    }
+
+    override fun getTrigramsAfter(
+        prev2Word: String,
+        prevWord: String,
+        limit: Int
+    ): List<Pair<String, Int>> {
+        if (trigrams.isEmpty() || prev2Word.isEmpty() || prevWord.isEmpty()) return emptyList()
+        val prefix = "$prev2Word>$prevWord>"
+        return trigrams.entries
             .filter { it.key.startsWith(prefix) }
             .sortedByDescending { it.value }
             .take(limit)
@@ -241,22 +322,57 @@ class ZhuyinEngine(
         }
     }
 
-    fun recordCandidateSelection(candidate: Candidate, previousCommittedWord: String? = null) {
+    /**
+     * Records a selection into personal unigram/bigram/trigram counts.
+     * [selectedRank] is the candidate's position in the list the user saw:
+     * overriding the model's top pick (rank >= 1) is a stronger preference
+     * signal and learns at double weight. Callers must only invoke this
+     * when learning is allowed (not password / no-personalized-learning).
+     */
+    fun recordCandidateSelection(
+        candidate: Candidate,
+        previousCommittedWord: String? = null,
+        previousPreviousCommittedWord: String? = null,
+        selectedRank: Int = 0
+    ) {
+        val weight = if (selectedRank >= 1) 2 else 1
+        var prev2 = previousPreviousCommittedWord
         var prev = previousCommittedWord
         for (segment in candidate.segments) {
-            userFreqStore.incrementUnigramCount(segment.word, segment.zhuyin)
+            userFreqStore.incrementUnigramCount(segment.word, segment.zhuyin, weight)
             if (!prev.isNullOrEmpty()) {
-                userFreqStore.incrementBigramCount(prev, segment.word)
+                userFreqStore.incrementBigramCount(prev, segment.word, weight)
+                if (!prev2.isNullOrEmpty()) {
+                    userFreqStore.incrementTrigramCount(prev2, prev, segment.word, weight)
+                }
             }
+            prev2 = prev
             prev = segment.word
         }
         invalidateCache()
     }
 
-    fun getNextWordAssociations(previousWord: String, maxResults: Int = 14): List<String> {
+    fun getNextWordAssociations(
+        previousWord: String,
+        maxResults: Int = 14,
+        previousPreviousWord: String? = null
+    ): List<String> {
         if (previousWord.isEmpty() || !isLoaded) return emptyList()
         val result = ArrayList<String>(maxResults)
         val seen = HashSet<String>(maxResults * 2)
+
+        // Personal trigram context first: what this user actually typed
+        // after this exact word pair beats generic bigram associations.
+        if (!previousPreviousWord.isNullOrEmpty() && userFreqStore.hasTrigrams) {
+            for ((nextWord, _) in userFreqStore.getTrigramsAfter(
+                previousPreviousWord, previousWord, maxResults
+            )) {
+                if (seen.add(nextWord)) {
+                    result.add(nextWord)
+                    if (result.size >= maxResults) return result
+                }
+            }
+        }
 
         if (userFreqStore.hasBigrams) {
             for ((nextWord, _) in userFreqStore.getBigramsAfter(previousWord, maxResults)) {
@@ -309,6 +425,7 @@ class ZhuyinEngine(
         previousCommittedWord: String? = null,
         autoSegment: Boolean = true,
         enableFuzzyCorrection: Boolean = false,
+        previousPreviousCommittedWord: String? = null,
         useFullKeyboard: Boolean = false,
         shouldContinue: () -> Boolean = { true }
     ): QueryResult {
@@ -326,7 +443,8 @@ class ZhuyinEngine(
             previousCommittedWord = previousCommittedWord,
             autoSegment = autoSegment,
             enableFuzzyCorrection = enableFuzzyCorrection,
-            useFullKeyboard = useFullKeyboard
+            useFullKeyboard = useFullKeyboard,
+            previousPreviousCommittedWord = previousPreviousCommittedWord
         )
         synchronized(cacheLock) {
             queryCache[cacheKey]?.let { return it }
@@ -388,7 +506,7 @@ class ZhuyinEngine(
                 consider(
                     entry = entry,
                     tier = MatchTier.EXACT,
-                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 10_000L),
+                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 10_000L, previousPreviousCommittedWord),
                     consumedRawCount = fullRawCount
                 )
             }
@@ -403,6 +521,7 @@ class ZhuyinEngine(
             val sentences = decoder.decodeTopK(
                 parsed = parsed,
                 previousCommittedWord = previousCommittedWord,
+                previousPreviousCommittedWord = previousPreviousCommittedWord,
                 exactMode = isExactMode
             )
             for (decoded in sentences) {
@@ -448,7 +567,7 @@ class ZhuyinEngine(
                     consider(
                         entry = entry,
                         tier = MatchTier.PARTIAL_PREFIX,
-                        score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L),
+                        score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord),
                         consumedRawCount = consumedRaw
                     )
                     added++
@@ -474,7 +593,7 @@ class ZhuyinEngine(
                 consider(
                     entry = entry,
                     tier = MatchTier.INITIALS,
-                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L),
+                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord),
                     consumedRawCount = fullRawCount
                 )
             }
@@ -513,7 +632,8 @@ class ZhuyinEngine(
                 maxResults = maxResults,
                 previousCommittedWord = previousCommittedWord,
                 autoSegment = autoSegment,
-                useFullKeyboard = useFullKeyboard
+                useFullKeyboard = useFullKeyboard,
+                previousPreviousCommittedWord = previousPreviousCommittedWord
             )
             if (fuzzy != null && fuzzy.candidates.isNotEmpty()) {
                 result = fuzzy
@@ -533,7 +653,8 @@ class ZhuyinEngine(
         maxResults: Int,
         previousCommittedWord: String?,
         autoSegment: Boolean,
-        useFullKeyboard: Boolean
+        useFullKeyboard: Boolean,
+        previousPreviousCommittedWord: String? = null
     ): QueryResult? {
         val phoneticPositions = ArrayList<Int>(tokens.size)
         for (i in tokens.indices) {
@@ -579,7 +700,8 @@ class ZhuyinEngine(
                 previousCommittedWord = previousCommittedWord,
                 autoSegment = autoSegment,
                 enableFuzzyCorrection = false,
-                useFullKeyboard = useFullKeyboard
+                useFullKeyboard = useFullKeyboard,
+                previousPreviousCommittedWord = previousPreviousCommittedWord
             )
             for (cand in subResult.candidates) {
                 if (cand.tier != MatchTier.EXACT && cand.tier != MatchTier.VITERBI_SENTENCE) continue
@@ -783,7 +905,8 @@ class ZhuyinEngine(
         previousCommittedWord: String?,
         autoSegment: Boolean,
         enableFuzzyCorrection: Boolean,
-        useFullKeyboard: Boolean
+        useFullKeyboard: Boolean,
+        previousPreviousCommittedWord: String? = null
     ): String {
         val sb = StringBuilder(48)
         sb.append(layout.ordinal).append('|')
@@ -799,6 +922,7 @@ class ZhuyinEngine(
             .append('|').append(lockedReading.orEmpty())
             .append('|').append(maxResults)
             .append('|').append(previousCommittedWord.orEmpty())
+            .append('|').append(previousPreviousCommittedWord.orEmpty())
             .append('|').append(if (autoSegment) '1' else '0')
             .append('|').append(if (enableFuzzyCorrection) '1' else '0')
             .append('|').append(if (useFullKeyboard) '1' else '0')
@@ -808,28 +932,49 @@ class ZhuyinEngine(
     private fun computeUnigramScore(
         entry: DictEntry,
         previousCommittedWord: String?,
-        bonus: Long
+        bonus: Long,
+        previousPreviousCommittedWord: String? = null
     ): Long {
         // Log-scaled: one selection boosts ~55k (visible but not dominating
         // a 700k-frequency word), ten selections ~190k, then saturates.
-        // Counts themselves decay with a 30-day half-life in the store.
-        val unigramBoost = (kotlin.math.ln(
-            1.0 + userFreqStore.getUnigramCount(entry.word, entry.zhuyin)
-        ) * USER_UNIGRAM_WEIGHT).toLong()
-        val bigramBoost = if (!previousCommittedWord.isNullOrEmpty()) {
-            (kotlin.math.ln(
-                1.0 + userFreqStore.getBigramCount(previousCommittedWord, entry.word)
-            ) * USER_BIGRAM_WEIGHT).toLong()
+        // Counts themselves decay with a 30-day half-life in the store, and
+        // the store's personal scores add share-adaptive + recency terms.
+        // The has* guards skip synchronized store lookups (and their key
+        // string allocations) entirely for users with no personal data yet;
+        // this runs for every exact/partial hit on every keystroke.
+        val unigramBoost = if (userFreqStore.hasUnigrams) {
+            (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
+                USER_UNIGRAM_WEIGHT).toLong()
+        } else {
+            0L
+        }
+        val bigramBoost = if (!previousCommittedWord.isNullOrEmpty() &&
+            userFreqStore.hasBigrams
+        ) {
+            (userFreqStore.personalBigramScore(previousCommittedWord, entry.word) *
+                USER_BIGRAM_WEIGHT).toLong()
+        } else {
+            0L
+        }
+        val trigramBoost = if (!previousCommittedWord.isNullOrEmpty() &&
+            !previousPreviousCommittedWord.isNullOrEmpty() &&
+            userFreqStore.hasTrigrams
+        ) {
+            (userFreqStore.personalTrigramScore(
+                previousPreviousCommittedWord, previousCommittedWord, entry.word
+            ) * USER_TRIGRAM_WEIGHT).toLong()
         } else {
             0L
         }
         val phraseBonus = if (entry.syllables.size >= 2) 5_000L else 0L
-        return entry.baseFreq.toLong() + unigramBoost + bigramBoost + phraseBonus + bonus
+        return entry.baseFreq.toLong() + unigramBoost + bigramBoost +
+            trigramBoost + phraseBonus + bonus
     }
 
     companion object {
         private const val USER_UNIGRAM_WEIGHT = 80_000.0
         private const val USER_BIGRAM_WEIGHT = 100_000.0
+        private const val USER_TRIGRAM_WEIGHT = 130_000.0
         private const val QUERY_CACHE_CAPACITY = 128
         private const val SQL_EXACT_QUERY_LIMIT = 120
         private const val MAX_MULTI_SYLLABLE_READINGS = 32

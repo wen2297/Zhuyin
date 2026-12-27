@@ -164,6 +164,7 @@ class ViterbiDecoder(
     fun decodeTopK(
         parsed: ParsedInput,
         previousCommittedWord: String? = null,
+        previousPreviousCommittedWord: String? = null,
         exactMode: Boolean = false,
         beamSize: Int = DEFAULT_BEAM_SIZE,
         maxEdgeLen: Int = MAX_EDGE_LEN
@@ -224,7 +225,7 @@ class ViterbiDecoder(
                     // Log-scaled learning: first selections matter most,
                     // repeated selection saturates instead of dominating.
                     val unigramBoost = if (userFreqStore.hasUnigrams) {
-                        kotlin.math.ln(1.0 + userFreqStore.getUnigramCount(entry.word, entry.zhuyin)) *
+                        userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
                             USER_UNIGRAM_SCORE
                     } else {
                         0.0
@@ -234,12 +235,25 @@ class ViterbiDecoder(
                     val target = dp[end]
                     for (prev in states) {
                         val prevWord = prev.segments.lastOrNull()?.word ?: previousCommittedWord
+                        // Word before prevWord, for personal trigram context:
+                        // inside the decode it is the second-last segment,
+                        // at the boundary it is the committed context.
+                        val prev2Word = when {
+                            prev.segments.size >= 2 -> prev.segments[prev.segments.size - 2].word
+                            prev.segments.size == 1 -> previousCommittedWord
+                            else -> previousPreviousCommittedWord
+                        }
                         var bigramBoost = 0.0
                         if (!prevWord.isNullOrEmpty()) {
                             if (userFreqStore.hasBigrams) {
-                                bigramBoost += kotlin.math.ln(
-                                    1.0 + userFreqStore.getBigramCount(prevWord, entry.word)
+                                bigramBoost += userFreqStore.personalBigramScore(
+                                    prevWord, entry.word
                                 ) * USER_BIGRAM_SCORE
+                            }
+                            if (!prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
+                                bigramBoost += userFreqStore.personalTrigramScore(
+                                    prev2Word, prevWord, entry.word
+                                ) * USER_TRIGRAM_SCORE
                             }
                             val corpusKey = "$prevWord\t${entry.word}"
                             bigramBoost += bigramScoreCache.getOrPut(corpusKey) {
@@ -309,12 +323,15 @@ class ViterbiDecoder(
         private const val MULTI_CHAR_BONUS = 0.0
         private const val USER_UNIGRAM_SCORE = 2.0
         private const val USER_BIGRAM_SCORE = 2.5
+        // Personal trigram: only fires on the user's own repeated word
+        // triples, so it can outweigh the generic bigram terms.
+        private const val USER_TRIGRAM_SCORE = 3.0
         // Corpus bigram weight: eval-neutral at 0.5, harmful at >=2.
         // Tuned on eval/sentences.txt with libchewing chewing_v4 corpus bigrams:
         // bw=1.0 -> 57.6% top-1 (bw=0.5 -> 54.9%, bw=1.5 -> 52.4%).
         private const val CORPUS_BIGRAM_WEIGHT = 1.0
         // On-device neural embedding model (see NeuralModel): eval
         // 57.8% -> 62.0% top-1 at weight 0.2, int8-quantized unchanged.
-        private const val NEURAL_WEIGHT = 0.2
+        private const val NEURAL_WEIGHT = 0.3
     }
 }

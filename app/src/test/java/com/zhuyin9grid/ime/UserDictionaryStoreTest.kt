@@ -28,7 +28,7 @@ class UserDictionaryStoreTest {
         store.addCustomPhrase("ㄅㄅ", "掰掰晚安")
 
         val exportedJson = store.exportToJson()
-        assertTrue(exportedJson.contains("\"version\": 1"))
+        assertTrue(exportedJson.contains("\"version\": 2"))
         assertTrue(exportedJson.contains("你好呀\\\"測試\\\""))
 
         // Reload in a fresh store instance backed by the same file
@@ -162,5 +162,62 @@ class UserDictionaryStoreTest {
         val reloaded = UserDictionaryStore(file)
         assertEquals(3, reloaded.getBigramCount("今天", "採收"))
         assertEquals(listOf("採收" to 3), reloaded.getBigramsAfter("今天"))
+    }
+
+    @Test
+    fun personalTrigramRoundTripsAndClears() {
+        val file = File(tempFolder.newFolder("lexicon_trigram"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+        repeat(3) { store.incrementTrigramCount("今天", "去", "溫室") }
+        store.incrementTrigramCount("今天", "去", "市場")
+        assertEquals(3, store.getTrigramCount("今天", "去", "溫室"))
+        assertEquals(
+            listOf("溫室" to 3, "市場" to 1),
+            store.getTrigramsAfter("今天", "去")
+        )
+        store.flushPendingSave()
+        val reloaded = UserDictionaryStore(file)
+        assertEquals(3, reloaded.getTrigramCount("今天", "去", "溫室"))
+        assertEquals(2, reloaded.totalTrigramCount())
+
+        reloaded.clearAllLearning()
+        assertEquals(0, reloaded.totalTrigramCount())
+        assertEquals(0, reloaded.getTrigramCount("今天", "去", "溫室"))
+    }
+
+    @Test
+    fun adaptiveBigramScoreRewardsDominantFollowUp() {
+        val dir = tempFolder.newFolder("lexicon_adaptive")
+        val store = UserDictionaryStore(File(dir, "adaptive.json"))
+        // Same count (4), different share: 採收 is the only follow-up of
+        // 今天, while 市場 is one of many follow-ups of 明天.
+        repeat(4) { store.incrementBigramCount("今天", "採收") }
+        repeat(4) { store.incrementBigramCount("明天", "市場") }
+        repeat(12) { store.incrementBigramCount("明天", "休息") }
+        val dominant = store.personalBigramScore("今天", "採收")
+        val diffuse = store.personalBigramScore("明天", "市場")
+        assertTrue("dominant=$dominant diffuse=$diffuse", dominant > diffuse)
+        // Unknown pairs score zero.
+        assertEquals(0.0, store.personalBigramScore("今天", "市場"), 0.0)
+    }
+
+    @Test
+    fun weightedIncrementLearnsFasterAndIndexSurvivesReload() {
+        val file = File(tempFolder.newFolder("lexicon_weight"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+        store.incrementUnigramCount("美濃瓜", "ㄇㄟˇㄋㄨㄥˊㄍㄨㄚ", weight = 2)
+        store.incrementBigramCount("嘉玉", "美濃瓜", weight = 2)
+        store.incrementBigramCount("嘉玉", "禮盒")
+        assertEquals(2, store.getUnigramCount("美濃瓜", "ㄇㄟˇㄋㄨㄥˊㄍㄨㄚ"))
+        assertEquals(
+            listOf("美濃瓜" to 2, "禮盒" to 1),
+            store.getBigramsAfter("嘉玉")
+        )
+        store.flushPendingSave()
+        val reloaded = UserDictionaryStore(file)
+        assertEquals(
+            listOf("美濃瓜" to 2, "禮盒" to 1),
+            reloaded.getBigramsAfter("嘉玉")
+        )
     }
 }

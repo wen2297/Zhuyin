@@ -34,7 +34,15 @@ object ZhuyinEngineHolder {
             userStoreInstance?.let { return it }
             val appCtx = context.applicationContext
             val prefs = ImePreferences(appCtx)
-            return prefs.createUserDictionaryStore(notifyChanges = true).also { userStoreInstance = it }
+            // Async initial load: the IME service first touches this on the
+            // main thread in onCreate, and parsing the personal lexicon
+            // JSON there is a startup hitch. Mutations before the load
+            // finishes merge safely and saves are suppressed until then.
+            return UserDictionaryStore(
+                context = appCtx,
+                onExternalMutation = { prefs.bumpLexiconVersion() },
+                loadSynchronously = false
+            ).also { userStoreInstance = it }
         }
     }
 

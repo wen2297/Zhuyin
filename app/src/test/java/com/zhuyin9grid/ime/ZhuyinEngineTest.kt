@@ -366,4 +366,76 @@ class ZhuyinEngineTest {
             deletionResult.candidates.any { it.entry.word == "你好" }
         )
     }
+
+    @Test
+    fun personalTrigramContextPromotesHabitualFollowUp() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val userStore = InMemoryUserFrequencyStore()
+        val engine = ZhuyinEngine(
+            userFreqStore = userStore,
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(sampleHits(), preset)
+        )
+        // Teach: after 今天+去 the user picks 觸控 (same code family as 出/除/處/觸
+        // is not used here; use 巴/八/吧/爸 single-syllable candidates).
+        val baCode = preset.encodeZhuyin("ㄅㄚ")
+        val before = engine.queryKeyCodes(
+            baCode, toneFilter = ZhuyinTone.FIRST, previousCommittedWord = "去"
+        )
+        val target = before.candidates.first { it.entry.word == "八" }
+        repeat(3) {
+            engine.recordCandidateSelection(
+                target,
+                previousCommittedWord = "去",
+                previousPreviousCommittedWord = "今天"
+            )
+        }
+        assertEquals(3, userStore.getTrigramCount("今天", "去", "八"))
+
+        val after = engine.query(
+            tokens = baCode.map { InputToken.Digit(it) },
+            toneFilter = ZhuyinTone.FIRST,
+            previousCommittedWord = "去",
+            previousPreviousCommittedWord = "今天"
+        )
+        assertEquals("八", after.candidates.first().entry.word)
+    }
+
+    @Test
+    fun overridingTopCandidateLearnsAtDoubleWeight() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val userStore = InMemoryUserFrequencyStore()
+        val engine = ZhuyinEngine(
+            userFreqStore = userStore,
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(sampleHits(), preset)
+        )
+        val baCode = preset.encodeZhuyin("ㄅㄚ")
+        val result = engine.queryKeyCodes(baCode, toneFilter = ZhuyinTone.FIRST)
+        val second = result.candidates[1]
+        engine.recordCandidateSelection(second, selectedRank = 1)
+        assertEquals(2, userStore.getUnigramCount(second.entry.word, second.entry.zhuyin))
+
+        val top = result.candidates[0]
+        engine.recordCandidateSelection(top, selectedRank = 0)
+        assertEquals(1, userStore.getUnigramCount(top.entry.word, top.entry.zhuyin))
+    }
+
+    @Test
+    fun trigramAssociationsComeBeforeBigramAssociations() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val userStore = InMemoryUserFrequencyStore()
+        val engine = ZhuyinEngine(
+            userFreqStore = userStore,
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(sampleHits(), preset)
+        )
+        repeat(2) { userStore.incrementBigramCount("去", "市場") }
+        userStore.incrementTrigramCount("今天", "去", "溫室")
+        val associations = engine.getNextWordAssociations(
+            "去", maxResults = 5, previousPreviousWord = "今天"
+        )
+        assertEquals("溫室", associations.first())
+        assertTrue(associations.contains("市場"))
+    }
 }

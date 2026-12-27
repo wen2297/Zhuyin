@@ -71,6 +71,13 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var layoutRebuildJob: Job? = null
     private var queryJob: Job? = null
+    private var associationJob: Job? = null
+
+    // Deferred dictionary load: started after the first frame (or a short
+    // fallback delay) so DB open / derived build / neural load never
+    // compete with inflating and drawing the keyboard.
+    private var dictionaryLoadStarted: Boolean = false
+    private val dictionaryLoadFallback = Runnable { startDictionaryLoad() }
     private var queryGeneration: Long = 0L
     private var isQueryPending: Boolean = false
 
@@ -181,6 +188,28 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var activeLongPressRunnable: Runnable? = null
     private var activePressedKeyView: View? = null
 
+    // Lazy panels: full-zhuyin / symbols / abc are built on first switch to
+    // them, not during onCreateInputView. Theme changes invalidate the
+    // flags; the visible panel rebuilds immediately, hidden ones on next
+    // switch (with the then-current palette/height).
+    private var fullZhuyinPanelBuilt: Boolean = false
+    private var symbolsPanelBuilt: Boolean = false
+    private var builtSymbolPageIndex: Int = -1
+    private var abcPanelBuilt: Boolean = false
+
+    // Diff caches so onWindowShown + onStartInputView (both fire per show)
+    // do not redo identical bind/layout work.
+    private var boundLayoutPreset: ZhuyinLayoutPreset? = null
+    private var boundKeyFontSize: KeyFontSizeMode? = null
+    private var lastAppliedHeightSignature: String? = null
+    private var lastExpandIconExpanded: Boolean? = null
+
+    // Render diff caches: pooled candidate/reading views only touch
+    // text/typeface/visibility when the value actually changed.
+    private val lastCandidateTexts = arrayOfNulls<String>(CANDIDATE_POOL_SIZE)
+    private val lastCandidateBold = BooleanArray(CANDIDATE_POOL_SIZE)
+    private var lastExpandedGridSignature: String? = null
+
     private var activeLayoutPreset: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
     private var activeThemePreset: KeyboardThemePreset = KeyboardThemePreset.DEFAULT
     private var activeKeyFontSize: KeyFontSizeMode = KeyFontSizeMode.DEFAULT
@@ -200,6 +229,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val learningAllowed: Boolean get() = !isPasswordMode && !isNoLearningMode
     private var currentActionId: Int = EditorInfo.IME_ACTION_NONE
     private var lastCommittedWord: String? = null
+    private var secondLastCommittedWord: String? = null
     private var isCandidatesExpanded: Boolean = false
 
     private val inputTokens = mutableListOf<InputToken>()
@@ -225,6 +255,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ImePreferences.KEY_KEY_FONT_SIZE -> {
                     mainHandler.post {
                         activeKeyFontSize = prefs.keyFontSizeMode
+                        boundKeyFontSize = null
                         bindMainGridSlots(activeLayoutPreset)
                         rootView?.requestLayout()
                     }
@@ -269,6 +300,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ImePreferences.KEY_EXTRA_BOTTOM_PADDING_DP,
                 ImePreferences.KEY_HAPTIC_ENABLED -> {
                     mainHandler.post {
+                        lastAppliedHeightSignature = null
                         applyKeyboardHeight()
                         applyBottomInsetPadding()
                         rootView?.requestLayout()
@@ -280,6 +312,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
 
     override fun onCreate() {
+        val startedNs = System.nanoTime()
         super.onCreate()
         prefs = ImePreferences(this)
         activeLayoutPreset = prefs.layoutPreset
@@ -290,13 +323,43 @@ class Zhuyin9GridImeService : InputMethodService() {
         userDictStore = ZhuyinEngineHolder.getUserStore(this)
         engine = ZhuyinEngineHolder.getEngine(this)
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
-        loadDictionaryAsync(activeLayoutPreset)
+        // Do not open the DB yet: onCreateInputView's first frame goes
+        // first, then startDictionaryLoad runs (fallback timer covers the
+        // service-created-but-never-shown case).
+        mainHandler.postDelayed(dictionaryLoadFallback, DICTIONARY_LOAD_FALLBACK_MS)
+        logStartup("onCreate", startedNs)
     }
 
-    private fun loadDictionaryAsync(initialLayout: ZhuyinLayoutPreset) {
+    private fun logStartup(stage: String, startedNs: Long) {
+        android.util.Log.d(
+            "ZhuyinStartup",
+            "$stage ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+        )
+    }
+
+    /** Runs [block] on a background-priority IO thread, restoring priority after. */
+    private suspend fun <T> withBackgroundPriorityIo(block: () -> T): T =
+        withContext(Dispatchers.IO) {
+            val previous = android.os.Process.getThreadPriority(android.os.Process.myTid())
+            android.os.Process.setThreadPriority(
+                android.os.Process.THREAD_PRIORITY_BACKGROUND
+            )
+            try {
+                block()
+            } finally {
+                android.os.Process.setThreadPriority(previous)
+            }
+        }
+
+    private fun startDictionaryLoad() {
+        if (dictionaryLoadStarted) return
+        dictionaryLoadStarted = true
+        mainHandler.removeCallbacks(dictionaryLoadFallback)
+        val initialLayout = activeLayoutPreset
+        val startedNs = System.nanoTime()
         serviceScope.launch {
-            val ready = withContext(Dispatchers.IO) {
-                val ok = dictStore.ensureDatabaseReady()
+            val ready = withBackgroundPriorityIo {
+                val ok = dictStore.ensureDatabaseReady(deferDerivedTables = true)
                 if (ok) {
                     // Always ensure: after a process restart the store's
                     // active column defaults to the bundled grid_code, which
@@ -304,10 +367,13 @@ class Zhuyin9GridImeService : InputMethodService() {
                     // Already-created layout columns make this O(1).
                     val targetMeta = ZhuyinEngineHolder.layoutMetaId(initialLayout)
                     dictStore.ensureGridCodeColumnForLayout(targetMeta, initialLayout.symbolToKey)
+                    // May return false until derived tables exist; retried
+                    // in the derived-build completion below.
                     dictStore.ensureInitialsColumnForLayout(targetMeta, initialLayout.symbolToKey)
                 }
                 ok
             }
+            logStartup("dictionaryReady ready=$ready", startedNs)
             if (ready) {
                 engine.setLayout(initialLayout)
                 prefs.dictLoadedCount = dictStore.totalCount()
@@ -318,6 +384,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 } else if (inputTokens.isNotEmpty()) {
                     scheduleCandidatesRefresh()
                 }
+                scheduleDerivedAndPrewarm(initialLayout)
             } else {
                 prefs.dictLoadedCount = 0
                 prefs.dictLastError = dictStore.lastError ?: "SQLite 初始化失敗"
@@ -328,11 +395,50 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
+    /**
+     * After the DB is usable and the keyboard has drawn: build derived
+     * tables (chunked, low priority), then warm neural model + first-key /
+     * personal-word query caches so first keystrokes are not cold.
+     */
+    private fun scheduleDerivedAndPrewarm(layout: ZhuyinLayoutPreset) {
+        mainHandler.postDelayed({
+            dictStore.ensureDerivedTablesAsync {
+                // Derived completion: initials column may only exist now.
+                serviceScope.launch {
+                    withBackgroundPriorityIo {
+                        val targetMeta = ZhuyinEngineHolder.layoutMetaId(layout)
+                        dictStore.ensureInitialsColumnForLayout(targetMeta, layout.symbolToKey)
+                    }
+                    engine.invalidateCache()
+                    if (inputTokens.isNotEmpty()) {
+                        scheduleCandidatesRefresh()
+                    }
+                }
+            }
+            serviceScope.launch {
+                withBackgroundPriorityIo {
+                    dictStore.prewarmNeuralModel()
+                    val codes = LinkedHashSet<String>()
+                    for (slot in layout.gridSlots) {
+                        slot?.let { codes.add(it.keyCode.toString()) }
+                    }
+                    // Personal top words: their codes are the likeliest
+                    // first queries of the session.
+                    for (item in userDictStore.getTopLearnedWords(20)) {
+                        val code = layout.encodeZhuyin(item.zhuyin)
+                        if (code.isNotEmpty()) codes.add(code)
+                    }
+                    dictStore.prewarmGridCodes(codes, limit = 40)
+                }
+            }
+        }, DERIVED_PREWARM_DELAY_MS)
+    }
+
     private fun rebuildEngineIndexAsync(newPreset: ZhuyinLayoutPreset) {
         layoutRebuildJob?.cancel()
         layoutRebuildJob = serviceScope.launch {
-            withContext(Dispatchers.IO) {
-                val ok = dictStore.ensureDatabaseReady()
+            withBackgroundPriorityIo {
+                val ok = dictStore.ensureDatabaseReady(deferDerivedTables = true)
                 if (ok) {
                     val targetMeta = ZhuyinEngineHolder.layoutMetaId(newPreset)
                     dictStore.ensureGridCodeColumnForLayout(targetMeta, newPreset.symbolToKey)
@@ -348,7 +454,12 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun applyLayoutPresetLive(newPreset: ZhuyinLayoutPreset) {
         if (newPreset == activeLayoutPreset && engine.currentLayout == newPreset) {
-            bindMainGridSlots(newPreset)
+            // onWindowShown and onStartInputView both call this per show;
+            // rebinding identical slots re-attaches touch listeners and
+            // re-sets text for nothing.
+            if (boundLayoutPreset != newPreset || boundKeyFontSize != activeKeyFontSize) {
+                bindMainGridSlots(newPreset)
+            }
             return
         }
         activeLayoutPreset = newPreset
@@ -366,18 +477,73 @@ class Zhuyin9GridImeService : InputMethodService() {
         activePalette = KeyboardThemePalette.resolve(ctx, newPreset)
         configureImeWindow()
         applyThemeToAllViews(ctx)
-        buildFullZhuyinPanel(ctx)
-        buildSymbolsPanel(ctx)
-        buildAbcPanel(ctx)
+        // Hidden panels keep the old palette in their drawables; invalidate
+        // them instead of rebuilding all three now. Only the visible panel
+        // rebuilds immediately, the rest on next switch.
+        fullZhuyinPanelBuilt = false
+        symbolsPanelBuilt = false
+        abcPanelBuilt = false
+        lastExpandIconExpanded = null
+        lastExpandedGridSignature = null
+        ensureVisiblePanelBuilt(ctx)
         emojiGridNeedsRebuild = true
         if (currentMode == KeyboardMode.EMOJI) {
             renderEmojiGrid(ctx)
         }
+        lastAppliedHeightSignature = null
         applyKeyboardHeight()
         updateEnterKeyIcons()
         updateDynamicSideKeys(force = true)
         renderTopBarsAndCandidates()
         rootView?.invalidate()
+    }
+
+    /**
+     * Builds the panel for the current mode if it has not been built yet
+     * (or was invalidated by a theme change). No-op for the 9-grid panel,
+     * which comes from XML, and for emoji, which has its own rebuild flag.
+     */
+    private fun ensureVisiblePanelBuilt(ctx: Context = themedContext ?: this) {
+        when (currentMode) {
+            KeyboardMode.ZHUYIN -> if (prefs.useFullKeyboard) ensureFullZhuyinPanelBuilt(ctx)
+            KeyboardMode.SYMBOLS -> ensureSymbolsPanelBuilt(ctx)
+            KeyboardMode.ABC -> ensureAbcPanelBuilt(ctx)
+            KeyboardMode.EMOJI -> Unit
+        }
+    }
+
+    private fun ensureFullZhuyinPanelBuilt(ctx: Context) {
+        if (fullZhuyinPanelBuilt) return
+        val startedNs = System.nanoTime()
+        buildFullZhuyinPanel(ctx)
+        fullZhuyinPanelBuilt = true
+        lastAppliedHeightSignature = null
+        applyKeyboardHeight()
+        updateEnterKeyIcons()
+        logStartup("buildFullZhuyinPanel(lazy)", startedNs)
+    }
+
+    private fun ensureSymbolsPanelBuilt(ctx: Context) {
+        if (symbolsPanelBuilt && builtSymbolPageIndex == symbolPageIndex) return
+        val startedNs = System.nanoTime()
+        buildSymbolsPanel(ctx)
+        symbolsPanelBuilt = true
+        builtSymbolPageIndex = symbolPageIndex
+        lastAppliedHeightSignature = null
+        applyKeyboardHeight()
+        updateEnterKeyIcons()
+        logStartup("buildSymbolsPanel(lazy)", startedNs)
+    }
+
+    private fun ensureAbcPanelBuilt(ctx: Context) {
+        if (abcPanelBuilt) return
+        val startedNs = System.nanoTime()
+        buildAbcPanel(ctx)
+        abcPanelBuilt = true
+        lastAppliedHeightSignature = null
+        applyKeyboardHeight()
+        updateEnterKeyIcons()
+        logStartup("buildAbcPanel(lazy)", startedNs)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -391,6 +557,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     override fun onCreateInputView(): View {
+        val startedNs = System.nanoTime()
         val ctx = ContextThemeWrapper(this, R.style.Theme_Zhuyin9GridIME)
         themedContext = ctx
         activeLayoutPreset = prefs.layoutPreset
@@ -398,8 +565,23 @@ class Zhuyin9GridImeService : InputMethodService() {
         activeKeyFontSize = prefs.keyFontSizeMode
         activePalette = KeyboardThemePalette.resolve(ctx, activeThemePreset)
 
+        val inflateStartedNs = System.nanoTime()
         val view = LayoutInflater.from(ctx).inflate(R.layout.keyboard_view, null)
         rootView = view
+        logStartup("onCreateInputView.inflate", inflateStartedNs)
+
+        // Fresh view hierarchy: lazy panels start unbuilt, diff caches reset.
+        fullZhuyinPanelBuilt = false
+        symbolsPanelBuilt = false
+        builtSymbolPageIndex = -1
+        abcPanelBuilt = false
+        boundLayoutPreset = null
+        boundKeyFontSize = null
+        lastAppliedHeightSignature = null
+        lastExpandIconExpanded = null
+        lastExpandedGridSignature = null
+        lastCandidateTexts.fill(null)
+        emojiGridNeedsRebuild = true
 
         enterIconButtons.clear()
         bindViews(view)
@@ -409,11 +591,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         setupToolbarControls()
         setupZhuyinControls()
         setupEmojiControls()
+        val themeStartedNs = System.nanoTime()
         applyThemeToAllViews(ctx)
+        logStartup("onCreateInputView.applyTheme", themeStartedNs)
         bindMainGridSlots(activeLayoutPreset)
-        buildFullZhuyinPanel(ctx)
-        buildSymbolsPanel(ctx)
-        buildAbcPanel(ctx)
+        // Only the visible panel is built now; full-zhuyin/symbols/abc
+        // build on first switch (ensureVisiblePanelBuilt via switchMode).
+        ensureVisiblePanelBuilt(ctx)
         applyFiveToneBarVisibility()
         applyKeyboardHeight()
         applyBottomInsetPadding()
@@ -421,11 +605,19 @@ class Zhuyin9GridImeService : InputMethodService() {
         updateDynamicSideKeys(force = true)
         switchMode(currentMode)
         renderTopBarsAndCandidates()
+        logStartup("onCreateInputView.total mode=$currentMode full=${prefs.useFullKeyboard}", startedNs)
+        // Dictionary load starts after this view's first frame is drawn.
+        view.postOnAnimation { startDictionaryLoad() }
         return view
     }
 
-    override fun onWindowShown() {
-        super.onWindowShown()
+    /**
+     * Shared preference sync for onWindowShown/onStartInputView, which both
+     * fire for a single show. Every step is diffed (theme, font, layout
+     * bind, height signature, five-tone visibility, bottom padding), so
+     * the second call is near-no-op instead of redoing the same work.
+     */
+    private fun syncPreferencesLive() {
         val desiredTheme = prefs.themePreset
         val desiredFontSize = prefs.keyFontSizeMode
         if (desiredTheme != activeThemePreset) {
@@ -435,13 +627,24 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         if (desiredFontSize != activeKeyFontSize) {
             activeKeyFontSize = desiredFontSize
+            boundKeyFontSize = null
             bindMainGridSlots(activeLayoutPreset)
         }
         applyLayoutPresetLive(prefs.layoutPreset)
         applyFiveToneBarVisibility()
         applyKeyboardHeight()
         applyBottomInsetPadding()
+    }
+
+    override fun onWindowShown() {
+        val startedNs = System.nanoTime()
+        super.onWindowShown()
+        syncPreferencesLive()
+        // Insets may have changed while hidden; one request per show here.
+        // onStartInputView no longer repeats it (it fires before this on a
+        // fresh show, and insets do not change between fields while shown).
         rootView?.let { ViewCompat.requestApplyInsets(it) }
+        logStartup("onWindowShown", startedNs)
     }
 
     override fun onWindowHidden() {
@@ -516,32 +719,24 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+        val startedNs = System.nanoTime()
         super.onStartInputView(info, restarting)
         resetAllKeyInteractions()
         dismissTranslatePreview()
         isCandidatesExpanded = false
-        lastCommittedWord = null
+        clearCommittedContext()
         lastClearedTokens = emptyList()
 
-        val desiredTheme = prefs.themePreset
-        val desiredFontSize = prefs.keyFontSizeMode
-        if (desiredTheme != activeThemePreset) {
-            applyThemeLive(desiredTheme)
-        } else {
-            configureImeWindow()
-        }
-        if (desiredFontSize != activeKeyFontSize) {
-            activeKeyFontSize = desiredFontSize
-            bindMainGridSlots(activeLayoutPreset)
-        }
-        applyLayoutPresetLive(prefs.layoutPreset)
-        applyFiveToneBarVisibility()
-        applyKeyboardHeight()
-        applyBottomInsetPadding()
+        syncPreferencesLive()
         clearComposingState(updateConnection = false)
         adaptToEditorInfo(info)
         renderTopBarsAndCandidates()
-        rootView?.let { ViewCompat.requestApplyInsets(it) }
+        logStartup("onStartInputView restarting=$restarting", startedNs)
+    }
+
+    private fun clearCommittedContext() {
+        lastCommittedWord = null
+        secondLastCommittedWord = null
     }
 
     private fun adaptToEditorInfo(info: EditorInfo?) {
@@ -552,7 +747,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         isPasswordMode = isPasswordInputType(inputClass, variation)
         isNoLearningMode = ((info?.imeOptions ?: 0) and
             EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
-        if (!learningAllowed) lastCommittedWord = null
+        if (!learningAllowed) clearCommittedContext()
 
         val targetMode = when {
             isPasswordMode -> KeyboardMode.ABC
@@ -562,9 +757,9 @@ class Zhuyin9GridImeService : InputMethodService() {
             else -> KeyboardMode.ZHUYIN
         }
         if (targetMode == KeyboardMode.SYMBOLS) {
+            // Page reset only; switchMode below builds lazily if needed
+            // (ensureSymbolsPanelBuilt rebuilds when the page differs).
             symbolPageIndex = 0
-            themedContext?.let { buildSymbolsPanel(it) }
-            applyKeyboardHeight()
         }
         if (isPasswordMode) {
             shiftState = ShiftState.OFF
@@ -625,6 +820,8 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(dictionaryLoadFallback)
+        associationJob?.cancel()
         if (::userDictStore.isInitialized) userDictStore.flushPendingSave()
         prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
         resetAllKeyInteractions()
@@ -827,7 +1024,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener { v ->
-                    val reading = v.tag as? String ?: return@setOnClickListener
+                    val reading = v.getTag(R.id.container_composing_readings) as? String
+                        ?: return@setOnClickListener
                     lockedReading = if (lockedReading == reading) null else reading
                     scheduleCandidatesRefresh()
                 }
@@ -1191,7 +1389,13 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun applyFiveToneBarVisibility() {
         val show = currentMode == KeyboardMode.ZHUYIN && !prefs.useFullKeyboard && prefs.showFiveToneBar
-        rowFiveTones?.visibility = if (show) View.VISIBLE else View.GONE
+        setVisibilityIfChanged(rowFiveTones, if (show) View.VISIBLE else View.GONE)
+    }
+
+    private fun setVisibilityIfChanged(view: View?, visibility: Int) {
+        if (view != null && view.visibility != visibility) {
+            view.visibility = visibility
+        }
     }
 
     private fun setupZhuyinControls() {
@@ -1216,7 +1420,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.SECOND)
                 } else {
-                    lastCommittedWord = null
+                    clearCommittedContext()
                     currentInputConnection?.commitText("，", 1)
                 }
             }
@@ -1227,7 +1431,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.THIRD)
                 } else {
-                    lastCommittedWord = null
+                    clearCommittedContext()
                     currentInputConnection?.commitText("。", 1)
                 }
             }
@@ -1238,7 +1442,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.FOURTH)
                 } else {
-                    lastCommittedWord = null
+                    clearCommittedContext()
                     currentInputConnection?.commitText("？", 1)
                 }
             }
@@ -1253,7 +1457,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (inputTokens.isNotEmpty() || lastClearedTokens.isNotEmpty()) {
                     onRetypeOrUndoTapped()
                 } else {
-                    lastCommittedWord = null
+                    clearCommittedContext()
                     currentInputConnection?.commitText("、", 1)
                 }
             }
@@ -1265,7 +1469,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.NEUTRAL)
                 } else {
-                    lastCommittedWord = null
+                    clearCommittedContext()
                     currentInputConnection?.commitText("！", 1)
                 }
             }
@@ -1275,9 +1479,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         val openSymbols = View.OnClickListener {
             commitComposingTopIfNeeded()
             symbolPageIndex = 0
-            themedContext?.let { buildSymbolsPanel(it) }
-            applyKeyboardHeight()
-            updateEnterKeyIcons()
+            // switchMode -> ensureSymbolsPanelBuilt: rebuilds only if the
+            // panel is unbuilt or showing the other page (previously this
+            // rebuilt ~45 keys on every 123 tap).
             switchMode(KeyboardMode.SYMBOLS)
         }
         keyMode123Ten?.let { attachCrispDownHaptic(it); it.setOnClickListener(openSymbols) }
@@ -1434,7 +1638,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         }
                         attachCrispDownHaptic(this)
                         setOnClickListener {
-                            lastCommittedWord = null
+                            clearCommittedContext()
                             currentInputConnection?.commitText(item, 1)
                             if (isEmoji) {
                                 prefs.recordRecentEmoji(item)
@@ -1500,6 +1704,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 keySlot9Ten?.let { styleZhuyinKey(it, spec9) }
             }
         }
+        boundLayoutPreset = preset
+        boundKeyFontSize = activeKeyFontSize
     }
 
     /**
@@ -1873,6 +2079,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         btnPage.setOnClickListener {
             symbolPageIndex = if (symbolPageIndex == 0) 1 else 0
             buildSymbolsPanel(ctx)
+            symbolsPanelBuilt = true
+            builtSymbolPageIndex = symbolPageIndex
+            lastAppliedHeightSignature = null
             applyKeyboardHeight()
             updateEnterKeyIcons()
         }
@@ -2169,6 +2378,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         if (currentMode != KeyboardMode.ZHUYIN) {
             switchMode(KeyboardMode.ZHUYIN)
         } else {
+            ensureVisiblePanelBuilt()
             updatePanelVisibilities()
             renderTopBarsAndCandidates()
         }
@@ -2295,6 +2505,13 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun applyKeyboardHeight() {
         val mode = prefs.keyboardHeightMode
+        // Reassigning layoutParams on ~25 rows (each triggers requestLayout)
+        // on every show was pure churn; skip when nothing relevant changed.
+        // Row counts are in the signature so a lazily built panel still gets
+        // sized, and builders invalidate the signature explicitly.
+        val signature = "${mode.ordinal}|${fullZhuyinRows.size}|${symbolRows.size}|${abcRows.size}"
+        if (signature == lastAppliedHeightSignature) return
+        lastAppliedHeightSignature = signature
         val mainRowPx = dp(mode.keyHeightDp)
         val bottomRowPx = dp((mode.keyHeightDp * 0.94f).toInt())
         val gapPx = dp(6)
@@ -2350,6 +2567,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         currentMode = mode
         isCandidatesExpanded = false
         resetAllKeyInteractions()
+        ensureVisiblePanelBuilt()
         applyFiveToneBarVisibility()
         updateEmojiButtonVisual(currentPalette())
         updateKeyboardToggleVisual(currentPalette())
@@ -2363,12 +2581,12 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun updatePanelVisibilities() {
         val showExpanded = isCandidatesExpanded && inputTokens.isNotEmpty() && currentMode == KeyboardMode.ZHUYIN
         val showZhuyin = !showExpanded && currentMode == KeyboardMode.ZHUYIN
-        panelExpandedCandidates?.visibility = if (showExpanded) View.VISIBLE else View.GONE
-        panelZhuyin?.visibility = if (showZhuyin && !prefs.useFullKeyboard) View.VISIBLE else View.GONE
-        panelFullZhuyin?.visibility = if (showZhuyin && prefs.useFullKeyboard) View.VISIBLE else View.GONE
-        panelEmoji?.visibility = if (!showExpanded && currentMode == KeyboardMode.EMOJI) View.VISIBLE else View.GONE
-        panelSymbols?.visibility = if (!showExpanded && currentMode == KeyboardMode.SYMBOLS) View.VISIBLE else View.GONE
-        panelAbc?.visibility = if (!showExpanded && currentMode == KeyboardMode.ABC) View.VISIBLE else View.GONE
+        setVisibilityIfChanged(panelExpandedCandidates, if (showExpanded) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(panelZhuyin, if (showZhuyin && !prefs.useFullKeyboard) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(panelFullZhuyin, if (showZhuyin && prefs.useFullKeyboard) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(panelEmoji, if (!showExpanded && currentMode == KeyboardMode.EMOJI) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(panelSymbols, if (!showExpanded && currentMode == KeyboardMode.SYMBOLS) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(panelAbc, if (!showExpanded && currentMode == KeyboardMode.ABC) View.VISIBLE else View.GONE)
     }
 
     private fun onKeyCodeTapped(keyCode: Char) {
@@ -2494,7 +2712,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             commitComposingTopIfNeeded()
             return
         }
-        lastCommittedWord = null
+        clearCommittedContext()
         lastClearedTokens = emptyList()
         if (nextWordAssociations.isNotEmpty()) {
             nextWordAssociations = emptyList()
@@ -2576,7 +2794,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
             return
         }
-        lastCommittedWord = null
+        clearCommittedContext()
         lastClearedTokens = emptyList()
         if (nextWordAssociations.isNotEmpty()) {
             nextWordAssociations = emptyList()
@@ -2677,6 +2895,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotTokens = inputTokens.toList()
         val snapshotLocked = lockedReading
         val snapshotPrev = if (learningAllowed) lastCommittedWord else null
+        val snapshotPrev2 = if (learningAllowed) secondLastCommittedWord else null
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
@@ -2696,6 +2915,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     autoSegment = snapshotAutoSeg,
                     enableFuzzyCorrection = snapshotFuzzy,
                     useFullKeyboard = snapshotFullKb,
+                    previousPreviousCommittedWord = snapshotPrev2,
                     shouldContinue = { gen == queryGeneration }
                 )
                 mergeCustomPhraseCandidates(base, snapshotTokens)
@@ -2732,6 +2952,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotTokens = inputTokens.toList()
         val snapshotLocked = lockedReading
         val snapshotPrev = if (learningAllowed) lastCommittedWord else null
+        val snapshotPrev2 = if (learningAllowed) secondLastCommittedWord else null
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
@@ -2748,7 +2969,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                     previousCommittedWord = snapshotPrev,
                     autoSegment = snapshotAutoSeg,
                     enableFuzzyCorrection = snapshotFuzzy,
-                    useFullKeyboard = snapshotFullKb
+                    useFullKeyboard = snapshotFullKb,
+                    previousPreviousCommittedWord = snapshotPrev2
                 )
                 mergeCustomPhraseCandidates(base, snapshotTokens)
             }
@@ -2826,19 +3048,30 @@ class Zhuyin9GridImeService : InputMethodService() {
         currentInputConnection?.commitText(candidate.entry.word, 1)
         val committedTail = candidate.segments.lastOrNull()?.word ?: candidate.entry.word
         if (learningAllowed) {
-            engine.recordCandidateSelection(candidate, lastCommittedWord)
+            val selectedRank = lastQueryResult.candidates.indexOf(candidate)
+                .coerceAtLeast(0)
+            engine.recordCandidateSelection(
+                candidate = candidate,
+                previousCommittedWord = lastCommittedWord,
+                previousPreviousCommittedWord = secondLastCommittedWord,
+                selectedRank = selectedRank
+            )
+            // Shift trigram context by the segment chain just committed.
+            val words = candidate.segments.map { it.word }
+            secondLastCommittedWord = when {
+                words.size >= 2 -> words[words.size - 2]
+                else -> lastCommittedWord
+            }
             lastCommittedWord = committedTail
         }
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
         val remaining = ZhuyinEngine.consumeCandidateTokens(inputTokens, candidate)
         if (remaining.isEmpty()) {
-            val associations = if (learningAllowed) {
-                engine.getNextWordAssociations(committedTail, maxResults = CANDIDATE_POOL_SIZE)
-            } else {
-                emptyList()
+            clearComposingState(updateConnection = false)
+            if (learningAllowed) {
+                scheduleNextWordAssociations(committedTail, secondLastCommittedWord)
             }
-            clearComposingState(updateConnection = false, keepAssociations = associations)
         } else {
             nextWordAssociations = emptyList()
             inputTokens.clear()
@@ -2852,16 +3085,48 @@ class Zhuyin9GridImeService : InputMethodService() {
         currentInputConnection?.commitText(word, 1)
         if (learningAllowed) {
             val prev = lastCommittedWord
+            val prev2 = secondLastCommittedWord
             if (!prev.isNullOrEmpty()) {
                 userDictStore.incrementBigramCount(prev, word)
+                if (!prev2.isNullOrEmpty()) {
+                    userDictStore.incrementTrigramCount(prev2, prev, word)
+                }
                 engine.invalidateCache()
             }
+            secondLastCommittedWord = prev
             lastCommittedWord = word
-            nextWordAssociations = engine.getNextWordAssociations(word, maxResults = CANDIDATE_POOL_SIZE)
+            nextWordAssociations = emptyList()
+            renderTopBarsAndCandidates()
+            scheduleNextWordAssociations(word, prev)
         } else {
             nextWordAssociations = emptyList()
+            renderTopBarsAndCandidates()
         }
-        renderTopBarsAndCandidates()
+    }
+
+    /**
+     * Next-word associations used to run SQLite lookups synchronously on
+     * the main thread after every commit — a visible hitch, worse as
+     * personal data grows. Compute off-thread and apply only if the user
+     * is still idle after the same committed word.
+     */
+    private fun scheduleNextWordAssociations(word: String, previousWord: String?) {
+        associationJob?.cancel()
+        associationJob = serviceScope.launch {
+            val associations = withContext(Dispatchers.Default) {
+                engine.getNextWordAssociations(
+                    word,
+                    maxResults = CANDIDATE_POOL_SIZE,
+                    previousPreviousWord = previousWord
+                )
+            }
+            if (inputTokens.isEmpty() && learningAllowed &&
+                lastCommittedWord == word && currentMode == KeyboardMode.ZHUYIN
+            ) {
+                nextWordAssociations = associations
+                renderTopBarsAndCandidates()
+            }
+        }
     }
 
     private fun commitComposingTopIfNeeded(onDone: () -> Unit = {}) {
@@ -2890,6 +3155,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         keepAssociations: List<String> = emptyList()
     ) {
         queryJob?.cancel()
+        associationJob?.cancel()
         queryGeneration++
         isQueryPending = false
         inputTokens.clear()
@@ -2922,21 +3188,29 @@ class Zhuyin9GridImeService : InputMethodService() {
         val showCandidateBar = isComposing || showAssociations
 
         // Minimal 24dp composing preview strip (strictly hidden when idle)
-        barComposingStrip?.visibility = if (isComposing) View.VISIBLE else View.GONE
+        setVisibilityIfChanged(barComposingStrip, if (isComposing) View.VISIBLE else View.GONE)
         if (isComposing) {
             renderComposingPreviewStrip(ctx, palette)
         }
 
         // Single 44dp top bar toggles cleanly between Idle toolbar and Composing / Association bar
-        barTopIdle?.visibility = if (showCandidateBar) View.GONE else View.VISIBLE
-        barTopComposing?.visibility = if (showCandidateBar) View.VISIBLE else View.GONE
+        setVisibilityIfChanged(barTopIdle, if (showCandidateBar) View.GONE else View.VISIBLE)
+        setVisibilityIfChanged(barTopComposing, if (showCandidateBar) View.VISIBLE else View.GONE)
 
-        btnExpandCandidates?.apply {
-            visibility = if (isComposing) View.VISIBLE else View.GONE
-            setImageResource(if (isCandidatesExpanded) R.drawable.ic_expand_less else R.drawable.ic_expand_more)
-            imageTintList = ColorStateList.valueOf(
-                if (isCandidatesExpanded) palette.toolbarActiveTint else palette.toolbarIconTint
-            )
+        btnExpandCandidates?.let { btn ->
+            setVisibilityIfChanged(btn, if (isComposing) View.VISIBLE else View.GONE)
+            // setImageResource re-decodes/re-layouts; only on state change.
+            if (lastExpandIconExpanded != isCandidatesExpanded) {
+                lastExpandIconExpanded = isCandidatesExpanded
+                btn.setImageResource(
+                    if (isCandidatesExpanded) R.drawable.ic_expand_less
+                    else R.drawable.ic_expand_more
+                )
+                btn.imageTintList = ColorStateList.valueOf(
+                    if (isCandidatesExpanded) palette.toolbarActiveTint
+                    else palette.toolbarIconTint
+                )
+            }
         }
 
         updatePanelVisibilities()
@@ -2944,58 +3218,60 @@ class Zhuyin9GridImeService : InputMethodService() {
         if (!showCandidateBar) return
 
         if (showAssociations) {
-            emptyCandidateHintView?.visibility = View.GONE
-            val count = nextWordAssociations.size.coerceAtMost(candidateTextPool.size)
-            for (i in 0 until candidateTextPool.size) {
-                val tv = candidateTextPool[i]
-                if (i < count) {
-                    tv.text = nextWordAssociations[i]
-                    tv.setTypeface(null, Typeface.NORMAL)
-                    tv.visibility = View.VISIBLE
-                    if (i > 0) candidateDividerPool[i - 1].visibility = View.VISIBLE
-                } else {
-                    if (tv.visibility != View.GONE) tv.visibility = View.GONE
-                    if (i > 0 && candidateDividerPool[i - 1].visibility != View.GONE) {
-                        candidateDividerPool[i - 1].visibility = View.GONE
-                    }
-                }
-            }
-            scrollCandidates?.scrollTo(0, 0)
+            setVisibilityIfChanged(emptyCandidateHintView, View.GONE)
+            renderCandidatePool(nextWordAssociations, boldFirst = false)
             return
         }
 
-        // Update pooled candidate views with ZERO allocations
         val candidates = lastQueryResult.candidates
-        val count = candidates.size.coerceAtMost(candidateTextPool.size)
-        emptyCandidateHintView?.visibility = if (count == 0) View.VISIBLE else View.GONE
-
-        for (i in 0 until candidateTextPool.size) {
-            val tv = candidateTextPool[i]
-            if (i < count) {
-                val cand = candidates[i]
-                tv.text = cand.entry.word
-                tv.setTypeface(null, if (i == 0) Typeface.BOLD else Typeface.NORMAL)
-                tv.visibility = View.VISIBLE
-                if (i > 0) {
-                    candidateDividerPool[i - 1].visibility = View.VISIBLE
-                }
-            } else {
-                if (tv.visibility != View.GONE) tv.visibility = View.GONE
-                if (i > 0 && candidateDividerPool[i - 1].visibility != View.GONE) {
-                    candidateDividerPool[i - 1].visibility = View.GONE
-                }
-            }
-        }
-        scrollCandidates?.scrollTo(0, 0)
+        setVisibilityIfChanged(
+            emptyCandidateHintView,
+            if (candidates.isEmpty()) View.VISIBLE else View.GONE
+        )
+        renderCandidatePool(candidates.map { it.entry.word }, boldFirst = true)
 
         if (isCandidatesExpanded) {
             renderExpandedCandidateGrid(ctx, palette)
         }
     }
 
+    /**
+     * Diffed pooled-candidate render: text/typeface/visibility are only
+     * touched when changed. Previously every render (several per keystroke:
+     * side-key update, query result, composing strip) re-set all 22
+     * TextViews, each setText/setTypeface invalidating layout and forcing
+     * re-measure of the candidate row — a per-keystroke frame cost even
+     * when the visible words were identical.
+     */
+    private fun renderCandidatePool(words: List<String>, boldFirst: Boolean) {
+        val count = words.size.coerceAtMost(candidateTextPool.size)
+        for (i in 0 until candidateTextPool.size) {
+            val tv = candidateTextPool[i]
+            if (i < count) {
+                val word = words[i]
+                if (lastCandidateTexts[i] != word) {
+                    lastCandidateTexts[i] = word
+                    tv.text = word
+                }
+                val bold = boldFirst && i == 0
+                if (lastCandidateBold[i] != bold) {
+                    lastCandidateBold[i] = bold
+                    tv.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
+                }
+                setVisibilityIfChanged(tv, View.VISIBLE)
+                if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.VISIBLE)
+            } else {
+                if (lastCandidateTexts[i] != null) lastCandidateTexts[i] = null
+                setVisibilityIfChanged(tv, View.GONE)
+                if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.GONE)
+            }
+        }
+        scrollCandidates?.let { if (it.scrollX != 0) it.scrollTo(0, 0) }
+    }
+
     private fun renderComposingPreviewStrip(ctx: Context, palette: KeyboardThemePalette) {
         val hasFilter = lockedReading != null || trailingToneAnchor() != ZhuyinTone.ANY
-        resetFilterChipView?.visibility = if (hasFilter) View.VISIBLE else View.GONE
+        setVisibilityIfChanged(resetFilterChipView, if (hasFilter) View.VISIBLE else View.GONE)
 
         val readings = lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
         // Dynamically grow pool if needed so NO valid reading is ever truncated
@@ -3016,7 +3292,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener { v ->
-                    val reading = v.tag as? String ?: return@setOnClickListener
+                    val reading = v.getTag(R.id.container_composing_readings) as? String
+                        ?: return@setOnClickListener
                     lockedReading = if (lockedReading == reading) null else reading
                     scheduleCandidatesRefresh()
                 }
@@ -3034,33 +3311,48 @@ class Zhuyin9GridImeService : InputMethodService() {
                 val reading = readings[i]
                 val isLocked = reading == lockedReading
                 val isActive = isLocked || (lockedReading == null && i == 0)
-                chip.tag = reading
-                chip.text = reading
-                chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
-                chip.setTextColor(
-                    when {
-                        isLocked -> palette.keyAccentText
-                        isActive -> palette.keyPrimaryText
-                        else -> palette.keyPrimarySubText
+                // Diffed: unchanged chips skip text/typeface/color and the
+                // locked-chip drawable allocation entirely.
+                val stateTag = "$reading|${if (isLocked) 2 else if (isActive) 1 else 0}|${palette.keyboardBg}"
+                if (chip.tag != stateTag) {
+                    chip.tag = stateTag
+                    chip.setTag(R.id.container_composing_readings, reading)
+                    chip.text = reading
+                    chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+                    chip.setTextColor(
+                        when {
+                            isLocked -> palette.keyAccentText
+                            isActive -> palette.keyPrimaryText
+                            else -> palette.keyPrimarySubText
+                        }
+                    )
+                    chip.background = if (isLocked) {
+                        palette.buildChipDrawable(true, lockedBgCorner)
+                    } else {
+                        null
                     }
-                )
-                chip.background = if (isLocked) {
-                    palette.buildChipDrawable(true, lockedBgCorner)
-                } else {
-                    null
                 }
-                chip.visibility = View.VISIBLE
-            } else if (chip.visibility != View.GONE) {
-                chip.visibility = View.GONE
+                setVisibilityIfChanged(chip, View.VISIBLE)
+            } else {
+                setVisibilityIfChanged(chip, View.GONE)
             }
         }
-        barComposingStrip?.scrollTo(0, 0)
+        barComposingStrip?.let { if (it.scrollX != 0) it.scrollTo(0, 0) }
     }
 
     private fun renderExpandedCandidateGrid(ctx: Context, palette: KeyboardThemePalette) {
         val box = containerExpandedCandidates ?: return
-        box.removeAllViews()
         val list = lastQueryResult.candidates
+        // Rebuilding every cell (removeAllViews + ~80 TextViews + drawables)
+        // on each render while expanded was a guaranteed frame drop; skip
+        // when the candidate words and theme are unchanged.
+        val signature = buildString {
+            append(palette.keyboardBg)
+            for (cand in list) append('|').append(cand.entry.word)
+        }
+        if (signature == lastExpandedGridSignature && box.childCount > 0) return
+        lastExpandedGridSignature = signature
+        box.removeAllViews()
         val cols = 4
         val corner = dpFloat(KEY_CORNER_DP)
         val shadow = dp(KEY_SHADOW_DP)
@@ -3162,6 +3454,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val READING_POOL_SIZE = 32
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
+        private const val DICTIONARY_LOAD_FALLBACK_MS = 500L
+        private const val DERIVED_PREWARM_DELAY_MS = 250L
 
     }
 }
