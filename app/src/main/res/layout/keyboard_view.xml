@@ -38,7 +38,7 @@
         android:layout_height="44dp"
         android:layout_marginBottom="4dp">
 
-        <!-- Idle Toolbar: Emoji | Translate | Lang Switch | Quick punctuations | Settings + Collapse -->
+        <!-- Idle Toolbar: Emoji | Translate | Lang Switch | Settings + Collapse (punctuation keys live in the left column) -->
         <LinearLayout
             android:id="@+id/bar_top_idle"
             android:layout_width="match_parent"
@@ -79,13 +79,10 @@
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_language" />
 
-            <LinearLayout
-                android:id="@+id/container_idle_puncts"
+            <View
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:orientation="horizontal" />
+                android:layout_weight="1" />
 
             <ImageView
                 android:id="@+id/btn_keyboard_toggle"

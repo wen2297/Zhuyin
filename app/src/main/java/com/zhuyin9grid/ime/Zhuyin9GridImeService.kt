@@ -82,7 +82,6 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var containerComposingReadings: LinearLayout? = null
     private var barTopIdle: View? = null
     private var barTopComposing: View? = null
-    private var containerIdlePuncts: LinearLayout? = null
     private var btnEmojiToggle: ImageView? = null
     private var btnTranslateToggle: ImageView? = null
     private var btnTopLang: ImageView? = null
@@ -639,7 +638,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         containerComposingReadings = view.findViewById(R.id.container_composing_readings)
         barTopIdle = view.findViewById(R.id.bar_top_idle)
         barTopComposing = view.findViewById(R.id.bar_top_composing)
-        containerIdlePuncts = view.findViewById(R.id.container_idle_puncts)
         btnEmojiToggle = view.findViewById(R.id.btn_emoji_toggle)
         btnTranslateToggle = view.findViewById(R.id.btn_translate_toggle)
         btnTopLang = view.findViewById(R.id.btn_top_lang)
@@ -882,9 +880,6 @@ class Zhuyin9GridImeService : InputMethodService() {
             )
         }
 
-        // Idle quick punctuations
-        populateIdleToolbarPunctuations(ctx, palette)
-
         // Pooled candidate & reading views styling
         emptyCandidateHintView?.setTextColor(palette.keyPrimarySubText)
         val candCorner = dpFloat(10)
@@ -1008,31 +1003,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         btnTrDismissPreview?.apply {
             background = palette.buildToolbarButtonDrawable(false, dpFloat(14))
             setTextColor(palette.toolbarIconTint)
-        }
-    }
-
-    private fun populateIdleToolbarPunctuations(ctx: Context, palette: KeyboardThemePalette) {
-        val box = containerIdlePuncts ?: return
-        box.removeAllViews()
-        val itemCorner = dpFloat(12)
-        for (punct in IDLE_TOOLBAR_PUNCTS) {
-            val tv = TextView(ctx).apply {
-                text = punct
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                includeFontPadding = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                setTextColor(palette.keyPrimaryText)
-                background = palette.buildToolbarButtonDrawable(false, itemCorner)
-                layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f)
-                attachCrispDownHaptic(this)
-                setOnClickListener {
-                    lastCommittedWord = null
-                    currentInputConnection?.commitText(punct, 1)
-                }
-            }
-            box.addView(tv)
         }
     }
 
@@ -3193,6 +3163,5 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
 
-        private val IDLE_TOOLBAR_PUNCTS = listOf("，", "。", "？", "！", "、")
     }
 }
