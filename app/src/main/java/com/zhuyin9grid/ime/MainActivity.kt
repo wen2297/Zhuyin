@@ -1,6 +1,7 @@
 package com.zhuyin9grid.ime
 
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
@@ -35,7 +36,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: ImePreferences
     private lateinit var userDictStore: UserDictionaryStore
     private lateinit var tvImeStatus: TextView
+    private lateinit var tvDictStatus: TextView
     private lateinit var tvLexiconStats: TextView
+    private val dictStatusListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == ImePreferences.KEY_DICT_LOADED_COUNT || key == ImePreferences.KEY_DICT_LAST_ERROR) {
+                runOnUiThread { updateDictStatus() }
+            }
+        }
     private lateinit var tvLexiconActionStatus: TextView
     private lateinit var btnToggleLexiconList: MaterialButton
     private lateinit var containerLexiconExpanded: LinearLayout
@@ -102,6 +110,8 @@ class MainActivity : AppCompatActivity() {
         prefs = ImePreferences(this)
         userDictStore = prefs.createUserDictionaryStore(notifyChanges = true)
         tvImeStatus = findViewById(R.id.tv_ime_status)
+        tvDictStatus = findViewById(R.id.tv_dict_status)
+        prefs.registerOnPreferenceChangeListener(dictStatusListener)
         tvLexiconStats = findViewById(R.id.tv_lexicon_stats)
         tvLexiconActionStatus = findViewById(R.id.tv_lexicon_action_status)
         btnToggleLexiconList = findViewById(R.id.btn_toggle_lexicon_list)
@@ -488,8 +498,36 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateImeStatus()
+        updateDictStatus()
         switchFullKeyboard?.isChecked = prefs.useFullKeyboard
         refreshLexiconUi()
+    }
+
+    override fun onDestroy() {
+        prefs.unregisterOnPreferenceChangeListener(dictStatusListener)
+        super.onDestroy()
+    }
+
+    private fun updateDictStatus() {
+        val err = prefs.dictLastError
+        val count = prefs.dictLoadedCount
+        when {
+            !err.isNullOrBlank() -> {
+                tvDictStatus.text = getString(R.string.dict_status_error, err)
+                tvDictStatus.isSelected = false
+                tvDictStatus.setTextColor(ContextCompat.getColor(this, R.color.kb_chip_text))
+            }
+            count > 0 -> {
+                tvDictStatus.text = getString(R.string.dict_status_loaded, count)
+                tvDictStatus.isSelected = true
+                tvDictStatus.setTextColor(ContextCompat.getColor(this, R.color.kb_chip_selected_text))
+            }
+            else -> {
+                tvDictStatus.text = getString(R.string.dict_status_loading)
+                tvDictStatus.isSelected = false
+                tvDictStatus.setTextColor(ContextCompat.getColor(this, R.color.kb_chip_text))
+            }
+        }
     }
 
     private fun updateImeStatus() {

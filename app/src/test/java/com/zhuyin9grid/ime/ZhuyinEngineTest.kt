@@ -17,12 +17,12 @@ class ZhuyinEngineTest {
 
         private fun locateDictionaryFile(): File {
             val candidates = listOf(
-                File("src/main/assets/zhuyin_dict.tsv.gz"),
-                File("app/src/main/assets/zhuyin_dict.tsv.gz")
+                File("src/main/assets/zhuyin_dict.tsv"),
+                File("app/src/main/assets/zhuyin_dict.tsv")
             )
             return candidates.firstOrNull { it.isFile }
                 ?: error(
-                    "Could not find zhuyin_dict.tsv.gz from working dir: ${File(".").absolutePath}"
+                    "Could not find zhuyin_dict.tsv from working dir: ${File(".").absolutePath}"
                 )
         }
 
@@ -39,7 +39,7 @@ class ZhuyinEngineTest {
                 initialLayout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
             )
             FileInputStream(locateDictionaryFile()).use { stream ->
-                loadedStats = sharedEngine.loadFromGzipStream(stream, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
+                loadedStats = sharedEngine.loadFromStream(stream, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
             }
         }
     }
@@ -421,7 +421,7 @@ class ZhuyinEngineTest {
         val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
         val localStore = InMemoryUserFrequencyStore()
         val localEngine = ZhuyinEngine(localStore, initialLayout = preset)
-        FileInputStream(locateDictionaryFile()).use { localEngine.loadFromGzipStream(it, preset) }
+        FileInputStream(locateDictionaryFile()).use { localEngine.loadFromStream(it, preset) }
 
         val baCode = preset.encodeZhuyin("ㄅㄚ")
         val before = localEngine.queryKeyCodes(baCode, toneFilter = ZhuyinTone.FIRST)

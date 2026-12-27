@@ -12,6 +12,9 @@
     <string name="step2_select_ime">步驟 2：切換輸入法</string>
     <string name="ime_status_enabled">狀態：已啟用「九宮格注音」</string>
     <string name="ime_status_disabled">狀態：尚未在系統設定中啟用</string>
+    <string name="dict_status_loaded">詞庫狀態：已載入 %1$d 筆</string>
+    <string name="dict_status_loading">詞庫狀態：載入檢查中…</string>
+    <string name="dict_status_error">詞庫狀態：載入失敗（%1$s）</string>
 
     <string name="section_theme">鍵盤主題與 Material You（即時切換）</string>
     <string name="theme_summary">支援跟隨桌布動態取色，切換後下方鍵盤與底部系統圖示對比立即同步。</string>

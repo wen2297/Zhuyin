@@ -289,19 +289,33 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun loadDictionaryAsync(initialLayout: ZhuyinLayoutPreset) {
         serviceScope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching {
-                    assets.open(DICTIONARY_ASSET_NAME).use { stream ->
-                        engine.loadFromGzipStream(stream, initialLayout)
+            val outcome = withContext(Dispatchers.IO) {
+                try {
+                    val loadedStats = assets.open(DICTIONARY_ASSET_NAME).use { stream ->
+                        engine.loadFromStream(stream, initialLayout)
                     }
-                }.isSuccess
+                    Result.success(loadedStats)
+                } catch (t: Throwable) {
+                    val errMsg = "${t.javaClass.simpleName}: ${t.message ?: "載入失敗"}"
+                    android.util.Log.e(TAG, "Failed to load $DICTIONARY_ASSET_NAME: $errMsg", t)
+                    Result.failure<DictionaryStats>(t)
+                }
             }
-            if (loaded) {
+            outcome.onSuccess { loadedStats ->
+                prefs.dictLoadedCount = loadedStats.totalEntries
+                prefs.dictLastError = engine.lastLoadError
                 val desired = prefs.layoutPreset
                 if (engine.currentLayout != desired) {
                     rebuildEngineIndexAsync(desired)
                 } else if (inputTokens.isNotEmpty()) {
                     scheduleCandidatesRefresh()
+                }
+            }.onFailure { err ->
+                val errMsg = engine.lastLoadError ?: "${err.javaClass.simpleName}: ${err.message ?: "載入失敗"}"
+                prefs.dictLoadedCount = 0
+                prefs.dictLastError = errMsg
+                if (inputTokens.isNotEmpty()) {
+                    renderTopBarsAndCandidates()
                 }
             }
         }
@@ -3094,7 +3108,8 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     companion object {
-        private const val DICTIONARY_ASSET_NAME = "zhuyin_dict.tsv.gz"
+        private const val TAG = "Zhuyin9GridIME"
+        private const val DICTIONARY_ASSET_NAME = "zhuyin_dict.tsv"
         private const val TAG_ENTER_KEY = "enter_action_key"
         private const val TAG_FULL_ZHUYIN_ROW = "full_zhuyin_row"
         private const val KEY_CORNER_DP = 10

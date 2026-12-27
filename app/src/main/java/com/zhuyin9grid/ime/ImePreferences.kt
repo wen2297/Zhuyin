@@ -116,6 +116,18 @@ class ImePreferences(context: Context) {
             }
         )
 
+    var dictLoadedCount: Int
+        get() = prefs.getInt(KEY_DICT_LOADED_COUNT, 0)
+        set(value) {
+            prefs.edit().putInt(KEY_DICT_LOADED_COUNT, value).apply()
+        }
+
+    var dictLastError: String?
+        get() = prefs.getString(KEY_DICT_LAST_ERROR, null)
+        set(value) {
+            prefs.edit().putString(KEY_DICT_LAST_ERROR, value).apply()
+        }
+
     fun registerOnPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener
     ) {
@@ -143,6 +155,8 @@ class ImePreferences(context: Context) {
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"
         const val KEY_LEXICON_VERSION = "user_lexicon_version"
+        const val KEY_DICT_LOADED_COUNT = "dict_loaded_count"
+        const val KEY_DICT_LAST_ERROR = "dict_last_error"
         private const val KEY_RECENT_EMOJIS = "recent_emojis"
     }
 }
