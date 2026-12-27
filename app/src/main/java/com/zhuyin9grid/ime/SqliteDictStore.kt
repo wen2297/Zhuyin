@@ -63,6 +63,18 @@ interface DictLookup {
         words.associateWith { queryWordFreq(it) }
 
     fun queryByBaseReading(baseReading: String, limit: Int = 40): List<DictHit>
+
+    /**
+     * Reading-prefix completions for exact-symbol (41-key / flick) input:
+     * entries whose toneless reading is longer than [prefix] and starts
+     * with it, most frequent first. This is 打一半自動補完整注音.
+     */
+    fun queryByBaseReadingPrefix(prefix: String, limit: Int = 48): List<DictHit> =
+        emptyList()
+
+    /** Exact-symbol initials lookup: first symbol of each syllable, e.g. ㄋㄏ -> 你好. */
+    fun queryByInitialsReading(initials: String, limit: Int = 40): List<DictHit> =
+        emptyList()
     fun queryAssociations(firstChar: String, limit: Int = 15): List<String>
     fun totalCount(): Int
     fun currentMetaLayout(): String? = null
@@ -664,7 +676,7 @@ class SqliteDictStore(context: Context) : DictLookup {
      * no-op scan once present. Without it queryWordFreq would table-scan.
      */
     private fun ensureWordIndexAsync() {
-        if (wordIndexEnsured) return
+        if (wordIndexEnsured && initialsReadingIndexReady) return
         wordIndexEnsured = true
         Thread({
             android.os.Process.setThreadPriority(
@@ -677,6 +689,15 @@ class SqliteDictStore(context: Context) : DictLookup {
                     database.execSQL(
                         "CREATE INDEX IF NOT EXISTS idx_word_freq ON entries(word, freq DESC)"
                     )
+                    // Exact-symbol initials （簡拼） lookup index; created
+                    // here so the query never table-scans before it exists.
+                    runCatching {
+                        database.execSQL(
+                            "CREATE INDEX IF NOT EXISTS idx_initials_reading " +
+                                "ON entries($INITIALS_READING_COLUMN, freq DESC)"
+                        )
+                        initialsReadingIndexReady = true
+                    }
                 }
             }.onFailure {
                 android.util.Log.e(TAG, "word index create failed: ${it.message}", it)
@@ -994,6 +1015,69 @@ class SqliteDictStore(context: Context) : DictLookup {
         synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
         return result
     }
+
+    override fun queryByBaseReadingPrefix(prefix: String, limit: Int): List<DictHit> =
+        rwLock.read {
+            if (prefix.isEmpty() || limit <= 0) return@read emptyList()
+            val cacheKey = "baseprefix|$prefix|$limit"
+            synchronized(gridQueryCache) { gridQueryCache[cacheKey]?.let { return@read it } }
+            val database = db ?: return@read emptyList()
+            if (!database.isOpen) return@read emptyList()
+            // Same two-step bounded scan as grid-code prefix: frequency
+            // floor first (exact top-limit when it fills), full range
+            // scan only for sparse prefixes. Zhuyin symbols sort below
+            // '{' in UTF-16 code units? No: bopomofo is U+3105..U+3129,
+            // above '{', so the upper bound is prefix + U+FFFF.
+            fun runQuery(freqFloor: Int): List<DictHit> = runCatching {
+                val out = ArrayList<DictHit>(minOf(limit, 32))
+                database.rawQuery(
+                    "SELECT word, reading, freq FROM entries " +
+                        "WHERE base_reading > ? AND base_reading < ? AND freq >= ? " +
+                        "ORDER BY freq DESC LIMIT ?",
+                    arrayOf(prefix, prefix + "\uFFFF", freqFloor.toString(), limit.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        out.add(DictHit(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
+                    }
+                }
+                out
+            }.getOrElse { emptyList() }
+            val floored = runQuery(PREFIX_FREQ_FLOOR)
+            val result = if (floored.size >= limit) floored else runQuery(0)
+            synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
+            result
+        }
+
+    @Volatile
+    private var initialsReadingIndexReady: Boolean = false
+
+    override fun queryByInitialsReading(initials: String, limit: Int): List<DictHit> =
+        rwLock.read {
+            if (initials.isEmpty() || limit <= 0) return@read emptyList()
+            if (!initialsReadingIndexReady) {
+                ensureWordIndexAsync()
+                return@read emptyList()
+            }
+            val cacheKey = "initialsreading|$initials|$limit"
+            synchronized(gridQueryCache) { gridQueryCache[cacheKey]?.let { return@read it } }
+            val database = db ?: return@read emptyList()
+            if (!database.isOpen) return@read emptyList()
+            val result = runCatching {
+                val out = ArrayList<DictHit>(minOf(limit, 32))
+                database.rawQuery(
+                    "SELECT word, reading, freq FROM entries " +
+                        "WHERE $INITIALS_READING_COLUMN = ? ORDER BY freq DESC LIMIT ?",
+                    arrayOf(initials, limit.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        out.add(DictHit(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
+                    }
+                }
+                out
+            }.getOrElse { emptyList() }
+            synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
+            result
+        }
 
     override fun queryAssociations(firstChar: String, limit: Int): List<String> = rwLock.read {
         queryAssociationsLocked(firstChar, limit)

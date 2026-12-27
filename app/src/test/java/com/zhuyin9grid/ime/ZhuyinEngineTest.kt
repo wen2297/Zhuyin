@@ -63,6 +63,19 @@ class ZhuyinEngineTest {
             entries.filter { it.gridCode.length > prefix.length && it.gridCode.startsWith(prefix) }
                 .take(limit).map { it.hit }
 
+        override fun queryByBaseReadingPrefix(prefix: String, limit: Int): List<DictHit> =
+            entries.filter {
+                it.baseReading.length > prefix.length && it.baseReading.startsWith(prefix)
+            }.take(limit).map { it.hit }
+
+        override fun queryByInitialsReading(initials: String, limit: Int): List<DictHit> =
+            entries.filter { row ->
+                val syllables = ZhuyinEngine.splitSyllables(
+                    row.hit.reading, row.hit.word.length, layout
+                ) ?: return@filter false
+                syllables.joinToString("") { it.phonetic.take(1) } == initials
+            }.take(limit).map { it.hit }
+
         override fun queryBigramNext(prevWord: String, limit: Int): List<Pair<String, Double>> =
             bigrams.entries.filter { it.key.first == prevWord }
                 .sortedByDescending { it.value }
@@ -738,5 +751,137 @@ class ZhuyinEngineTest {
             results.dropLast(1).all { it.candidates.isEmpty() }
         )
         assertEquals("你好", results.last().candidates.firstOrNull()?.entry?.word)
+    }
+
+    @Test
+    fun exactSymbolHalfTypedCompletesToFullReading() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(woHits()))
+        // 打 ㄨ (missing rime+tone) completes to ㄨㄛˇ 我 as a suggestion.
+        val half = engine.query(
+            listOf(InputToken.ExactSymbol('ㄨ')),
+            useFullKeyboard = true
+        )
+        assertTrue(
+            "ㄨ should complete to 我, got ${half.candidates.map { it.entry.word }}",
+            half.candidates.any {
+                it.entry.word == "我" && it.tier == MatchTier.PREFIX
+            }
+        )
+        // 打 ㄨㄛ (missing tone) already exact-matches 我 first.
+        val noTone = engine.query(
+            listOf(InputToken.ExactSymbol('ㄨ'), InputToken.ExactSymbol('ㄛ')),
+            useFullKeyboard = true
+        )
+        assertEquals("我", noTone.candidates.firstOrNull()?.entry?.word)
+        // Continuing to type overrides the completion: full ㄨㄛˇ is exact.
+        val full = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄨ'),
+                InputToken.ExactSymbol('ㄛ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+            ),
+            useFullKeyboard = true
+        )
+        assertEquals("我", full.candidates.firstOrNull()?.entry?.word)
+        assertEquals(MatchTier.EXACT, full.candidates.first().tier)
+        // Backspace: completion never entered the input, so querying the
+        // shorter actual input still works and selecting a completion
+        // consumes exactly the typed tokens.
+        val completion = half.candidates.first { it.entry.word == "我" }
+        assertEquals(1, completion.consumedTokenCount)
+        val afterBackspace = engine.query(
+            listOf(InputToken.ExactSymbol('ㄛ')),
+            useFullKeyboard = true
+        )
+        assertTrue(afterBackspace.candidates.any { it.entry.word == "喔" })
+    }
+
+    @Test
+    fun exactSymbolInitialsCompleteToFullReading() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        // ㄋㄏ initials only -> 你好 with its full reading.
+        val result = engine.query(
+            listOf(InputToken.ExactSymbol('ㄋ'), InputToken.ExactSymbol('ㄏ')),
+            useFullKeyboard = true
+        )
+        val hello = result.candidates.firstOrNull { it.entry.word == "你好" }
+        assertNotNull(
+            "ㄋㄏ should complete to 你好, got ${result.candidates.map { it.entry.word }}",
+            hello
+        )
+        assertEquals(MatchTier.INITIALS, hello!!.tier)
+        assertEquals("ㄋㄧˇㄏㄠˇ", hello.entry.zhuyin)
+    }
+
+    @Test
+    fun fullKeyboardAdjacentKeyTypoIsCorrected() {
+        // ㄍ is orthogonally adjacent to ㄐ on the 41-key Daqian layout:
+        // ㄍㄧㄣㄊㄧㄢ mistyped for ㄐㄧㄣㄊㄧㄢ 今天 must still offer 今天,
+        // ranked as a correction below any exact candidate.
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        val result = engine.query(
+            tokens = "ㄍㄧㄣㄊㄧㄢ".map { InputToken.ExactSymbol(it) },
+            enableFuzzyCorrection = true,
+            useFullKeyboard = true
+        )
+        assertTrue(
+            "adjacent-key typo should offer 今天, got " +
+                result.candidates.map { it.entry.word to it.tier },
+            result.candidates.any { it.entry.word == "今天" }
+        )
+        assertTrue(result.isFuzzyCorrected)
+    }
+
+    @Test
+    fun wrongSyllableNeverLeavesKeyboardDead() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        // Extra symbol appended to a complete phrase: candidates must
+        // remain (partial/corrected), never a blank dead state, and
+        // backspacing to the correct input recovers the exact phrase.
+        val wrong = engine.query(
+            tokens = "ㄋㄧㄏㄠㄚ".map { InputToken.ExactSymbol(it) },
+            enableFuzzyCorrection = true,
+            useFullKeyboard = true
+        )
+        assertTrue(
+            "wrong syllable must still offer candidates",
+            wrong.candidates.isNotEmpty()
+        )
+        val recovered = engine.query(
+            tokens = "ㄋㄧㄏㄠ".map { InputToken.ExactSymbol(it) },
+            enableFuzzyCorrection = true,
+            useFullKeyboard = true
+        )
+        assertEquals("你好", recovered.candidates.firstOrNull()?.entry?.word)
+        // Missing symbol （漏打）: ㄋㄏ initials still complete to 你好.
+        val missing = engine.query(
+            tokens = "ㄋㄏ".map { InputToken.ExactSymbol(it) },
+            enableFuzzyCorrection = true,
+            useFullKeyboard = true
+        )
+        assertTrue(missing.candidates.any { it.entry.word == "你好" })
+    }
+
+    @Test
+    fun fullKeyboardRapidBurstOnlyLatestDecodes() {
+        // 4-5 character burst on the 41-key layout, same coalescing
+        // contract as the 9-grid: stale states abort, latest decodes.
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        val symbols = "ㄐㄧㄣㄊㄧㄢ"
+        var generation = 0L
+        var last: QueryResult? = null
+        for (len in 1..symbols.length) {
+            val myGen = ++generation
+            if (len < symbols.length) generation++
+            last = engine.query(
+                tokens = symbols.substring(0, len).map { InputToken.ExactSymbol(it) },
+                useFullKeyboard = true,
+                shouldContinue = { myGen == generation }
+            )
+            if (len < symbols.length) {
+                assertTrue("stale 41-key state must abort", last.candidates.isEmpty())
+            }
+        }
+        assertEquals("今天", last?.candidates?.firstOrNull()?.entry?.word)
     }
 }

@@ -691,10 +691,16 @@ class ZhuyinEngine(
         // top-1 55.8% / top-5 80.6% on eval/sentences_v2.txt with context
         // vs 42.4% / 68.7% frequency-only). Selecting a completion
         // consumes all typed tokens.
-        if (!isExactMode && parsed.phoneticLength >= 2 &&
+        // Exact-symbol input may complete from a single symbol （打 ㄨ 補
+        // ㄨㄛˇ 我）; 9-grid needs at least two keys or the range is huge.
+        if ((if (isExactMode) parsed.phoneticLength >= 1 else parsed.phoneticLength >= 2) &&
             !parsed.crossesManualBreak(0, parsed.phoneticLength)
         ) {
-            val completionHits = dictLookup.queryByGridCodePrefix(parsed.digitString, PREFIX_QUERY_LIMIT)
+            val completionHits = if (isExactMode) {
+                dictLookup.queryByBaseReadingPrefix(parsed.phoneticString, PREFIX_QUERY_LIMIT)
+            } else {
+                dictLookup.queryByGridCodePrefix(parsed.digitString, PREFIX_QUERY_LIMIT)
+            }
             val scored = ArrayList<Pair<DictEntry, Long>>(completionHits.size)
             for (hit in completionHits) {
                 val entry = buildEntryFromHit(hit, layout) ?: continue
@@ -744,15 +750,31 @@ class ZhuyinEngine(
         // ranked below exact/viterbi/partial so full input always wins.
         // Initials rank below every other tier, so when higher tiers already
         // fill the requested pool they can never be shown; skip the query.
-        if (!isExactMode && parsed.phoneticLength in 2..6 &&
-            !parsed.hasExactSymbolConstraint && !parsed.hasAnyBreak &&
-            bestByWordAndReading.size < maxResults
+        if (parsed.phoneticLength in 2..6 && !parsed.hasAnyBreak &&
+            bestByWordAndReading.size < maxResults &&
+            (isExactMode || !parsed.hasExactSymbolConstraint)
         ) {
-            val initialsHits = dictLookup.queryByInitialsCode(parsed.digitString, 40)
+            // 9-grid: one key per syllable. Exact symbols: the typed
+            // symbols themselves are the syllable initials （ㄋㄏ -> 你好）,
+            // completing to the full reading as a suggestion only --
+            // nothing is inserted into the user's actual input, so
+            // continuing to type or backspacing behaves normally.
+            val initialsHits = if (isExactMode) {
+                dictLookup.queryByInitialsReading(parsed.phoneticString, 40)
+            } else {
+                dictLookup.queryByInitialsCode(parsed.digitString, 40)
+            }
             for (hit in initialsHits) {
                 val entry = buildEntryFromHit(hit, layout) ?: continue
                 if (entry.syllables.size != parsed.phoneticLength) continue
-                if (entry.initialsKey != parsed.digitString) continue
+                if (isExactMode) {
+                    val entryInitials = entry.syllables.joinToString("") {
+                        it.phonetic.take(1)
+                    }
+                    if (entryInitials != parsed.phoneticString) continue
+                } else if (entry.initialsKey != parsed.digitString) {
+                    continue
+                }
                 consider(
                     entry = entry,
                     tier = MatchTier.INITIALS,
@@ -796,7 +818,20 @@ class ZhuyinEngine(
         var result = buildQueryResult(bestByWordAndReading, lockedReading, maxResults)
         markStage("finalize")
 
-        if (result.candidates.isEmpty() && enableFuzzyCorrection && lockedReading == null) {
+        // Adjacent-key / structural correction （誤觸鄰鍵智慧糾錯）: run
+        // when nothing matched the full input exactly -- including the
+        // common mistyped-syllable case where partial candidates exist
+        // but the intended word does not. Corrected candidates merge in
+        // the lowest tier with their penalty, below everything the user
+        // actually typed correctly, so they can never wash out a common
+        // exact candidate. A wrong syllable therefore still yields
+        // reasonable candidates instead of a blank/dead keyboard.
+        if (enableFuzzyCorrection && lockedReading == null &&
+            (isExactMode || result.candidates.isEmpty()) &&
+            result.candidates.none {
+                it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
+            }
+        ) {
             val fuzzy = tryFuzzyAdjacentCorrection(
                 layout = layout,
                 tokens = tokens,
@@ -809,7 +844,19 @@ class ZhuyinEngine(
                 shouldContinue = shouldContinue
             )
             if (fuzzy != null && fuzzy.candidates.isNotEmpty()) {
-                result = fuzzy
+                val existingWords = result.candidates.mapTo(HashSet()) { it.entry.word }
+                val corrected = fuzzy.candidates
+                    .filter { it.entry.word !in existingWords }
+                    .map { it.copy(tier = MatchTier.ORDER_TOLERANT) }
+                if (corrected.isNotEmpty()) {
+                    result = QueryResult(
+                        readings = (result.readings + fuzzy.readings).distinct(),
+                        candidates = (result.candidates + corrected).take(maxResults),
+                        hasFirstToneMatches = result.hasFirstToneMatches ||
+                            fuzzy.hasFirstToneMatches,
+                        isFuzzyCorrected = true
+                    )
+                }
             }
         }
 
