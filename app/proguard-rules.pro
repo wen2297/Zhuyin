@@ -5,3 +5,9 @@
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 -dontwarn org.jetbrains.annotations.**
+# ML Kit Translate / Play Services optional classes: translation is
+# on-device and the app has no INTERNET permission; missing optional
+# classes must not fail the optimized build.
+-dontwarn com.google.mlkit.**
+-dontwarn com.google.android.gms.**
+-dontwarn com.google.firebase.**

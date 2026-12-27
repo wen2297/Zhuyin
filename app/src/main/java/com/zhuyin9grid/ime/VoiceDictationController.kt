@@ -59,6 +59,8 @@ class VoiceDictationController(
             }
         }
 
+    // API 31/33 calls below are guarded by SDK_INT checks at runtime.
+    @android.annotation.SuppressLint("NewApi")
     fun start() {
         if (isListening) {
             stop()
