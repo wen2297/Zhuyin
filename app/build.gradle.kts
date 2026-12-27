@@ -63,6 +63,12 @@ android {
         warningsAsErrors = false
         checkReleaseBuilds = false
     }
+
+    testOptions {
+        unitTests.all {
+            it.maxHeapSize = "1536m"
+        }
+    }
 }
 
 dependencies {

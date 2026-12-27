@@ -236,8 +236,6 @@ class ZhuyinEngine(
         val layout: ZhuyinLayoutPreset,
         val trie: ZhuyinTrie,
         val initialsIndex: Map<String, List<DictEntry>>,
-        val exactPhoneticIndex: Map<String, List<DictEntry>>,
-        val exactMaxPhoneticLen: Int,
         val decoder: ViterbiDecoder
     )
 
@@ -251,6 +249,12 @@ class ZhuyinEngine(
 
     @Volatile
     private var compiledIndex: CompiledIndex = buildEmptyIndex(initialLayout)
+
+    @Volatile
+    private var exactPhoneticIndex: Map<String, List<DictEntry>> = emptyMap()
+
+    @Volatile
+    private var exactMaxPhoneticLen: Int = 0
 
     @Volatile
     private var nextWordIndex: Map<String, List<AssociationEntry>> = emptyMap()
@@ -291,8 +295,6 @@ class ZhuyinEngine(
             layout = layout,
             trie = emptyTrie,
             initialsIndex = emptyMap(),
-            exactPhoneticIndex = emptyMap(),
-            exactMaxPhoneticLen = 0,
             decoder = ViterbiDecoder(emptyTrie, userFreqStore)
         )
     }
@@ -389,7 +391,7 @@ class ZhuyinEngine(
 
         rawRecords = records
         nextWordIndex = buildNextWordAssociationIndex(records)
-        compiledIndex = compileIndexForLayout(records, layout)
+        compiledIndex = compileIndexForLayout(records, layout, buildExactIndex = true)
         invalidateCache()
 
         val loadedStats = DictionaryStats(
@@ -517,11 +519,12 @@ class ZhuyinEngine(
 
     private fun compileIndexForLayout(
         records: List<RawDictRecord>,
-        layout: ZhuyinLayoutPreset
+        layout: ZhuyinLayoutPreset,
+        buildExactIndex: Boolean = false
     ): CompiledIndex {
         val newTrie = ZhuyinTrie()
         val newInitials = HashMap<String, MutableList<DictEntry>>(24_000)
-        val newExactPhonetic = HashMap<String, MutableList<DictEntry>>(120_000)
+        val newExactPhonetic = if (buildExactIndex) HashMap<String, MutableList<DictEntry>>(64_000) else null
         var maxExactLen = 0
         val keyBuf = StringBuilder(24)
         val initBuf = StringBuilder(12)
@@ -557,9 +560,11 @@ class ZhuyinEngine(
                 logBaseProb = rec.logBaseProb
             )
             newTrie.insert(entry)
-            newExactPhonetic.getOrPut(entry.phoneticOnly) { ArrayList(2) }.add(entry)
-            if (entry.phoneticOnly.length > maxExactLen) {
-                maxExactLen = entry.phoneticOnly.length
+            if (newExactPhonetic != null) {
+                newExactPhonetic.getOrPut(entry.phoneticOnly) { ArrayList(2) }.add(entry)
+                if (entry.phoneticOnly.length > maxExactLen) {
+                    maxExactLen = entry.phoneticOnly.length
+                }
             }
             if (rec.isMultiChar) {
                 newInitials.getOrPut(entry.initialsKey) { ArrayList(4) }.add(entry)
@@ -570,15 +575,17 @@ class ZhuyinEngine(
         for (list in newInitials.values) {
             list.sortByDescending { it.baseFreq }
         }
-        for (list in newExactPhonetic.values) {
-            list.sortByDescending { it.baseFreq }
+        if (newExactPhonetic != null) {
+            for (list in newExactPhonetic.values) {
+                list.sortByDescending { it.baseFreq }
+            }
+            exactPhoneticIndex = newExactPhonetic
+            exactMaxPhoneticLen = maxExactLen
         }
         return CompiledIndex(
             layout = layout,
             trie = newTrie,
             initialsIndex = newInitials,
-            exactPhoneticIndex = newExactPhonetic,
-            exactMaxPhoneticLen = maxExactLen,
             decoder = ViterbiDecoder(newTrie, userFreqStore)
         )
     }
@@ -693,7 +700,7 @@ class ZhuyinEngine(
             }
             if (phoneticStr.length == parsed.phoneticLength) {
                 // 1a. Direct O(1) exact phonetic lookup (zero 9-grid collision!)
-                snapshot.exactPhoneticIndex[phoneticStr]?.let { entries ->
+                exactPhoneticIndex[phoneticStr]?.let { entries ->
                     for (entry in entries) {
                         if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
                             consider(
@@ -740,10 +747,10 @@ class ZhuyinEngine(
                 }
                 // 1c. Partial-prefix exact phonetic matches for incremental selection
                 if (parsed.phoneticLength >= 2) {
-                    val maxLen = minOf(parsed.phoneticLength - 1, snapshot.exactMaxPhoneticLen)
+                    val maxLen = minOf(parsed.phoneticLength - 1, exactMaxPhoneticLen)
                     for (end in maxLen downTo 1) {
                         if (!autoSegment && !parsed.hardBreaks[end]) continue
-                        val prefixEntries = snapshot.exactPhoneticIndex[phoneticStr.substring(0, end)] ?: continue
+                        val prefixEntries = exactPhoneticIndex[phoneticStr.substring(0, end)] ?: continue
                         val consumedRaw = parsed.rawCountAfterPhonetic[end]
                         var added = 0
                         for (entry in prefixEntries) {
@@ -921,13 +928,13 @@ class ZhuyinEngine(
         val dp = Array<MutableList<ExactPath>>(n + 1) { ArrayList(beamSize) }
         dp[0].add(ExactPath(emptyList(), 0L))
 
-        val maxLen = minOf(n, snapshot.exactMaxPhoneticLen)
+        val maxLen = minOf(n, exactMaxPhoneticLen)
         for (start in 0 until n) {
             val states = dp[start]
             if (states.isEmpty()) continue
             val maxEnd = minOf(n, start + maxLen)
             for (end in (start + 1)..maxEnd) {
-                val entries = snapshot.exactPhoneticIndex[phonetic.substring(start, end)] ?: continue
+                val entries = exactPhoneticIndex[phonetic.substring(start, end)] ?: continue
                 var matchedCount = 0
                 for (entry in entries) {
                     if (!parsed.matchesEntryAt(entry, start, end)) continue
