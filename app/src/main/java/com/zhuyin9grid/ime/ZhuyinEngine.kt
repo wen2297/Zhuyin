@@ -132,7 +132,13 @@ enum class MatchTier(val priority: Int) {
     // partial segments remain available further down the list.
     PREFIX(2),
     PARTIAL_PREFIX(3),
-    INITIALS(4)
+    INITIALS(4),
+
+    // Order-tolerant matches (adjacent Zhuyin symbols typed in the wrong
+    // order inside a syllable, e.g. ㄛㄨˇ for ㄨㄛˇ 我): always below every
+    // correctly-ordered tier, plus a score penalty, so a transposed
+    // reading can never steal the top spot from what was actually typed.
+    ORDER_TOLERANT(5)
 }
 
 data class Candidate(
@@ -369,7 +375,8 @@ class ZhuyinEngine(
     fun getNextWordAssociations(
         previousWord: String,
         maxResults: Int = 14,
-        previousPreviousWord: String? = null
+        previousPreviousWord: String? = null,
+        shouldContinue: () -> Boolean = { true }
     ): List<String> {
         if (previousWord.isEmpty() || !isLoaded) return emptyList()
         val result = ArrayList<String>(maxResults)
@@ -405,18 +412,26 @@ class ZhuyinEngine(
         for ((nextWord, pmi) in dictLookup.queryBigramNext(previousWord, 80)) {
             predicted[nextWord] = (predicted[nextWord] ?: 0.0) + pmi
         }
-        for ((nextWord, neural) in dictLookup.neuralTopNext(previousWord, 60)) {
-            var score = (predicted[nextWord] ?: 0.0) + NEURAL_ASSOC_WEIGHT * neural
+        for ((nextWord, neural) in dictLookup.neuralTopNext(previousWord, 60, shouldContinue)) {
+            // Clamp the model term: associations are suggestions, and an
+            // unbounded model score must not wash a rare word above the
+            // common follow-ups the frequency term is there to protect.
+            var score = (predicted[nextWord] ?: 0.0) +
+                NEURAL_ASSOC_WEIGHT * neural.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP)
             if (nextWord !in predicted) {
                 score += dictLookup.bigramScore(previousWord, nextWord)
+                    .coerceIn(0.0, CORPUS_PMI_CLAMP)
             }
             predicted[nextWord] = score
         }
         if (predicted.isNotEmpty()) {
+            // One batch frequency lookup instead of up to ~140 point
+            // queries (one per predicted word) after every commit.
+            val freqs = dictLookup.queryWordFreqs(predicted.keys)
             val ranked = predicted.entries
                 .map { (word, score) ->
                     word to score + ASSOC_FREQ_ALPHA *
-                        kotlin.math.ln(dictLookup.queryWordFreq(word) + 1.0)
+                        kotlin.math.ln((freqs[word] ?: 0) + 1.0)
                 }
                 .sortedByDescending { it.second }
             for ((word, _) in ranked) {
@@ -463,7 +478,16 @@ class ZhuyinEngine(
         enableFuzzyCorrection: Boolean = false,
         previousPreviousCommittedWord: String? = null,
         useFullKeyboard: Boolean = false,
-        shouldContinue: () -> Boolean = { true }
+        shouldContinue: () -> Boolean = { true },
+        /**
+         * Two-phase candidates: when the basic stages (exact / Viterbi /
+         * partial) already took a while, their result is delivered here
+         * before the prediction stages run, so basic candidates are never
+         * blocked behind prefix prediction. Only invoked on slow queries.
+         */
+        onPartialResult: ((QueryResult) -> Unit)? = null,
+        /** Per-stage elapsed ms for ZhuyinLatency logging; null = no timing. */
+        onStageTiming: ((String, Long) -> Unit)? = null
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
@@ -500,6 +524,22 @@ class ZhuyinEngine(
 
         val isExactMode = useFullKeyboard ||
             (parsed.phoneticString.length == parsed.phoneticLength && parsed.hasExactSymbolConstraint)
+
+        val queryStartedNs = System.nanoTime()
+        var stageStartedNs = queryStartedNs
+        fun markStage(name: String) {
+            if (onStageTiming != null) {
+                val now = System.nanoTime()
+                onStageTiming(name, (now - stageStartedNs) / 1_000_000)
+                stageStartedNs = now
+            }
+        }
+
+        // Snapshot personal-data presence once per query: the store's has*
+        // getters take its lock, and computeUnigramScore runs per hit.
+        val hasUnigrams = userFreqStore.hasUnigrams
+        val hasBigrams = userFreqStore.hasBigrams
+        val hasTrigrams = userFreqStore.hasTrigrams
 
         // Corpus-bigram context for this keystroke, fetched once as a map
         // (one indexed query) instead of a SQL point query per candidate.
@@ -550,12 +590,17 @@ class ZhuyinEngine(
                 consider(
                     entry = entry,
                     tier = MatchTier.EXACT,
-                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 10_000L, previousPreviousCommittedWord, ctxBigram),
+                    score = computeUnigramScore(
+                        entry, previousCommittedWord, bonus = 10_000L,
+                        previousPreviousCommittedWord, ctxBigram,
+                        hasUnigrams, hasBigrams, hasTrigrams
+                    ),
                     consumedRawCount = fullRawCount
                 )
             }
         }
 
+        markStage("exact")
         // Stale keystroke query: bail before the expensive stages so rapid
         // typing does not queue obsolete decodes competing for CPU.
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
@@ -566,7 +611,8 @@ class ZhuyinEngine(
                 parsed = parsed,
                 previousCommittedWord = previousCommittedWord,
                 previousPreviousCommittedWord = previousPreviousCommittedWord,
-                exactMode = isExactMode
+                exactMode = isExactMode,
+                shouldContinue = shouldContinue
             )
             for (decoded in sentences) {
                 if (decoded.segments.size < 2) continue
@@ -580,6 +626,7 @@ class ZhuyinEngine(
             }
         }
 
+        markStage("viterbi")
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 3. Partial-prefix exact matches for incremental selection (逐步選字)
@@ -611,7 +658,11 @@ class ZhuyinEngine(
                     consider(
                         entry = entry,
                         tier = MatchTier.PARTIAL_PREFIX,
-                        score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord, ctxBigram),
+                        score = computeUnigramScore(
+                            entry, previousCommittedWord, bonus = 0L,
+                            previousPreviousCommittedWord, ctxBigram,
+                            hasUnigrams, hasBigrams, hasTrigrams
+                        ),
                         consumedRawCount = consumedRaw
                     )
                     added++
@@ -619,6 +670,18 @@ class ZhuyinEngine(
                 }
             }
         }
+
+        markStage("partial")
+        // Two-phase delivery on slow queries only: basic candidates go out
+        // now, prediction stages merge in afterwards. Fast queries skip
+        // this entirely so the candidate bar renders once, not twice.
+        if (onPartialResult != null && lockedReading == null &&
+            (System.nanoTime() - queryStartedNs) / 1_000_000 >= PARTIAL_RESULT_MIN_MS &&
+            shouldContinue()
+        ) {
+            onPartialResult(buildQueryResult(bestByWordAndReading, lockedReading, maxResults))
+        }
+        if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 3.5 Prefix completions （增量預判）: longer words whose grid code
         // starts with everything typed so far, so the intended word pops
@@ -631,24 +694,30 @@ class ZhuyinEngine(
         if (!isExactMode && parsed.phoneticLength >= 2 &&
             !parsed.crossesManualBreak(0, parsed.phoneticLength)
         ) {
-            val completionHits = dictLookup.queryByGridCodePrefix(parsed.digitString, 80)
+            val completionHits = dictLookup.queryByGridCodePrefix(parsed.digitString, PREFIX_QUERY_LIMIT)
             val scored = ArrayList<Pair<DictEntry, Long>>(completionHits.size)
             for (hit in completionHits) {
                 val entry = buildEntryFromHit(hit, layout) ?: continue
                 if (!parsed.matchesEntryPrefix(entry)) continue
                 var score = kotlin.math.ln(entry.baseFreq + 1.0)
                 if (!previousCommittedWord.isNullOrEmpty()) {
-                    score += (ctxBigram[entry.word] ?: 0.0) +
-                        NEURAL_ASSOC_WEIGHT *
-                        dictLookup.neuralScore(previousCommittedWord, entry.word)
-                    if (userFreqStore.hasBigrams) {
-                        score += userFreqStore.personalBigramScore(
+                    // Context is capped: it reranks plausible completions,
+                    // it must not lift a rare word over a common one.
+                    var ctx = (ctxBigram[entry.word] ?: 0.0)
+                        .coerceIn(0.0, CORPUS_PMI_CLAMP) +
+                        NEURAL_ASSOC_WEIGHT * dictLookup.neuralScore(
                             previousCommittedWord, entry.word
-                        )
+                        ).coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP)
+                    if (hasBigrams) {
+                        ctx += userFreqStore.personalBigramScore(
+                            previousCommittedWord, entry.word
+                        ).coerceAtMost(PERSONAL_CTX_SCORE_CAP)
                     }
+                    score += ctx.coerceAtMost(COMPLETION_CTX_CAP)
                 }
-                if (userFreqStore.hasUnigrams) {
+                if (hasUnigrams) {
                     score += userFreqStore.personalUnigramScore(entry.word, entry.zhuyin)
+                        .coerceAtMost(PERSONAL_CTX_SCORE_CAP)
                 }
                 // Slight penalty per untyped key: among near-equal scores
                 // the completion needing fewer remaining keys wins.
@@ -667,6 +736,7 @@ class ZhuyinEngine(
             }
         }
 
+        markStage("prefix")
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 4. Initials-only （首音簡拼）: one key per syllable, e.g. ㄋㄏ -> 你好.
@@ -686,22 +756,86 @@ class ZhuyinEngine(
                 consider(
                     entry = entry,
                     tier = MatchTier.INITIALS,
-                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord, ctxBigram),
+                    score = computeUnigramScore(
+                        entry, previousCommittedWord, bonus = 0L,
+                        previousPreviousCommittedWord, ctxBigram,
+                        hasUnigrams, hasBigrams, hasTrigrams
+                    ),
                     consumedRawCount = fullRawCount
                 )
             }
         }
 
+        // 5. Order-tolerant matches （順序容錯）: adjacent symbols typed in
+        // the wrong order inside a syllable (ㄛㄨˇ -> ㄨㄛˇ 我）, Gboard-style.
+        // One batched exact lookup for all transposed variants, lowest
+        // tier plus a score penalty, so correctly-ordered candidates
+        // always win and rapid typing pays at most one extra indexed query.
+        if (lockedReading == null && parsed.phoneticLength in 2..MAX_ORDER_TOLERANT_LEN &&
+            shouldContinue()
+        ) {
+            addOrderTolerantCandidates(
+                tokens = tokens,
+                parsed = parsed,
+                layout = layout,
+                isExactMode = isExactMode,
+                previousCommittedWord = previousCommittedWord,
+                previousPreviousCommittedWord = previousPreviousCommittedWord,
+                ctxBigram = ctxBigram,
+                hasUnigrams = hasUnigrams,
+                hasBigrams = hasBigrams,
+                hasTrigrams = hasTrigrams,
+                fullRawCount = fullRawCount,
+                consider = { entry, tier, score, consumed ->
+                    consider(entry, tier, score, consumed)
+                }
+            )
+        }
+        markStage("initials+order")
+
+        var result = buildQueryResult(bestByWordAndReading, lockedReading, maxResults)
+        markStage("finalize")
+
+        if (result.candidates.isEmpty() && enableFuzzyCorrection && lockedReading == null) {
+            val fuzzy = tryFuzzyAdjacentCorrection(
+                layout = layout,
+                tokens = tokens,
+                toneFilter = toneFilter,
+                maxResults = maxResults,
+                previousCommittedWord = previousCommittedWord,
+                autoSegment = autoSegment,
+                useFullKeyboard = useFullKeyboard,
+                previousPreviousCommittedWord = previousPreviousCommittedWord,
+                shouldContinue = shouldContinue
+            )
+            if (fuzzy != null && fuzzy.candidates.isNotEmpty()) {
+                result = fuzzy
+            }
+        }
+
+        synchronized(cacheLock) {
+            queryCache[cacheKey] = result
+        }
+        return result
+    }
+
+    /**
+     * Sorts, dedupes and truncates the accumulated candidates. Shared by
+     * the final result and the two-phase partial delivery.
+     */
+    private fun buildQueryResult(
+        bestByWordAndReading: Map<String, Candidate>,
+        lockedReading: String?,
+        maxResults: Int
+    ): QueryResult {
         val sortedAll = bestByWordAndReading.values.sortedWith(CANDIDATE_COMPARATOR)
         val readings = buildGroupedReadings(sortedAll)
         val readingSet = readings.toHashSet()
-
         val finalCandidates = if (lockedReading != null && lockedReading in readingSet) {
             sortedAll.filter { it.entry.zhuyin == lockedReading }
         } else {
             sortedAll
         }
-
         val dedupedWords = ArrayList<Candidate>(minOf(finalCandidates.size, maxResults))
         val seenWords = HashSet<String>(maxResults)
         for (cand in finalCandidates) {
@@ -730,33 +864,122 @@ class ZhuyinEngine(
                 }
             }
         }
-
-        var result = QueryResult(
+        return QueryResult(
             readings = readings,
             candidates = dedupedWords,
-            hasFirstToneMatches = hasFirstToneMatches
+            hasFirstToneMatches = sortedAll.any { it.entry.lastTone == ZhuyinTone.FIRST }
         )
+    }
 
-        if (result.candidates.isEmpty() && enableFuzzyCorrection && lockedReading == null) {
-            val fuzzy = tryFuzzyAdjacentCorrection(
-                layout = layout,
-                tokens = tokens,
-                toneFilter = toneFilter,
-                maxResults = maxResults,
-                previousCommittedWord = previousCommittedWord,
-                autoSegment = autoSegment,
-                useFullKeyboard = useFullKeyboard,
-                previousPreviousCommittedWord = previousPreviousCommittedWord
-            )
-            if (fuzzy != null && fuzzy.candidates.isNotEmpty()) {
-                result = fuzzy
+    /**
+     * Order-tolerant candidates （順序容錯）: one adjacent transposition of
+     * phonetic tokens, e.g. ㄛㄨˇ typed for ㄨㄛˇ （我）, or the same two
+     * 9-grid keys in reverse order. Only variants that recompose into a
+     * dictionary reading covering the whole input are offered, in the
+     * lowest tier with a score penalty, so correctly-ordered input always
+     * ranks first. A tone anchor typed between the two symbols (ㄛˇㄨ) is
+     * tolerated too: it stays anchored after the swapped pair.
+     *
+     * Cost bound: at most phoneticLength-1 variant codes in ONE batched
+     * indexed lookup (9-grid) or a few capped exact lookups (41-key,
+     * only class-inversion pairs), all served by the store LRU cache.
+     */
+    private fun addOrderTolerantCandidates(
+        tokens: List<InputToken>,
+        parsed: ParsedInput,
+        layout: ZhuyinLayoutPreset,
+        isExactMode: Boolean,
+        previousCommittedWord: String?,
+        previousPreviousCommittedWord: String?,
+        ctxBigram: Map<String, Double>,
+        hasUnigrams: Boolean,
+        hasBigrams: Boolean,
+        hasTrigrams: Boolean,
+        fullRawCount: Int,
+        consider: (DictEntry, MatchTier, Long, Int) -> Unit
+    ) {
+        // Raw positions of phonetic tokens, in order.
+        val phoneticRawPositions = ArrayList<Int>(parsed.phoneticLength)
+        for (i in tokens.indices) {
+            val t = tokens[i]
+            if (t is InputToken.Digit || t is InputToken.ExactSymbol) {
+                phoneticRawPositions.add(i)
             }
         }
+        if (phoneticRawPositions.size != parsed.phoneticLength) return
 
-        synchronized(cacheLock) {
-            queryCache[cacheKey] = result
+        data class Variant(val tokens: List<InputToken>, val code: String)
+
+        val variants = ArrayList<Variant>(parsed.phoneticLength)
+        for (i in 0 until parsed.phoneticLength - 1) {
+            // Never transpose across a manual syllable break: the user
+            // segmented there on purpose.
+            if (parsed.manualBreaks.getOrElse(i + 1) { false }) continue
+            val a = parsed.phoneticTokens[i]
+            val b = parsed.phoneticTokens[i + 1]
+            if (isExactMode) {
+                val sa = (a as? InputToken.ExactSymbol)?.symbol ?: continue
+                val sb = (b as? InputToken.ExactSymbol)?.symbol ?: continue
+                // Only fix a genuine class inversion (rime/medial typed
+                // before medial/initial) whose swap is class-ascending;
+                // normal syllable boundaries are not "errors" to repair.
+                if (ZhuyinLayout.symbolClassRank(sa) <= ZhuyinLayout.symbolClassRank(sb)) {
+                    continue
+                }
+            } else {
+                // 9-grid: same key twice transposes to itself, skip.
+                if (a.keyCodeFor(layout) == b.keyCodeFor(layout)) continue
+            }
+            val variantTokens = tokens.toMutableList()
+            val ra = phoneticRawPositions[i]
+            val rb = phoneticRawPositions[i + 1]
+            variantTokens[ra] = b
+            variantTokens[rb] = a
+            // Tone typed between the pair (ㄛˇㄨ): move the anchor after
+            // the swapped pair so its tone value is still validated.
+            if (rb == ra + 2 && tokens[ra + 1] is InputToken.ToneAnchor) {
+                variantTokens[ra + 1] = a
+                variantTokens[rb] = tokens[ra + 1]
+            }
+            val variantParsed = ParsedInput.parse(variantTokens, layout)
+            val code = if (isExactMode) variantParsed.phoneticString
+            else variantParsed.digitString
+            if (code.isEmpty()) continue
+            if (!isExactMode && code == parsed.digitString) continue
+            if (isExactMode && code == parsed.phoneticString) continue
+            variants.add(Variant(variantTokens, code))
         }
-        return result
+        if (variants.isEmpty()) return
+
+        val hitsByCode: Map<String, List<DictHit>> = if (isExactMode) {
+            variants.map { it.code }.distinct()
+                .associateWith { dictLookup.queryByBaseReading(it, ORDER_TOLERANT_QUERY_LIMIT) }
+        } else {
+            dictLookup.queryByGridCodes(
+                variants.map { it.code }, ORDER_TOLERANT_QUERY_LIMIT
+            )
+        }
+
+        for (variant in variants) {
+            val variantParsed = ParsedInput.parse(variant.tokens, layout)
+            if (variantParsed.crossesManualBreak(0, variantParsed.phoneticLength)) continue
+            for (hit in hitsByCode[variant.code] ?: emptyList()) {
+                val entry = buildEntryFromHit(hit, layout) ?: continue
+                if (!variantParsed.matchesEntryAt(entry, 0, variantParsed.phoneticLength)) {
+                    continue
+                }
+                consider(
+                    entry,
+                    MatchTier.ORDER_TOLERANT,
+                    computeUnigramScore(
+                        entry, previousCommittedWord, bonus = 0L,
+                        previousPreviousCommittedWord, ctxBigram,
+                        hasUnigrams, hasBigrams, hasTrigrams
+                    ) - ORDER_TOLERANT_PENALTY,
+                    fullRawCount
+                )
+            }
+        }
     }
 
     private fun tryFuzzyAdjacentCorrection(
@@ -767,7 +990,8 @@ class ZhuyinEngine(
         previousCommittedWord: String?,
         autoSegment: Boolean,
         useFullKeyboard: Boolean,
-        previousPreviousCommittedWord: String? = null
+        previousPreviousCommittedWord: String? = null,
+        shouldContinue: () -> Boolean = { true }
     ): QueryResult? {
         val phoneticPositions = ArrayList<Int>(tokens.size)
         for (i in tokens.indices) {
@@ -805,6 +1029,9 @@ class ZhuyinEngine(
         val aggregated = LinkedHashMap<String, Candidate>(64)
 
         fun collectVariant(variantTokens: List<InputToken>, penalty: Long) {
+            // Fuzzy correction runs many sub-queries; a stale keystroke
+            // must stop paying for them immediately (rapid typing).
+            if (!shouldContinue()) return
             val subResult = query(
                 tokens = variantTokens,
                 toneFilter = toneFilter,
@@ -814,7 +1041,8 @@ class ZhuyinEngine(
                 autoSegment = autoSegment,
                 enableFuzzyCorrection = false,
                 useFullKeyboard = useFullKeyboard,
-                previousPreviousCommittedWord = previousPreviousCommittedWord
+                previousPreviousCommittedWord = previousPreviousCommittedWord,
+                shouldContinue = shouldContinue
             )
             for (cand in subResult.candidates) {
                 if (cand.tier != MatchTier.EXACT && cand.tier != MatchTier.VITERBI_SENTENCE) continue
@@ -1047,7 +1275,10 @@ class ZhuyinEngine(
         previousCommittedWord: String?,
         bonus: Long,
         previousPreviousCommittedWord: String? = null,
-        ctxBigram: Map<String, Double> = emptyMap()
+        ctxBigram: Map<String, Double> = emptyMap(),
+        hasUnigrams: Boolean = true,
+        hasBigrams: Boolean = true,
+        hasTrigrams: Boolean = true
     ): Long {
         // Log-scaled: one selection boosts ~55k (visible but not dominating
         // a 700k-frequency word), ten selections ~190k, then saturates.
@@ -1056,27 +1287,28 @@ class ZhuyinEngine(
         // The has* guards skip synchronized store lookups (and their key
         // string allocations) entirely for users with no personal data yet;
         // this runs for every exact/partial hit on every keystroke.
-        val unigramBoost = if (userFreqStore.hasUnigrams) {
+        // Every boost below is capped: personal habit and corpus context
+        // may rerank plausible candidates, but must never wash a rare
+        // word above a common one typed with the correct reading.
+        val unigramBoost = if (hasUnigrams) {
             (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
-                USER_UNIGRAM_WEIGHT).toLong()
+                USER_UNIGRAM_WEIGHT).toLong().coerceAtMost(USER_UNIGRAM_BOOST_CAP)
         } else {
             0L
         }
-        val bigramBoost = if (!previousCommittedWord.isNullOrEmpty() &&
-            userFreqStore.hasBigrams
-        ) {
+        val bigramBoost = if (!previousCommittedWord.isNullOrEmpty() && hasBigrams) {
             (userFreqStore.personalBigramScore(previousCommittedWord, entry.word) *
-                USER_BIGRAM_WEIGHT).toLong()
+                USER_BIGRAM_WEIGHT).toLong().coerceAtMost(USER_BIGRAM_BOOST_CAP)
         } else {
             0L
         }
         val trigramBoost = if (!previousCommittedWord.isNullOrEmpty() &&
             !previousPreviousCommittedWord.isNullOrEmpty() &&
-            userFreqStore.hasTrigrams
+            hasTrigrams
         ) {
             (userFreqStore.personalTrigramScore(
                 previousPreviousCommittedWord, previousCommittedWord, entry.word
-            ) * USER_TRIGRAM_WEIGHT).toLong()
+            ) * USER_TRIGRAM_WEIGHT).toLong().coerceAtMost(USER_TRIGRAM_BOOST_CAP)
         } else {
             0L
         }
@@ -1085,10 +1317,12 @@ class ZhuyinEngine(
         // Bigram PMI is capped at 4.0, so this boost tops out near the
         // personal-bigram scale without swamping raw frequency.
         val corpusCtxBoost = if (!previousCommittedWord.isNullOrEmpty()) {
-            (((ctxBigram[entry.word] ?: 0.0) +
-                NEURAL_ASSOC_WEIGHT *
-                dictLookup.neuralScore(previousCommittedWord, entry.word)) *
-                CORPUS_CTX_WEIGHT).toLong()
+            val ctx = (ctxBigram[entry.word] ?: 0.0).coerceIn(0.0, CORPUS_PMI_CLAMP) +
+                NEURAL_ASSOC_WEIGHT * dictLookup.neuralScore(
+                    previousCommittedWord, entry.word
+                ).coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP)
+            (ctx * CORPUS_CTX_WEIGHT).toLong()
+                .coerceIn(-CORPUS_CTX_BOOST_CAP, CORPUS_CTX_BOOST_CAP)
         } else {
             0L
         }
@@ -1113,6 +1347,22 @@ class ZhuyinEngine(
         private const val COMPLETION_REMAINING_KEY_PENALTY = 0.15
         private const val MAX_COMPLETION_CANDIDATES = 24
         private const val RESERVED_COMPLETION_SLOTS = 6
+        private const val PREFIX_QUERY_LIMIT = 48
+        private const val PARTIAL_RESULT_MIN_MS = 8L
+        private const val MAX_ORDER_TOLERANT_LEN = 16
+        private const val ORDER_TOLERANT_PENALTY = 60_000L
+        private const val ORDER_TOLERANT_QUERY_LIMIT = 8
+        // Ranking guardrails: context/model/personal influence is capped
+        // so common words typed correctly cannot be washed out by
+        // big-data statistics or runaway learning counts.
+        private const val CORPUS_PMI_CLAMP = 4.0
+        private const val NEURAL_SCORE_CLAMP = 3.0
+        private const val CORPUS_CTX_BOOST_CAP = 25_000L
+        private const val USER_UNIGRAM_BOOST_CAP = 240_000L
+        private const val USER_BIGRAM_BOOST_CAP = 200_000L
+        private const val USER_TRIGRAM_BOOST_CAP = 260_000L
+        private const val COMPLETION_CTX_CAP = 3.0
+        private const val PERSONAL_CTX_SCORE_CAP = 2.5
 
         /**
          * Renders input tokens as human-readable Zhuyin symbols only — NEVER emits internal

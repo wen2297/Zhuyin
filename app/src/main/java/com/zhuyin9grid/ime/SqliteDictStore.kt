@@ -49,11 +49,18 @@ interface DictLookup {
         emptyList()
 
     /** Neural-model predicted next words for [prevWord], best score first. */
-    fun neuralTopNext(prevWord: String, limit: Int = 60): List<Pair<String, Double>> =
-        emptyList()
+    fun neuralTopNext(
+        prevWord: String,
+        limit: Int = 60,
+        shouldContinue: () -> Boolean = { true }
+    ): List<Pair<String, Double>> = emptyList()
 
     /** Highest dictionary frequency for [word] (0 when unknown). */
     fun queryWordFreq(word: String): Int = 0
+
+    /** Batch [queryWordFreq]: one round-trip for association reranking. */
+    fun queryWordFreqs(words: Collection<String>): Map<String, Int> =
+        words.associateWith { queryWordFreq(it) }
 
     fun queryByBaseReading(baseReading: String, limit: Int = 40): List<DictHit>
     fun queryAssociations(firstChar: String, limit: Int = 15): List<String>
@@ -124,9 +131,9 @@ class SqliteDictStore(context: Context) : DictLookup {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<DictHit>>?) =
             size > 1024
     }
-    private val bigramCache = object : LinkedHashMap<String, Double>(512, 0.75f, true) {
+    private val bigramCache = object : LinkedHashMap<String, Double>(4096, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?) =
-            size > 512
+            size > 4096
     }
     private val bigramNextCache =
         object : LinkedHashMap<String, List<Pair<String, Double>>>(256, 0.75f, true) {
@@ -503,12 +510,20 @@ class SqliteDictStore(context: Context) : DictLookup {
             // Range scan on the (grid_code, freq DESC) index: codes strictly
             // between prefix and prefix+'{' are exactly the longer codes
             // starting with prefix (key codes are digits / 'A', all < '{').
-            val result = runCatching {
+            // ORDER BY freq over a 2-key range forces SQLite to visit and
+            // sort every row in the range on every keystroke. Two-step:
+            // first pass adds a frequency floor, so the sort only handles
+            // plausible completions (freq is in the index, filtered before
+            // any table lookup); if that already fills the limit it IS the
+            // exact top-limit. Only sparse prefixes fall back to the full
+            // scan, and those ranges are small or cache-served afterwards.
+            fun runPrefixQuery(freqFloor: Int): List<DictHit> = runCatching {
                 val out = ArrayList<DictHit>(minOf(limit, 32))
                 database.rawQuery(
                     "SELECT word, reading, freq FROM entries " +
-                        "WHERE $column > ? AND $column < ? ORDER BY freq DESC LIMIT ?",
-                    arrayOf(prefix, prefix + "{", limit.toString())
+                        "WHERE $column > ? AND $column < ? AND freq >= ? " +
+                        "ORDER BY freq DESC LIMIT ?",
+                    arrayOf(prefix, prefix + "{", freqFloor.toString(), limit.toString())
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
                         out.add(DictHit(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
@@ -516,6 +531,8 @@ class SqliteDictStore(context: Context) : DictLookup {
                 }
                 out
             }.getOrElse { emptyList() }
+            val floored = runPrefixQuery(PREFIX_FREQ_FLOOR)
+            val result = if (floored.size >= limit) floored else runPrefixQuery(0)
             synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
             result
         }
@@ -549,11 +566,15 @@ class SqliteDictStore(context: Context) : DictLookup {
         return result
     }
 
-    override fun neuralTopNext(prevWord: String, limit: Int): List<Pair<String, Double>> {
+    override fun neuralTopNext(
+        prevWord: String,
+        limit: Int,
+        shouldContinue: () -> Boolean
+    ): List<Pair<String, Double>> {
         val model = cachedNeuralModel ?: NeuralModel.get(appContext)?.also {
             cachedNeuralModel = it
         } ?: return emptyList()
-        return model.topNext(prevWord, limit)
+        return model.topNext(prevWord, limit, shouldContinue)
     }
 
     override fun queryWordFreq(word: String): Int {
@@ -573,6 +594,49 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
         synchronized(wordFreqCache) { wordFreqCache[word] = freq }
         return freq
+    }
+
+    override fun queryWordFreqs(words: Collection<String>): Map<String, Int> {
+        if (words.isEmpty()) return emptyMap()
+        val out = HashMap<String, Int>(words.size * 2)
+        val missing = ArrayList<String>()
+        synchronized(wordFreqCache) {
+            for (word in words) {
+                val cached = wordFreqCache[word]
+                if (cached != null) out[word] = cached else missing.add(word)
+            }
+        }
+        if (missing.isNotEmpty()) {
+            rwLock.read {
+                val database = db
+                if (database != null && database.isOpen) {
+                    // Chunked IN (...) with GROUP BY: one round-trip per
+                    // chunk instead of one point query per predicted word.
+                    for (chunk in missing.chunked(200)) {
+                        val placeholders = chunk.joinToString(",") { "?" }
+                        runCatching {
+                            database.rawQuery(
+                                "SELECT word, MAX(freq) FROM entries " +
+                                    "WHERE word IN ($placeholders) GROUP BY word",
+                                chunk.toTypedArray()
+                            ).use { cursor ->
+                                while (cursor.moveToNext()) {
+                                    out[cursor.getString(0)] = cursor.getInt(1)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            synchronized(wordFreqCache) {
+                for (word in missing) {
+                    val freq = out[word] ?: 0
+                    out[word] = freq
+                    wordFreqCache[word] = freq
+                }
+            }
+        }
+        return out
     }
 
     /**
@@ -1142,6 +1206,7 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val META_GRID_CODE_LAYOUT = "grid_code_layout"
         private const val META_DERIVED_VERSION = "derived_version"
         private const val DERIVED_VERSION = 2
+        private const val PREFIX_FREQ_FLOOR = 3_000
         private val BIGRAM_ASSETS = listOf(
             "bigrams.tsv", "bigrams_2.tsv", "bigrams_3.tsv",
             "bigrams_4.tsv", "bigrams_5.tsv", "bigrams_6.tsv"

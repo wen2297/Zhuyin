@@ -51,34 +51,70 @@ class NeuralModel private constructor(
      * dim 48); results are cached per previous word, and callers run this
      * off the main thread after a commit, never per keystroke.
      */
-    fun topNext(prevWord: String, limit: Int): List<Pair<String, Double>> {
+    fun topNext(
+        prevWord: String,
+        limit: Int,
+        shouldContinue: () -> Boolean = { true }
+    ): List<Pair<String, Double>> {
         if (limit <= 0) return emptyList()
         synchronized(topNextCache) { topNextCache[prevWord]?.let { return it.take(limit) } }
         val pi = vocabIndex[prevWord] ?: return emptyList()
         val pOff = pi * dim
-        // Bounded min-heap of (score, vocabIndex); vocab is large, limit small.
-        val heap = java.util.PriorityQueue<Pair<Int, Int>>(limit + 1) { a, b ->
-            a.first.compareTo(b.first)
+        // Bounded primitive min-heap (parallel arrays, no per-word Pair
+        // allocation over the whole vocabulary); vocab large, limit small.
+        val heapScores = IntArray(limit)
+        val heapIdx = IntArray(limit)
+        var heapSize = 0
+        fun heapPush(score: Int, idx: Int) {
+            var pos = heapSize++
+            heapScores[pos] = score
+            heapIdx[pos] = idx
+            while (pos > 0) {
+                val parent = (pos - 1) / 2
+                if (heapScores[parent] <= heapScores[pos]) break
+                val ts = heapScores[parent]; heapScores[parent] = heapScores[pos]; heapScores[pos] = ts
+                val ti = heapIdx[parent]; heapIdx[parent] = heapIdx[pos]; heapIdx[pos] = ti
+                pos = parent
+            }
+        }
+        fun heapReplaceTop(score: Int, idx: Int) {
+            heapScores[0] = score
+            heapIdx[0] = idx
+            var pos = 0
+            while (true) {
+                val left = pos * 2 + 1
+                val right = left + 1
+                var smallest = pos
+                if (left < heapSize && heapScores[left] < heapScores[smallest]) smallest = left
+                if (right < heapSize && heapScores[right] < heapScores[smallest]) smallest = right
+                if (smallest == pos) break
+                val ts = heapScores[smallest]; heapScores[smallest] = heapScores[pos]; heapScores[pos] = ts
+                val ti = heapIdx[smallest]; heapIdx[smallest] = heapIdx[pos]; heapIdx[pos] = ti
+                pos = smallest
+            }
         }
         val vocabSize = vocabIndex.size
         for (ni in 0 until vocabSize) {
             if (ni == pi) continue
+            // Abortable: if the user already typed the next key, this
+            // association scan must not keep competing for CPU.
+            if ((ni and 0xFFF) == 0 && !shouldContinue()) return emptyList()
             val nOff = ni * dim
             var sum = 0
             for (i in 0 until dim) {
                 sum += contextEmb[pOff + i].toInt() * candidateEmb[nOff + i].toInt()
             }
-            if (heap.size < limit) {
-                heap.add(sum to ni)
-            } else if (sum > heap.peek()!!.first) {
-                heap.poll()
-                heap.add(sum to ni)
+            if (heapSize < limit) {
+                heapPush(sum, ni)
+            } else if (sum > heapScores[0]) {
+                heapReplaceTop(sum, ni)
             }
         }
-        val out = heap
-            .sortedByDescending { it.first }
-            .mapNotNull { (sum, ni) ->
-                vocabWords.getOrNull(ni)?.let { it to sum * scale.toDouble() }
+        val out = (0 until heapSize)
+            .sortedByDescending { heapScores[it] }
+            .mapNotNull { pos ->
+                vocabWords.getOrNull(heapIdx[pos])
+                    ?.let { it to heapScores[pos] * scale.toDouble() }
             }
         synchronized(topNextCache) { topNextCache[prevWord] = out }
         return out

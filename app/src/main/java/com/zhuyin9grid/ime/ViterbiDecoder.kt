@@ -194,7 +194,8 @@ class ViterbiDecoder(
         previousPreviousCommittedWord: String? = null,
         exactMode: Boolean = false,
         beamSize: Int = DEFAULT_BEAM_SIZE,
-        maxEdgeLen: Int = MAX_EDGE_LEN
+        maxEdgeLen: Int = MAX_EDGE_LEN,
+        shouldContinue: () -> Boolean = { true }
     ): List<DecodedSentence> {
         val n = parsed.phoneticLength
         if (n < 2 || n > MAX_DECODE_LEN) return emptyList()
@@ -223,6 +224,9 @@ class ViterbiDecoder(
         val neuralScoreCache = HashMap<String, Double>()
 
         for (start in 0 until n) {
+            // Rapid typing: a stale decode aborts between positions
+            // instead of finishing work whose result will be discarded.
+            if (!shouldContinue()) return emptyList()
             val states = dp[start]
             if (states.isEmpty()) continue
             val maxEnd = minOf(n, start + maxEdgeLen)
@@ -252,8 +256,8 @@ class ViterbiDecoder(
                     // Log-scaled learning: first selections matter most,
                     // repeated selection saturates instead of dominating.
                     val unigramBoost = if (userFreqStore.hasUnigrams) {
-                        userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
-                            USER_UNIGRAM_SCORE
+                        (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
+                            USER_UNIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                     } else {
                         0.0
                     }
@@ -273,22 +277,26 @@ class ViterbiDecoder(
                         var bigramBoost = 0.0
                         if (!prevWord.isNullOrEmpty()) {
                             if (userFreqStore.hasBigrams) {
-                                bigramBoost += userFreqStore.personalBigramScore(
+                                bigramBoost += (userFreqStore.personalBigramScore(
                                     prevWord, entry.word
-                                ) * USER_BIGRAM_SCORE
+                                ) * USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                             }
                             if (!prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
-                                bigramBoost += userFreqStore.personalTrigramScore(
+                                bigramBoost += (userFreqStore.personalTrigramScore(
                                     prev2Word, prevWord, entry.word
-                                ) * USER_TRIGRAM_SCORE
+                                ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                             }
                             val corpusKey = "$prevWord\t${entry.word}"
+                            // Guardrails: corpus/model terms are clamped so
+                            // big-data statistics rerank plausible segments
+                            // without washing out common-word readings.
                             bigramBoost += bigramScoreCache.getOrPut(corpusKey) {
                                 lookup.bigramScore(prevWord, entry.word)
-                            } * CORPUS_BIGRAM_WEIGHT
+                            }.coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT
                             bigramBoost += neuralScoreCache.getOrPut(corpusKey) {
                                 lookup.neuralScore(prevWord, entry.word)
-                            } * NEURAL_WEIGHT
+                            }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
+                                NEURAL_WEIGHT
                         }
                         target.add(BeamState(prev.segments + entry, prev.score + nodeScore + bigramBoost))
                     }
@@ -360,5 +368,8 @@ class ViterbiDecoder(
         // On-device neural embedding model (see NeuralModel): eval
         // 57.8% -> 62.0% top-1 at weight 0.2, int8-quantized unchanged.
         private const val NEURAL_WEIGHT = 0.3
+        private const val CORPUS_PMI_CLAMP = 4.0
+        private const val NEURAL_SCORE_CLAMP = 3.0
+        private const val PERSONAL_SCORE_CAP = 6.0
     }
 }

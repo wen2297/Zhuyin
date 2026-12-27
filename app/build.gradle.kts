@@ -85,14 +85,31 @@ android {
     }
 
     buildTypes {
+        // The Releases APK is built by CI as assembleDebug (the workflow
+        // file cannot be changed from here), so the debug build type IS
+        // the shipped build. A stock debuggable, unoptimized debug build
+        // is measurably slower on device (ART debuggable mode, no R8
+        // inlining/shrinking) and was a real part of the typing lag, so
+        // ship an optimized build under the debug variant name. Signing
+        // is unchanged (localDev keystore if present, otherwise the
+        // default debug key), so install/upgrade behaviour does not
+        // change with this.
         debug {
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
             val localDev = signingConfigs.findByName("localDev")
             if (localDev != null) {
                 signingConfig = localDev
             }
         }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

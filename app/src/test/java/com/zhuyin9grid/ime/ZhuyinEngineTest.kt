@@ -509,4 +509,234 @@ class ZhuyinEngineTest {
         assertTrue("八 should rise with context: $baNoCtx -> $baCtx",
             baCtx in 0 until baNoCtx)
     }
+
+    private fun woHits(): List<DictHit> = listOf(
+        DictHit("我", "ㄨㄛˇ", 400_000),
+        DictHit("窩", "ㄨㄛ", 120_000),
+        DictHit("握", "ㄨㄛˋ", 110_000),
+        DictHit("喔", "ㄛ", 90_000),
+        DictHit("我好", "ㄨㄛˇㄏㄠˇ", 200_000),
+        DictHit("好", "ㄏㄠˇ", 300_000)
+    )
+
+    @Test
+    fun orderTolerantExactSymbolsFindWo() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(woHits()))
+        // ㄛㄨˇ typed in the wrong order must still offer 我 (ㄨㄛˇ).
+        val result = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄛ'),
+                InputToken.ExactSymbol('ㄨ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+            ),
+            useFullKeyboard = true
+        )
+        val wo = result.candidates.firstOrNull { it.entry.word == "我" }
+        assertNotNull("ㄛㄨˇ should offer 我, got ${result.candidates.map { it.entry.word }}", wo)
+        assertEquals(MatchTier.ORDER_TOLERANT, wo!!.tier)
+    }
+
+    @Test
+    fun orderTolerantToneTypedInMiddleFindsWo() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(woHits()))
+        // ㄛˇㄨ: tone anchor between the transposed symbols.
+        val result = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄛ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD),
+                InputToken.ExactSymbol('ㄨ')
+            ),
+            useFullKeyboard = true
+        )
+        assertTrue(
+            "ㄛˇㄨ should offer 我, got ${result.candidates.map { it.entry.word }}",
+            result.candidates.any { it.entry.word == "我" }
+        )
+    }
+
+    @Test
+    fun correctOrderTopCandidateIsNotStolenByOrderTolerance() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(woHits()))
+        val result = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄨ'),
+                InputToken.ExactSymbol('ㄛ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+            ),
+            useFullKeyboard = true
+        )
+        assertEquals("我", result.candidates.firstOrNull()?.entry?.word)
+        assertEquals(MatchTier.EXACT, result.candidates.first().tier)
+        // No order-tolerant candidate may rank above an exact one.
+        val firstOrderIdx = result.candidates.indexOfFirst {
+            it.tier == MatchTier.ORDER_TOLERANT
+        }
+        if (firstOrderIdx >= 0) {
+            assertTrue(
+                result.candidates.take(firstOrderIdx)
+                    .all { it.tier.priority < MatchTier.ORDER_TOLERANT.priority }
+            )
+        }
+    }
+
+    @Test
+    fun orderTolerantNineGridDigitSwapFindsWo() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        // In every layout ㄨ and ㄛ are on different keys, so key order
+        // matters on the 9-grid too (HTC: ㄨ=8, ㄛ=3).
+        for (p in ZhuyinLayoutPreset.entries) {
+            assertTrue(
+                "${p.name}: ㄨ/ㄛ must be different keys for this test premise",
+                p.symbolToKey['ㄨ'] != p.symbolToKey['ㄛ']
+            )
+        }
+        val engine = ZhuyinEngine(
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(woHits(), preset)
+        )
+        val reversed = preset.encodeZhuyin("ㄛㄨ")
+        val result = engine.query(
+            reversed.map { InputToken.Digit(it) } +
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+        )
+        assertTrue(
+            "reversed 9-grid keys $reversed should offer 我, got " +
+                result.candidates.map { it.entry.word },
+            result.candidates.any {
+                it.entry.word == "我" && it.tier == MatchTier.ORDER_TOLERANT
+            }
+        )
+        val correct = engine.query(
+            preset.encodeZhuyin("ㄨㄛ").map { InputToken.Digit(it) } +
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+        )
+        assertEquals("我", correct.candidates.firstOrNull()?.entry?.word)
+        assertEquals(MatchTier.EXACT, correct.candidates.first().tier)
+    }
+
+    @Test
+    fun orderTolerantMultiSyllablePhrase() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(woHits()))
+        // ㄛㄨˇㄏㄠˇ (first syllable transposed) -> 我好
+        val result = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄛ'),
+                InputToken.ExactSymbol('ㄨ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD),
+                InputToken.ExactSymbol('ㄏ'),
+                InputToken.ExactSymbol('ㄠ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+            ),
+            useFullKeyboard = true
+        )
+        assertTrue(
+            "ㄛㄨˇㄏㄠˇ should offer 我好, got ${result.candidates.map { it.entry.word }}",
+            result.candidates.any { it.entry.word == "我好" }
+        )
+    }
+
+    @Test
+    fun orderTolerantDoesNotInventReadings() {
+        // ㄛㄚˇ: neither order is a valid syllable with a dictionary entry;
+        // tolerance must not hallucinate a candidate.
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(woHits()))
+        val result = engine.query(
+            listOf(
+                InputToken.ExactSymbol('ㄛ'),
+                InputToken.ExactSymbol('ㄚ'),
+                InputToken.ToneAnchor(ZhuyinTone.THIRD)
+            ),
+            useFullKeyboard = true
+        )
+        assertTrue(
+            "no order-tolerant candidate expected, got " +
+                result.candidates.map { it.entry.word to it.tier },
+            result.candidates.none { it.tier == MatchTier.ORDER_TOLERANT }
+        )
+    }
+
+    @Test
+    fun corpusContextCannotWashRareWordOverCommonWord() {
+        // Guardrail: even a maximal corpus-bigram PMI for a rare homophone
+        // must not push it above the common word typed correctly.
+        val hits = listOf(
+            DictHit("巴", "ㄅㄚ", 60_000),
+            DictHit("芭", "ㄅㄚ", 2_000)
+        )
+        val engine = ZhuyinEngine(
+            dictLookup = FakeDictLookup(
+                hits,
+                bigrams = mapOf(("你" to "芭") to 4.0)
+            )
+        )
+        val code = ZhuyinLayoutPreset.HTC_TOUCHPAL_11.encodeZhuyin("ㄅㄚ")
+        val result = engine.queryKeyCodes(code, previousCommittedWord = "你")
+        assertEquals(
+            "common 巴 must stay first, got ${result.candidates.map { it.entry.word }}",
+            "巴",
+            result.candidates.firstOrNull()?.entry?.word
+        )
+    }
+
+    @Test
+    fun personalLearningBoostSaturatesBelowCommonWord() {
+        // Guardrail: runaway learning counts saturate (log + cap); a rare
+        // word selected hundreds of times still cannot bury a very common
+        // homophone the user did not choose.
+        val hits = listOf(
+            DictHit("巴", "ㄅㄚ", 500_000),
+            DictHit("芭", "ㄅㄚ", 2_000)
+        )
+        val userStore = InMemoryUserFrequencyStore()
+        repeat(500) { userStore.incrementUnigramCount("芭", "ㄅㄚ") }
+        val engine = ZhuyinEngine(
+            userFreqStore = userStore,
+            dictLookup = FakeDictLookup(hits)
+        )
+        val code = ZhuyinLayoutPreset.HTC_TOUCHPAL_11.encodeZhuyin("ㄅㄚ")
+        val result = engine.queryKeyCodes(code)
+        assertEquals("巴", result.candidates.firstOrNull()?.entry?.word)
+    }
+
+    @Test
+    fun staleQueryAbortsInsteadOfComputing() {
+        // Rapid typing: a superseded query must stop, not finish all
+        // stages and discard the result afterwards.
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        val code = ZhuyinLayoutPreset.HTC_TOUCHPAL_11.encodeZhuyin("ㄋㄧㄏㄠ")
+        val result = engine.query(
+            tokens = code.map { InputToken.Digit(it) },
+            shouldContinue = { false }
+        )
+        assertTrue(result.candidates.isEmpty())
+    }
+
+    @Test
+    fun rapidTypingSimulationOnlyLatestStateNeedsFullDecode() {
+        // Simulate a burst: every intermediate prefix is queried with a
+        // generation that is already stale except the last one. Stale
+        // queries must return empty (aborted), the latest must decode.
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        val full = ZhuyinLayoutPreset.HTC_TOUCHPAL_11.encodeZhuyin("ㄋㄧㄏㄠ")
+        var generation = 0L
+        val results = ArrayList<QueryResult>()
+        for (len in 1..full.length) {
+            val myGen = ++generation
+            // Next keystroke already arrived before this query ran,
+            // except for the final state.
+            val stale = len < full.length
+            if (stale) generation++
+            results.add(
+                engine.query(
+                    tokens = full.substring(0, len).map { InputToken.Digit(it) },
+                    shouldContinue = { myGen == generation }
+                )
+            )
+        }
+        assertTrue(
+            "intermediate stale states must abort",
+            results.dropLast(1).all { it.candidates.isEmpty() }
+        )
+        assertEquals("你好", results.last().candidates.firstOrNull()?.entry?.word)
+    }
 }

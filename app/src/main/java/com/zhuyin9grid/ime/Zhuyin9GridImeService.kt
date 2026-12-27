@@ -35,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -72,6 +73,19 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var layoutRebuildJob: Job? = null
     private var queryJob: Job? = null
     private var associationJob: Job? = null
+
+    // All engine queries run on ONE thread: rapid typing must never stack
+    // up parallel stale decodes competing for CPU/SQLite. A queued query
+    // whose generation is already stale is skipped without computing.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val queryDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private var associationGeneration: Long = 0L
+    private var lastKeystrokeNs: Long = 0L
+    private var lastEnterIconRes: Int = -1
+    private var lastEnterIconTint: Int = 0
+    private var lastEmojiToggleActive: Boolean? = null
+    private var lastEmojiToggleTint: Int = 0
+    private var lastKeyboardToggleState: String? = null
 
     // Deferred dictionary load: started after the first frame (or a short
     // fallback delay) so DB open / derived build / neural load never
@@ -483,6 +497,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         fullZhuyinPanelBuilt = false
         symbolsPanelBuilt = false
         abcPanelBuilt = false
+        lastEnterIconRes = -1
+        lastEmojiToggleActive = null
+        lastKeyboardToggleState = null
         lastExpandIconExpanded = null
         lastExpandedGridSignature = null
         ensureVisiblePanelBuilt(ctx)
@@ -802,8 +819,13 @@ class Zhuyin9GridImeService : InputMethodService() {
             EditorInfo.IME_ACTION_DONE -> R.drawable.ic_done to R.string.action_done
             else -> R.drawable.ic_enter to R.string.cd_action_enter
         }
-        val cd = getString(cdRes)
         val palette = currentPalette()
+        if (iconRes == lastEnterIconRes && palette.keyAccentIconTint == lastEnterIconTint) {
+            return
+        }
+        lastEnterIconRes = iconRes
+        lastEnterIconTint = palette.keyAccentIconTint
+        val cd = getString(cdRes)
         for (btn in enterIconButtons) {
             btn.setImageResource(iconRes)
             btn.imageTintList = ColorStateList.valueOf(palette.keyAccentIconTint)
@@ -1157,6 +1179,11 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun updateEmojiButtonVisual(palette: KeyboardThemePalette, cornerPx: Float = dpFloat(18)) {
         val active = currentMode == KeyboardMode.EMOJI
+        if (lastEmojiToggleActive == active && lastEmojiToggleTint == palette.toolbarActiveTint) {
+            return
+        }
+        lastEmojiToggleActive = active
+        lastEmojiToggleTint = palette.toolbarActiveTint
         btnEmojiToggle?.apply {
             background = palette.buildToolbarButtonDrawable(active, cornerPx)
             imageTintList = ColorStateList.valueOf(
@@ -2360,6 +2387,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         corner: Float = dpFloat(18)
     ) {
         val isFull = prefs.useFullKeyboard
+        val state = "$isFull|${palette.toolbarActiveTint}|${palette.toolbarIconTint}"
+        if (state == lastKeyboardToggleState) return
+        lastKeyboardToggleState = state
         btnKeyboardToggle?.apply {
             background = palette.buildToolbarButtonDrawable(isFull, corner)
             imageTintList = ColorStateList.valueOf(
@@ -2564,6 +2594,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun switchMode(mode: KeyboardMode) {
+        val startedNs = System.nanoTime()
         currentMode = mode
         isCandidatesExpanded = false
         resetAllKeyInteractions()
@@ -2576,6 +2607,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         updatePanelVisibilities()
         renderTopBarsAndCandidates()
+        android.util.Log.d(
+            "ZhuyinLatency",
+            "switchMode mode=$mode ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+        )
     }
 
     private fun updatePanelVisibilities() {
@@ -2889,6 +2924,10 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
+        // Typing cancels any pending next-word association work.
+        associationGeneration++
+        associationJob?.cancel()
+
         // Update side keys immediately for zero visual latency
         updateDynamicSideKeys()
 
@@ -2903,9 +2942,28 @@ class Zhuyin9GridImeService : InputMethodService() {
         isQueryPending = true
         queryJob?.cancel()
 
+        // Coalesce rapid typing: when keystrokes arrive faster than a
+        // decode, intermediate states are never computed -- only the
+        // latest input is, after a short idle pause. Explicit triggers
+        // stay immediate: a tone anchor completes a syllable, and
+        // Space/Enter go through ensureQueryUpToDate with no debounce.
+        val nowNs = System.nanoTime()
+        val rapidTyping = lastKeystrokeNs != 0L &&
+            (nowNs - lastKeystrokeNs) / 1_000_000 < RAPID_TYPING_WINDOW_MS
+        lastKeystrokeNs = nowNs
+        val syllableComplete = snapshotTokens.lastOrNull() is InputToken.ToneAnchor
+        val debounceMs = if (rapidTyping && !syllableComplete) QUERY_DEBOUNCE_MS else 0L
+
         queryJob = serviceScope.launch {
+            if (debounceMs > 0) delay(debounceMs)
+            if (gen != queryGeneration) return@launch
             val startedNs = System.nanoTime()
-            val result = withContext(Dispatchers.Default) {
+            val stageMs = StringBuilder()
+            val result = withContext(queryDispatcher) {
+                if (gen != queryGeneration) {
+                    // Superseded while queued: skip computing entirely.
+                    return@withContext QueryResult(emptyList(), emptyList(), false)
+                }
                 val base = engine.query(
                     tokens = snapshotTokens,
                     toneFilter = ZhuyinTone.ANY,
@@ -2916,13 +2974,25 @@ class Zhuyin9GridImeService : InputMethodService() {
                     enableFuzzyCorrection = snapshotFuzzy,
                     useFullKeyboard = snapshotFullKb,
                     previousPreviousCommittedWord = snapshotPrev2,
-                    shouldContinue = { gen == queryGeneration }
+                    shouldContinue = { gen == queryGeneration },
+                    onPartialResult = { partial ->
+                        // Basic candidates first on slow queries; the
+                        // prediction stages merge in with the final result.
+                        serviceScope.launch {
+                            if (gen == queryGeneration) applyQueryResult(partial)
+                        }
+                    },
+                    onStageTiming = { stage, ms ->
+                        if (stageMs.isNotEmpty()) stageMs.append(' ')
+                        stageMs.append(stage).append('=').append(ms)
+                    }
                 )
                 mergeCustomPhraseCandidates(base, snapshotTokens)
             }
             android.util.Log.d(
                 "ZhuyinLatency",
-                "query tokens=${snapshotTokens.size} ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+                "query tokens=${snapshotTokens.size} debounce=$debounceMs " +
+                    "ms=${(System.nanoTime() - startedNs) / 1_000_000} $stageMs"
             )
             if (gen != queryGeneration) return@launch
             isQueryPending = false
@@ -2960,7 +3030,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val gen = ++queryGeneration
         isQueryPending = true
         queryJob = serviceScope.launch {
-            val result = withContext(Dispatchers.Default) {
+            val result = withContext(queryDispatcher) {
                 val base = engine.query(
                     tokens = snapshotTokens,
                     toneFilter = ZhuyinTone.ANY,
@@ -3112,14 +3182,17 @@ class Zhuyin9GridImeService : InputMethodService() {
      */
     private fun scheduleNextWordAssociations(word: String, previousWord: String?) {
         associationJob?.cancel()
+        val gen = ++associationGeneration
         associationJob = serviceScope.launch {
             val associations = withContext(Dispatchers.Default) {
                 engine.getNextWordAssociations(
                     word,
                     maxResults = CANDIDATE_POOL_SIZE,
-                    previousPreviousWord = previousWord
+                    previousPreviousWord = previousWord,
+                    shouldContinue = { gen == associationGeneration }
                 )
             }
+            if (gen != associationGeneration) return@launch
             if (inputTokens.isEmpty() && learningAllowed &&
                 lastCommittedWord == word && currentMode == KeyboardMode.ZHUYIN
             ) {
@@ -3156,6 +3229,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     ) {
         queryJob?.cancel()
         associationJob?.cancel()
+        associationGeneration++
         queryGeneration++
         isQueryPending = false
         inputTokens.clear()
@@ -3181,6 +3255,15 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun renderTopBarsAndCandidates() {
+        val renderStartedNs = System.nanoTime()
+        renderTopBarsAndCandidatesInner()
+        val renderMs = (System.nanoTime() - renderStartedNs) / 1_000_000
+        if (renderMs >= 4) {
+            android.util.Log.d("ZhuyinLatency", "render ms=$renderMs")
+        }
+    }
+
+    private fun renderTopBarsAndCandidatesInner() {
         val ctx = themedContext ?: return
         val palette = currentPalette()
         val isComposing = inputTokens.isNotEmpty() && currentMode == KeyboardMode.ZHUYIN
@@ -3456,6 +3539,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
         private const val DICTIONARY_LOAD_FALLBACK_MS = 500L
         private const val DERIVED_PREWARM_DELAY_MS = 250L
+        // Rapid-typing coalescing: keystrokes closer than the window are
+        // treated as a burst; only the latest state is decoded, after a
+        // one-frame-ish idle pause. Tone/space/enter stay immediate.
+        private const val RAPID_TYPING_WINDOW_MS = 120L
+        private const val QUERY_DEBOUNCE_MS = 24L
 
     }
 }
