@@ -105,6 +105,8 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var barTopComposing: View? = null
     private var btnEmojiToggle: ImageView? = null
     private var btnTranslateToggle: ImageView? = null
+    private var btnVoiceToggle: ImageView? = null
+    private var voiceController: VoiceDictationController? = null
     private var btnTopLang: ImageView? = null
     private var btnKeyboardToggle: ImageView? = null
     private var btnOpenSettings: ImageView? = null
@@ -666,6 +668,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     override fun onWindowHidden() {
         super.onWindowHidden()
+        voiceController?.cancel()
         resetAllKeyInteractions()
     }
 
@@ -844,6 +847,8 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(dictionaryLoadFallback)
         associationJob?.cancel()
+        voiceController?.destroy()
+        voiceController = null
         if (::userDictStore.isInitialized) userDictStore.flushPendingSave()
         prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
         resetAllKeyInteractions()
@@ -859,6 +864,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         barTopComposing = view.findViewById(R.id.bar_top_composing)
         btnEmojiToggle = view.findViewById(R.id.btn_emoji_toggle)
         btnTranslateToggle = view.findViewById(R.id.btn_translate_toggle)
+        btnVoiceToggle = view.findViewById(R.id.btn_voice_toggle)
         btnTopLang = view.findViewById(R.id.btn_top_lang)
         btnKeyboardToggle = view.findViewById(R.id.btn_keyboard_toggle)
         btnOpenSettings = view.findViewById(R.id.btn_open_settings)
@@ -1079,6 +1085,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         // Top toolbar buttons
         updateEmojiButtonVisual(palette, iconBtnCorner)
         updateTranslateButtonVisual(palette, iconBtnCorner)
+        updateVoiceButtonVisual(palette, iconBtnCorner)
         updateTranslateBarTheme(palette)
         btnTopLang?.apply {
             background = palette.buildToolbarButtonDrawable(false, iconBtnCorner)
@@ -1242,6 +1249,11 @@ class Zhuyin9GridImeService : InputMethodService() {
                     switchMode(KeyboardMode.EMOJI)
                 }
             }
+        }
+
+        btnVoiceToggle?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener { onVoiceToggleTapped() }
         }
 
         btnTranslateToggle?.let { btn ->
@@ -2625,6 +2637,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun onKeyCodeTapped(keyCode: Char) {
+        voiceController?.cancel()
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
@@ -2918,6 +2931,68 @@ class Zhuyin9GridImeService : InputMethodService() {
      * Offloads engine decoding to Dispatchers.Default with immediate stale-query cancellation
      * so rapid multi-character bursts never block the main UI thread.
      */
+    private fun updateVoiceButtonVisual(
+        palette: KeyboardThemePalette = currentPalette(),
+        cornerPx: Float = dpFloat(18)
+    ) {
+        val active = voiceController?.isListening == true
+        btnVoiceToggle?.apply {
+            background = palette.buildToolbarButtonDrawable(active, cornerPx)
+            imageTintList = ColorStateList.valueOf(
+                if (active) palette.toolbarActiveTint else palette.toolbarIconTint
+            )
+        }
+    }
+
+    /**
+     * Voice dictation toggle: on-device recognition only (see
+     * [VoiceDictationController]); unavailable on-device support stops
+     * with a message, never a silent cloud fallback. Password fields
+     * disable voice entirely. The controller is created lazily on first
+     * tap so typing pays nothing when voice is unused.
+     */
+    private fun onVoiceToggleTapped() {
+        if (isPasswordMode) {
+            android.widget.Toast.makeText(
+                this, "密碼欄位停用語音輸入", android.widget.Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            // IME services cannot request runtime permissions; route to
+            // the settings activity, which asks and explains.
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                putExtra(MainActivity.EXTRA_REQUEST_MIC, true)
+            }
+            startActivity(intent)
+            return
+        }
+        commitComposingTopIfNeeded()
+        val controller = voiceController ?: VoiceDictationController(
+            context = this,
+            onPartial = { text ->
+                currentInputConnection?.setComposingText(text, 1)
+            },
+            onFinal = { text ->
+                currentInputConnection?.commitText(text, 1)
+                updateVoiceButtonVisual()
+            },
+            onError = { message ->
+                currentInputConnection?.setComposingText("", 1)
+                android.widget.Toast.makeText(
+                    this, message, android.widget.Toast.LENGTH_LONG
+                ).show()
+                updateVoiceButtonVisual()
+            },
+            onListeningChanged = { updateVoiceButtonVisual() }
+        ).also { voiceController = it }
+        controller.start()
+        updateVoiceButtonVisual()
+    }
+
     private fun scheduleCandidatesRefresh() {
         if (inputTokens.isEmpty()) {
             clearComposingState(updateConnection = true)

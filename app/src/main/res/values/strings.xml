@@ -108,6 +108,7 @@
     <string name="cd_shift">大小寫切換</string>
     <string name="cd_emoji_panel">表情、顏文字與符號</string>
     <string name="cd_translate">離線翻譯</string>
+    <string name="cd_voice_input">本機語音輸入</string>
     <string name="cd_keyboard_toggle">切換九宮格與 41 鍵全鍵盤</string>
     <string name="cd_settings">輸入法設定</string>
     <string name="cd_hide_keyboard">收起鍵盤</string>

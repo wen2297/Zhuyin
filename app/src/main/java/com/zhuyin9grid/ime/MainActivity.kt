@@ -108,6 +108,19 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(scrollView)
 
         prefs = ImePreferences(this)
+
+        // Voice dictation permission route: the IME service cannot ask
+        // for runtime permissions, so it opens this activity with the
+        // flag; recognition itself is on-device only and audio is never
+        // saved or uploaded (the app has no INTERNET permission).
+        if (intent?.getBooleanExtra(EXTRA_REQUEST_MIC, false) == true &&
+            checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(
+                arrayOf(android.Manifest.permission.RECORD_AUDIO), REQ_MIC
+            )
+        }
         userDictStore = ZhuyinEngineHolder.getUserStore(this)
         tvImeStatus = findViewById(R.id.tv_ime_status)
         tvDictStatus = findViewById(R.id.tv_dict_status)
@@ -573,5 +586,28 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val LEXICON_PAGE_SIZE = 30
+        const val EXTRA_REQUEST_MIC = "request_mic_permission"
+        private const val REQ_MIC = 7101
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC) {
+            val granted = grantResults.firstOrNull() ==
+                android.content.pm.PackageManager.PERMISSION_GRANTED
+            android.widget.Toast.makeText(
+                this,
+                if (granted) {
+                    "麥克風權限已開啟，回到輸入法按麥克風即可本機語音輸入"
+                } else {
+                    "麥克風權限未開啟，語音輸入無法使用（打字不受影響）"
+                },
+                android.widget.Toast.LENGTH_LONG
+            ).show()
+        }
     }
 }

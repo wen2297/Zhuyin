@@ -67,7 +67,7 @@ class OfflineTranslateHelper {
                     }
             }
             .addOnFailureListener { err ->
-                onError(err.localizedMessage ?: "離線語言包下載失敗，請確認網路連線")
+                onError("離線語言包尚未下載；本輸入法不具備網路權限（輸入內容不出手機），無法下載語言包")
             }
     }
 

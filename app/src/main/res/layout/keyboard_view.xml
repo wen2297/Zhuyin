@@ -69,6 +69,17 @@
                 android:src="@drawable/ic_translate" />
 
             <ImageView
+                android:id="@+id/btn_voice_toggle"
+                android:layout_width="34dp"
+                android:layout_height="36dp"
+                android:clickable="true"
+                android:contentDescription="@string/cd_voice_input"
+                android:focusable="true"
+                android:padding="7dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_mic" />
+
+            <ImageView
                 android:id="@+id/btn_top_lang"
                 android:layout_width="34dp"
                 android:layout_height="36dp"

@@ -1,8 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Used solely by Google ML Kit Translate to download offline language models on demand -->
-    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Privacy red line: no network access at all. INTERNET is removed
+         even if a library (ML Kit Translate) tries to merge it in, so
+         typed content and voice can never leave this phone. Offline
+         translation still works with already-downloaded language packs;
+         downloading new packs is intentionally impossible. -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.ACCESS_NETWORK_STATE"
+        tools:node="remove" />
+
+    <!-- Voice dictation: on-device recognition only, audio never leaves the phone -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
