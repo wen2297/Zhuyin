@@ -28,6 +28,10 @@
     <string name="pref_five_tone_summary">於候選列下方常駐「ˉ一 ˊ二 ˇ三 ˋ四 ˙輕」快捷列，關閉可保持極簡 4 排高度</string>
     <string name="pref_auto_segment_title">自動切字連打</string>
     <string name="pref_auto_segment_summary">開啟時連續多字自動以 Viterbi 斷詞；關閉時由聲調鍵或空白鍵手動斷音</string>
+    <string name="pref_fuzzy_correction_title">誤觸鄰鍵智慧糾錯</string>
+    <string name="pref_fuzzy_correction_summary">無精準候選時自動嘗試替換 1～2 個物理相鄰鍵，降低粗手指誤按機率</string>
+    <string name="pref_full_keyboard_title">使用標準 41 鍵全鍵盤注音</string>
+    <string name="pref_full_keyboard_summary">與鍵盤工具列一鍵切換同步，採用 Gboard 同款大千排列與同一套 16 萬詞庫</string>
 
     <string name="section_preferences">鍵盤手感與尺寸</string>
     <string name="pref_haptic_title">線性馬達按鍵觸感</string>
@@ -45,11 +49,16 @@
     <string name="lexicon_stats_format">已記錄 %1$d 筆習慣詞 · %2$d 筆雙詞搭配 · %3$d 筆自訂短語</string>
     <string name="lexicon_hint_code">注音或代碼（例：ㄋㄧˇㄏㄠˇ）</string>
     <string name="lexicon_hint_phrase">常用詞／短句</string>
+    <string name="lexicon_hint_search">搜尋習慣詞或注音…</string>
     <string name="btn_add_phrase">新增</string>
     <string name="btn_export_json">匯出備份 (JSON)</string>
     <string name="btn_import_json">匯入還原 (JSON)</string>
     <string name="btn_delete_item">刪除</string>
+    <string name="btn_expand_lexicon">展開習慣詞清單 ⌄</string>
+    <string name="btn_collapse_lexicon">收合習慣詞清單 ⌃</string>
+    <string name="btn_load_more_lexicon">載入更多（剩餘 %1$d 筆）</string>
     <string name="lexicon_empty_hint">尚未累積習慣用語，開始打字或手動新增後將顯示於此。</string>
+    <string name="lexicon_no_search_results">找不到符合關鍵字的習慣用語。</string>
     <string name="lexicon_export_success">已匯出習慣用語備份（共 %1$d 筆）</string>
     <string name="lexicon_export_failed">匯出失敗：%1$s</string>
     <string name="lexicon_import_success">匯入完成：更新 %1$d 筆習慣詞、%2$d 筆搭配、新增 %3$d 筆短語</string>
@@ -71,6 +80,7 @@
     <string name="key_undo_clear">復原</string>
     <string name="key_any_tone">不限</string>
     <string name="key_space">空白</string>
+    <string name="key_full_zhuyin_space">注音</string>
     <string name="key_first_tone">一聲</string>
     <string name="key_confirm_top">確認</string>
     <string name="action_search">搜尋</string>
@@ -79,6 +89,7 @@
     <string name="action_next">下一格</string>
     <string name="action_done">完成</string>
     <string name="key_mode_zhuyin">注音</string>
+    <string name="key_mode_zh_en">中/英</string>
     <string name="key_mode_num_q">\?123</string>
     <string name="key_mode_abc">ABC</string>
 
@@ -92,6 +103,7 @@
     <string name="cd_shift">大小寫切換</string>
     <string name="cd_emoji_panel">表情、顏文字與符號</string>
     <string name="cd_translate">離線翻譯</string>
+    <string name="cd_keyboard_toggle">切換九宮格與 41 鍵全鍵盤</string>
     <string name="cd_settings">輸入法設定</string>
     <string name="cd_hide_keyboard">收起鍵盤</string>
     <string name="cd_expand_candidates">展開候選字</string>

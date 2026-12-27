@@ -5,6 +5,8 @@ import android.content.res.Configuration
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -35,7 +37,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvImeStatus: TextView
     private lateinit var tvLexiconStats: TextView
     private lateinit var tvLexiconActionStatus: TextView
+    private lateinit var btnToggleLexiconList: MaterialButton
+    private lateinit var containerLexiconExpanded: LinearLayout
+    private lateinit var etLexiconSearch: EditText
     private lateinit var containerLexiconList: LinearLayout
+    private lateinit var btnLoadMoreLexicon: MaterialButton
+    private var switchFullKeyboard: MaterialSwitch? = null
+
+    private var isLexiconExpanded: Boolean = false
+    private var lexiconSearchQuery: String = ""
+    private var lexiconDisplayLimit: Int = LEXICON_PAGE_SIZE
 
     private val exportJsonLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -93,7 +104,11 @@ class MainActivity : AppCompatActivity() {
         tvImeStatus = findViewById(R.id.tv_ime_status)
         tvLexiconStats = findViewById(R.id.tv_lexicon_stats)
         tvLexiconActionStatus = findViewById(R.id.tv_lexicon_action_status)
+        btnToggleLexiconList = findViewById(R.id.btn_toggle_lexicon_list)
+        containerLexiconExpanded = findViewById(R.id.container_lexicon_expanded)
+        etLexiconSearch = findViewById(R.id.et_lexicon_search)
         containerLexiconList = findViewById(R.id.container_lexicon_list)
+        btnLoadMoreLexicon = findViewById(R.id.btn_load_more_lexicon)
 
         val btnEnableIme = findViewById<MaterialButton>(R.id.btn_enable_ime)
         val btnSwitchIme = findViewById<MaterialButton>(R.id.btn_switch_ime)
@@ -206,6 +221,19 @@ class MainActivity : AppCompatActivity() {
         switchAutoSegment.setOnCheckedChangeListener { _, isChecked ->
             prefs.autoSegment = isChecked
         }
+
+        val switchFuzzyCorrection = findViewById<MaterialSwitch>(R.id.switch_fuzzy_correction)
+        switchFuzzyCorrection.isChecked = prefs.fuzzyCorrectionEnabled
+        switchFuzzyCorrection.setOnCheckedChangeListener { _, isChecked ->
+            prefs.fuzzyCorrectionEnabled = isChecked
+        }
+
+        val fullKbSwitch = findViewById<MaterialSwitch>(R.id.switch_full_keyboard)
+        switchFullKeyboard = fullKbSwitch
+        fullKbSwitch.isChecked = prefs.useFullKeyboard
+        fullKbSwitch.setOnCheckedChangeListener { _, isChecked ->
+            prefs.useFullKeyboard = isChecked
+        }
     }
 
     private fun setupLayoutPresetSection() {
@@ -260,6 +288,36 @@ class MainActivity : AppCompatActivity() {
             importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
         }
 
+        btnToggleLexiconList.setOnClickListener {
+            isLexiconExpanded = !isLexiconExpanded
+            containerLexiconExpanded.visibility = if (isLexiconExpanded) View.VISIBLE else View.GONE
+            btnToggleLexiconList.setText(
+                if (isLexiconExpanded) R.string.btn_collapse_lexicon else R.string.btn_expand_lexicon
+            )
+            if (isLexiconExpanded) {
+                refreshLexiconUi()
+            }
+        }
+
+        etLexiconSearch.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                lexiconSearchQuery = s?.toString()?.trim().orEmpty()
+                lexiconDisplayLimit = LEXICON_PAGE_SIZE
+                if (isLexiconExpanded) {
+                    refreshLexiconUi()
+                }
+            }
+        })
+
+        btnLoadMoreLexicon.setOnClickListener {
+            lexiconDisplayLimit += LEXICON_PAGE_SIZE
+            refreshLexiconUi()
+        }
+
+        containerLexiconExpanded.visibility = View.GONE
+        btnToggleLexiconList.setText(R.string.btn_expand_lexicon)
         refreshLexiconUi()
     }
 
@@ -301,6 +359,12 @@ class MainActivity : AppCompatActivity() {
         tvLexiconActionStatus.visibility = View.VISIBLE
     }
 
+    private data class DisplayLexiconEntry(
+        val title: String,
+        val badge: String,
+        val onDelete: () -> Unit
+    )
+
     private fun refreshLexiconUi() {
         userDictStore.reloadFromDisk()
         tvLexiconStats.text = getString(
@@ -310,13 +374,55 @@ class MainActivity : AppCompatActivity() {
             userDictStore.totalCustomPhraseCount()
         )
 
-        containerLexiconList.removeAllViews()
-        val customList = userDictStore.getCustomPhrases()
-        val topLearned = userDictStore.getTopLearnedWords(limit = 20)
+        if (!isLexiconExpanded) return
 
-        if (customList.isEmpty() && topLearned.isEmpty()) {
+        containerLexiconList.removeAllViews()
+        val query = lexiconSearchQuery.lowercase()
+        val allItems = ArrayList<DisplayLexiconEntry>()
+
+        for (item in userDictStore.getCustomPhrases()) {
+            if (query.isEmpty() ||
+                item.phrase.lowercase().contains(query) ||
+                item.code.lowercase().contains(query)
+            ) {
+                allItems.add(
+                    DisplayLexiconEntry(
+                        title = "${item.phrase}  (${item.code})",
+                        badge = "自訂",
+                        onDelete = {
+                            userDictStore.removeCustomPhrase(item.code, item.phrase)
+                            refreshLexiconUi()
+                        }
+                    )
+                )
+            }
+        }
+
+        val maxFetch = (lexiconDisplayLimit + 1).coerceAtLeast(userDictStore.totalLearnedWordCount().coerceAtLeast(100))
+        for (item in userDictStore.getTopLearnedWords(limit = maxFetch)) {
+            if (query.isEmpty() ||
+                item.word.lowercase().contains(query) ||
+                item.zhuyin.lowercase().contains(query)
+            ) {
+                allItems.add(
+                    DisplayLexiconEntry(
+                        title = "${item.word}  (${item.zhuyin})",
+                        badge = "${item.count}次",
+                        onDelete = {
+                            userDictStore.removeLearnedWord(item.word, item.zhuyin)
+                            refreshLexiconUi()
+                        }
+                    )
+                )
+            }
+        }
+
+        if (allItems.isEmpty()) {
+            btnLoadMoreLexicon.visibility = View.GONE
             val emptyTv = TextView(this).apply {
-                text = getString(R.string.lexicon_empty_hint)
+                text = getString(
+                    if (query.isNotEmpty()) R.string.lexicon_no_search_results else R.string.lexicon_empty_hint
+                )
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setTextColor(ContextCompat.getColor(this@MainActivity, R.color.md_theme_on_surface_variant))
                 setPadding(0, dp(4), 0, dp(4))
@@ -325,30 +431,18 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        for (item in customList) {
-            containerLexiconList.addView(
-                createLexiconRow(
-                    title = "${item.phrase}  (${item.code})",
-                    badge = "自訂",
-                    onDelete = {
-                        userDictStore.removeCustomPhrase(item.code, item.phrase)
-                        refreshLexiconUi()
-                    }
-                )
-            )
+        val visibleCount = minOf(allItems.size, lexiconDisplayLimit)
+        for (i in 0 until visibleCount) {
+            val entry = allItems[i]
+            containerLexiconList.addView(createLexiconRow(entry.title, entry.badge, entry.onDelete))
         }
 
-        for (item in topLearned) {
-            containerLexiconList.addView(
-                createLexiconRow(
-                    title = "${item.word}  (${item.zhuyin})",
-                    badge = "${item.count}次",
-                    onDelete = {
-                        userDictStore.removeLearnedWord(item.word, item.zhuyin)
-                        refreshLexiconUi()
-                    }
-                )
-            )
+        val remaining = allItems.size - visibleCount
+        if (remaining > 0) {
+            btnLoadMoreLexicon.text = getString(R.string.btn_load_more_lexicon, remaining)
+            btnLoadMoreLexicon.visibility = View.VISIBLE
+        } else {
+            btnLoadMoreLexicon.visibility = View.GONE
         }
     }
 
@@ -394,6 +488,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         updateImeStatus()
+        switchFullKeyboard?.isChecked = prefs.useFullKeyboard
         refreshLexiconUi()
     }
 
@@ -420,5 +515,9 @@ class MainActivity : AppCompatActivity() {
             value.toFloat(),
             resources.displayMetrics
         ).toInt()
+    }
+
+    companion object {
+        private const val LEXICON_PAGE_SIZE = 30
     }
 }

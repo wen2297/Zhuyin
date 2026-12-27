@@ -452,4 +452,94 @@ class ZhuyinEngineTest {
         )
         assertEquals(preferredNext.entry.word, afterBi.candidates.first().entry.word)
     }
+
+    @Test
+    fun abnormalKeySequenceNeverOutputsRawDigitsAsComposingPreview() {
+        val rawSeq = "08650868"
+        val tokens = rawSeq.map { InputToken.Digit(it) }
+        for (preset in ZhuyinLayoutPreset.entries) {
+            val preview = ZhuyinEngine.formatSafeZhuyinPreview(tokens, preset)
+            assertFalse(
+                "Safe composing preview for $rawSeq on ${preset.displayName} must not contain digits, got '$preview'",
+                preview.any { it in '0'..'9' || it == 'A' }
+            )
+            assertTrue(
+                "Safe composing preview should render representative Zhuyin symbols, got '$preview'",
+                preview.isNotEmpty() && preview.all { ZhuyinLayout.isValidBopomofoChar(it) || it == ' ' }
+            )
+        }
+    }
+
+    @Test
+    fun spatialAdjacentKeyFuzzyCorrectionRecoversOneKeyTypo() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        sharedEngine.rebuildForLayout(preset)
+
+        // Pick a valid 4-key phrase ("觸寶" = ㄔㄨˋㄅㄠˇ) and corrupt 1 key with an orthogonal neighbor
+        val correctTokens = preset.encodeZhuyin("ㄔㄨˋㄅㄠˇ").map { InputToken.Digit(it) }
+        assertTrue(
+            "Baseline exact query for 觸寶 must succeed",
+            sharedEngine.query(correctTokens).candidates.any { it.entry.word == "觸寶" }
+        )
+
+        val neighborMap = FullZhuyinLayout.adjacentKeysFor9Grid(preset)
+        // Corrupt the first key into an adjacent key that produces no exact/Viterbi match
+        val candidatesToCorrupt = neighborMap[correctTokens[0].digit].orEmpty()
+        var foundFuzzyRecovery = false
+        for (neighbor in candidatesToCorrupt) {
+            val typoTokens = correctTokens.toMutableList()
+            typoTokens[0] = InputToken.Digit(neighbor)
+            val exactOnly = sharedEngine.query(typoTokens, enableFuzzyCorrection = false)
+            if (exactOnly.candidates.isEmpty()) {
+                val fuzzyRes = sharedEngine.query(typoTokens, enableFuzzyCorrection = true)
+                if (fuzzyRes.isFuzzyCorrected && fuzzyRes.candidates.any { it.entry.word == "觸寶" }) {
+                    foundFuzzyRecovery = true
+                    break
+                }
+            }
+        }
+        // Fallback: also verify via a synthetic 1-key typo on 41-key full Zhuyin ('ㄐㄧㄣㄊㄧㄢ' with 1 neighbor typo)
+        if (!foundFuzzyRecovery) {
+            val fullExact = "ㄐㄧㄣㄊㄧㄢ".map { InputToken.ExactSymbol(it) }
+            val fullTypo = fullExact.toMutableList().apply {
+                val firstNeighbor = FullZhuyinLayout.ADJACENT_SYMBOLS_41['ㄐ']?.firstOrNull() ?: 'ㄍ'
+                this[0] = InputToken.ExactSymbol(firstNeighbor)
+            }
+            val res = sharedEngine.query(
+                fullTypo,
+                enableFuzzyCorrection = true,
+                useFullKeyboard = true
+            )
+            foundFuzzyRecovery = res.isFuzzyCorrected && res.candidates.any { it.entry.word == "今天" }
+        }
+        assertTrue(
+            "Expected spatial adjacent-key fuzzy correction to recover target phrase from a 1-key typo",
+            foundFuzzyRecovery
+        )
+    }
+
+    @Test
+    fun fullZhuyin41KeyLayoutIsCompleteAndSupportsContinuousInput() {
+        assertEquals(41, FullZhuyinLayout.ALL_41_KEYS.size)
+        val unique = FullZhuyinLayout.ALL_41_KEYS.toSet()
+        assertEquals("41-key layout must have zero duplicates", 41, unique.size)
+
+        val expectedAll = ZhuyinLayout.ALL_37_SYMBOLS + ZhuyinLayout.TONE_MARKS
+        assertEquals(
+            "41-key layout must cover all 37 Zhuyin symbols and 4 tone marks exactly",
+            expectedAll,
+            unique
+        )
+
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        sharedEngine.rebuildForLayout(preset)
+
+        // Continuous full-keyboard input without tone marks: ㄐㄧㄣㄊㄧㄢ -> 今天
+        val tokens = "ㄐㄧㄣㄊㄧㄢ".map { InputToken.ExactSymbol(it) }
+        val res = sharedEngine.query(tokens, useFullKeyboard = true)
+        assertTrue(
+            "Expected 41-key continuous input 'ㄐㄧㄣㄊㄧㄢ' to decode '今天', got ${res.candidates.take(5).map { it.entry.word }}",
+            res.candidates.any { it.entry.word == "今天" }
+        )
+    }
 }

@@ -57,6 +57,14 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_SHOW_FIVE_TONE_BAR, false)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_FIVE_TONE_BAR, value).apply()
 
+    var useFullKeyboard: Boolean
+        get() = prefs.getBoolean(KEY_USE_FULL_KEYBOARD, false)
+        set(value) = prefs.edit().putBoolean(KEY_USE_FULL_KEYBOARD, value).apply()
+
+    var fuzzyCorrectionEnabled: Boolean
+        get() = prefs.getBoolean(KEY_FUZZY_CORRECTION, true)
+        set(value) = prefs.edit().putBoolean(KEY_FUZZY_CORRECTION, value).apply()
+
     var autoSegment: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SEGMENT, value).apply()
@@ -128,6 +136,8 @@ class ImePreferences(context: Context) {
         const val KEY_THEME_PRESET = "keyboard_theme_preset"
         const val KEY_KEY_FONT_SIZE = "keyboard_key_font_size"
         const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
+        const val KEY_USE_FULL_KEYBOARD = "use_full_keyboard"
+        const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"

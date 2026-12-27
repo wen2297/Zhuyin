@@ -151,7 +151,8 @@ data class Candidate(
 data class QueryResult(
     val readings: List<String>,
     val candidates: List<Candidate>,
-    val hasFirstToneMatches: Boolean
+    val hasFirstToneMatches: Boolean,
+    val isFuzzyCorrected: Boolean = false
 )
 
 data class DictionaryStats(
@@ -589,7 +590,9 @@ class ZhuyinEngine(
         lockedReading: String? = null,
         maxResults: Int = 80,
         previousCommittedWord: String? = null,
-        autoSegment: Boolean = true
+        autoSegment: Boolean = true,
+        enableFuzzyCorrection: Boolean = false,
+        useFullKeyboard: Boolean = false
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
@@ -603,7 +606,9 @@ class ZhuyinEngine(
             lockedReading = lockedReading,
             maxResults = maxResults,
             previousCommittedWord = previousCommittedWord,
-            autoSegment = autoSegment
+            autoSegment = autoSegment,
+            enableFuzzyCorrection = enableFuzzyCorrection,
+            useFullKeyboard = useFullKeyboard
         )
         synchronized(cacheLock) {
             queryCache[cacheKey]?.let { return it }
@@ -764,15 +769,159 @@ class ZhuyinEngine(
             }
         }
 
-        val result = QueryResult(
+        var result = QueryResult(
             readings = readings,
             candidates = dedupedWords,
             hasFirstToneMatches = hasFirstToneMatches
         )
+        if (result.candidates.isEmpty() && enableFuzzyCorrection && lockedReading == null) {
+            val fuzzy = tryFuzzyAdjacentCorrection(
+                snapshot = snapshot,
+                tokens = tokens,
+                toneFilter = toneFilter,
+                maxResults = maxResults,
+                previousCommittedWord = previousCommittedWord,
+                autoSegment = autoSegment,
+                useFullKeyboard = useFullKeyboard
+            )
+            if (fuzzy != null && fuzzy.candidates.isNotEmpty()) {
+                result = fuzzy
+            }
+        }
         synchronized(cacheLock) {
             queryCache[cacheKey] = result
         }
         return result
+    }
+
+    private fun tryFuzzyAdjacentCorrection(
+        snapshot: CompiledIndex,
+        tokens: List<InputToken>,
+        toneFilter: ZhuyinTone,
+        maxResults: Int,
+        previousCommittedWord: String?,
+        autoSegment: Boolean,
+        useFullKeyboard: Boolean
+    ): QueryResult? {
+        val phoneticPositions = ArrayList<Int>(tokens.size)
+        for (i in tokens.indices) {
+            val t = tokens[i]
+            if (t is InputToken.Digit || t is InputToken.ExactSymbol) {
+                phoneticPositions.add(i)
+            }
+        }
+        if (phoneticPositions.isEmpty() || phoneticPositions.size > MAX_FUZZY_INPUT_LEN) return null
+
+        val gridNeighbors = if (!useFullKeyboard) {
+            FullZhuyinLayout.adjacentKeysFor9Grid(snapshot.layout)
+        } else {
+            emptyMap()
+        }
+
+        fun neighborsOf(token: InputToken): List<InputToken> = when {
+            useFullKeyboard && token is InputToken.ExactSymbol ->
+                FullZhuyinLayout.ADJACENT_SYMBOLS_41[token.symbol]
+                    ?.map { InputToken.ExactSymbol(it) }
+                    ?: emptyList()
+            token is InputToken.Digit ->
+                gridNeighbors[token.digit]
+                    ?.map { InputToken.Digit(it) }
+                    ?: emptyList()
+            token is InputToken.ExactSymbol -> {
+                val key = token.keyCodeFor(snapshot.layout)
+                gridNeighbors[key]
+                    ?.map { InputToken.Digit(it) }
+                    ?: emptyList()
+            }
+            else -> emptyList()
+        }
+
+        val aggregated = LinkedHashMap<String, Candidate>(64)
+
+        fun collectVariant(variantTokens: List<InputToken>, penalty: Long) {
+            val subResult = query(
+                tokens = variantTokens,
+                toneFilter = toneFilter,
+                lockedReading = null,
+                maxResults = 16,
+                previousCommittedWord = previousCommittedWord,
+                autoSegment = autoSegment,
+                enableFuzzyCorrection = false,
+                useFullKeyboard = useFullKeyboard
+            )
+            for (cand in subResult.candidates) {
+                if (cand.tier != MatchTier.EXACT && cand.tier != MatchTier.VITERBI_SENTENCE) continue
+                val key = "${cand.entry.word}\t${cand.entry.zhuyin}"
+                val penalizedScore = cand.score - penalty
+                val existing = aggregated[key]
+                if (existing == null ||
+                    cand.tier.priority < existing.tier.priority ||
+                    (cand.tier.priority == existing.tier.priority && penalizedScore > existing.score)
+                ) {
+                    aggregated[key] = cand.copy(score = penalizedScore)
+                }
+            }
+        }
+
+        // Pass 1: 1-key orthogonal adjacent substitution
+        val mutable = tokens.toMutableList()
+        val neighborCache = ArrayList<List<InputToken>>(phoneticPositions.size)
+        for (pos in phoneticPositions) {
+            val ns = neighborsOf(tokens[pos])
+            neighborCache.add(ns)
+            val original = mutable[pos]
+            for (alt in ns) {
+                mutable[pos] = alt
+                collectVariant(mutable, FUZZY_ONE_KEY_PENALTY)
+            }
+            mutable[pos] = original
+        }
+
+        // Pass 2: bounded 2-key orthogonal adjacent substitution (for length 3..8 when 1-key found nothing)
+        if (aggregated.isEmpty() && phoneticPositions.size in 3..8) {
+            var probes = 0
+            outer@ for (i in phoneticPositions.indices) {
+                val posI = phoneticPositions[i]
+                val origI = mutable[posI]
+                for (altI in neighborCache[i]) {
+                    mutable[posI] = altI
+                    for (j in (i + 1) until phoneticPositions.size) {
+                        val posJ = phoneticPositions[j]
+                        val origJ = mutable[posJ]
+                        for (altJ in neighborCache[j]) {
+                            mutable[posJ] = altJ
+                            collectVariant(mutable, FUZZY_TWO_KEY_PENALTY)
+                            probes++
+                            if (probes >= MAX_FUZZY_TWO_KEY_PROBES) {
+                                mutable[posJ] = origJ
+                                mutable[posI] = origI
+                                break@outer
+                            }
+                        }
+                        mutable[posJ] = origJ
+                    }
+                }
+                mutable[posI] = origI
+            }
+        }
+
+        if (aggregated.isEmpty()) return null
+        val sortedAll = aggregated.values.sortedWith(CANDIDATE_COMPARATOR)
+        val readings = buildGroupedReadings(sortedAll)
+        val deduped = ArrayList<Candidate>(minOf(sortedAll.size, maxResults))
+        val seenWords = HashSet<String>(maxResults)
+        for (cand in sortedAll) {
+            if (seenWords.add(cand.entry.word)) {
+                deduped.add(cand)
+                if (deduped.size >= maxResults) break
+            }
+        }
+        return QueryResult(
+            readings = readings,
+            candidates = deduped,
+            hasFirstToneMatches = sortedAll.any { it.entry.lastTone == ZhuyinTone.FIRST },
+            isFuzzyCorrected = true
+        )
     }
 
     /**
@@ -898,9 +1047,11 @@ class ZhuyinEngine(
         lockedReading: String?,
         maxResults: Int,
         previousCommittedWord: String?,
-        autoSegment: Boolean
+        autoSegment: Boolean,
+        enableFuzzyCorrection: Boolean,
+        useFullKeyboard: Boolean
     ): String {
-        val sb = StringBuilder(48)
+        val sb = StringBuilder(52)
         sb.append(layout.ordinal).append('|')
         for (t in tokens) {
             when (t) {
@@ -915,6 +1066,8 @@ class ZhuyinEngine(
             .append('|').append(maxResults)
             .append('|').append(previousCommittedWord.orEmpty())
             .append('|').append(if (autoSegment) '1' else '0')
+            .append('|').append(if (enableFuzzyCorrection) '1' else '0')
+            .append('|').append(if (useFullKeyboard) '1' else '0')
         return sb.toString()
     }
 
@@ -987,6 +1140,37 @@ class ZhuyinEngine(
         private const val QUERY_CACHE_CAPACITY = 256
         private const val MAX_ASSOCIATIONS_PER_PREFIX = 16
         private const val MAX_MULTI_SYLLABLE_READINGS = 32
+        private const val MAX_FUZZY_INPUT_LEN = 10
+        private const val MAX_FUZZY_TWO_KEY_PROBES = 64
+        private const val FUZZY_ONE_KEY_PENALTY = 50_000L
+        private const val FUZZY_TWO_KEY_PENALTY = 120_000L
+
+        /**
+         * Renders input tokens as human-readable Zhuyin symbols only — NEVER emits internal
+         * keypad digit codes ('0'..'9', 'A') into composingText or commitText.
+         */
+        fun formatSafeZhuyinPreview(
+            tokens: List<InputToken>,
+            layout: ZhuyinLayoutPreset
+        ): String {
+            if (tokens.isEmpty()) return ""
+            val sb = StringBuilder(tokens.size)
+            for (token in tokens) {
+                when (token) {
+                    is InputToken.ExactSymbol -> sb.append(token.symbol)
+                    is InputToken.ToneAnchor -> sb.append(token.tone.mark ?: 'ˉ')
+                    InputToken.SyllableBreak -> sb.append(' ')
+                    is InputToken.Digit -> {
+                        val slot = layout.gridSlots.firstOrNull { it?.keyCode == token.digit }
+                        val firstSym = slot?.symbols?.firstOrNull()
+                        if (firstSym != null) {
+                            sb.append(firstSym)
+                        }
+                    }
+                }
+            }
+            return sb.toString()
+        }
 
         private val CANDIDATE_COMPARATOR = Comparator<Candidate> { a, b ->
             val tierDiff = a.tier.priority.compareTo(b.tier.priority)
