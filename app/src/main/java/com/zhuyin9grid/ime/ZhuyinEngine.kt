@@ -1,9 +1,11 @@
 package com.zhuyin9grid.ime
 
+import java.io.BufferedInputStream
 import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.nio.charset.StandardCharsets
+import java.util.zip.GZIPInputStream
 
 /**
  * Shared Zhuyin phonology tables, flick directions, and default layout helpers.
@@ -167,6 +169,7 @@ interface UserFrequencyStore {
     fun incrementUnigramCount(word: String, zhuyin: String): Int
     fun getBigramCount(prevWord: String, nextWord: String): Int
     fun incrementBigramCount(prevWord: String, nextWord: String): Int
+    fun getBigramsAfter(prevWord: String, limit: Int = 8): List<Pair<String, Int>> = emptyList()
 }
 
 class InMemoryUserFrequencyStore : UserFrequencyStore {
@@ -194,6 +197,16 @@ class InMemoryUserFrequencyStore : UserFrequencyStore {
         val next = (bigrams[key] ?: 0) + 1
         bigrams[key] = next
         return next
+    }
+
+    override fun getBigramsAfter(prevWord: String, limit: Int): List<Pair<String, Int>> {
+        if (bigrams.isEmpty() || prevWord.isEmpty()) return emptyList()
+        val prefix = "$prevWord>"
+        return bigrams.entries
+            .filter { it.key.startsWith(prefix) }
+            .sortedByDescending { it.value }
+            .take(limit)
+            .map { it.key.substring(prefix.length) to it.value }
     }
 }
 
@@ -225,6 +238,11 @@ class ZhuyinEngine(
         val decoder: ViterbiDecoder
     )
 
+    private data class AssociationEntry(
+        val nextText: String,
+        val freq: Int
+    )
+
     @Volatile
     private var rawRecords: List<RawDictRecord> = emptyList()
 
@@ -232,14 +250,29 @@ class ZhuyinEngine(
     private var compiledIndex: CompiledIndex = buildEmptyIndex(initialLayout)
 
     @Volatile
+    private var nextWordIndex: Map<String, List<AssociationEntry>> = emptyMap()
+
+    @Volatile
     var stats: DictionaryStats = DictionaryStats(0, 0, 0, 0, 0)
         private set
+
+    private val cacheLock = Any()
+    private val queryCache = object : LinkedHashMap<String, QueryResult>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, QueryResult>?): Boolean =
+            size > QUERY_CACHE_CAPACITY
+    }
 
     val currentLayout: ZhuyinLayoutPreset
         get() = compiledIndex.layout
 
     val isLoaded: Boolean
         get() = stats.totalEntries > 0
+
+    fun invalidateCache() {
+        synchronized(cacheLock) {
+            queryCache.clear()
+        }
+    }
 
     private fun buildEmptyIndex(layout: ZhuyinLayoutPreset): CompiledIndex {
         val emptyTrie = ZhuyinTrie()
@@ -251,11 +284,20 @@ class ZhuyinEngine(
         )
     }
 
+    fun loadFromGzipStream(
+        inputStream: InputStream,
+        layout: ZhuyinLayoutPreset = currentLayout
+    ): DictionaryStats {
+        GZIPInputStream(BufferedInputStream(inputStream, 32 * 1024), 32 * 1024).use { gz ->
+            return loadFromStream(gz, layout)
+        }
+    }
+
     fun loadFromStream(
         inputStream: InputStream,
         layout: ZhuyinLayoutPreset = currentLayout
     ): DictionaryStats {
-        BufferedReader(InputStreamReader(inputStream, StandardCharsets.UTF_8)).use { reader ->
+        BufferedReader(InputStreamReader(inputStream, StandardCharsets.UTF_8), 32 * 1024).use { reader ->
             return loadFromReader(reader, layout)
         }
     }
@@ -264,11 +306,11 @@ class ZhuyinEngine(
         reader: BufferedReader,
         layout: ZhuyinLayoutPreset = currentLayout
     ): DictionaryStats {
-        val records = ArrayList<RawDictRecord>(72000)
+        val records = ArrayList<RawDictRecord>(165_000)
         var singleCharEntries = 0
         var phraseEntries = 0
         var malformedLines = 0
-        val uniqueSingles = HashSet<String>(20000)
+        val uniqueSingles = HashSet<String>(22_000)
 
         reader.forEachLine { rawLine ->
             val line = rawLine.trim()
@@ -323,7 +365,9 @@ class ZhuyinEngine(
         }
 
         rawRecords = records
+        nextWordIndex = buildNextWordAssociationIndex(records)
         compiledIndex = compileIndexForLayout(records, layout)
+        invalidateCache()
 
         val loadedStats = DictionaryStats(
             totalEntries = records.size,
@@ -336,9 +380,100 @@ class ZhuyinEngine(
         return loadedStats
     }
 
+    private fun buildNextWordAssociationIndex(
+        records: List<RawDictRecord>
+    ): Map<String, List<AssociationEntry>> {
+        val rawMap = HashMap<String, HashMap<String, Int>>(24_000)
+
+        fun addAssoc(prefix: String, continuation: String, freq: Int) {
+            if (prefix.isEmpty() || continuation.isEmpty()) return
+            val bucket = rawMap.getOrPut(prefix) { HashMap(4) }
+            val existing = bucket[continuation]
+            if (existing == null || freq > existing) {
+                bucket[continuation] = freq
+            }
+        }
+
+        for (rec in records) {
+            if (!rec.isMultiChar) continue
+            val w = rec.word
+            if (w.length < 2 || w.length > 6) continue
+            // 1-char prefix -> remainder (e.g., 觸 -> 寶, 控, 發, 碰, 及)
+            addAssoc(w.substring(0, 1), w.substring(1), rec.baseFreq)
+            // 2-char prefix -> remainder (e.g., 習慣 -> 了, 用, 的, 性)
+            if (w.length >= 3) {
+                addAssoc(w.substring(0, 2), w.substring(2), rec.baseFreq)
+            }
+        }
+
+        val finalized = HashMap<String, List<AssociationEntry>>(rawMap.size)
+        for ((prefix, bucket) in rawMap) {
+            val top = bucket.entries
+                .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key.length })
+                .take(MAX_ASSOCIATIONS_PER_PREFIX)
+                .map { AssociationEntry(it.key, it.value) }
+            finalized[prefix] = top
+        }
+        return finalized
+    }
+
+    /**
+     * Returns next-word association suggestions immediately after committing [previousWord],
+     * blending personal Bigram history with the 130k+ dictionary prefix continuation index.
+     */
+    fun getNextWordAssociations(previousWord: String, maxResults: Int = 14): List<String> {
+        if (previousWord.isEmpty() || !isLoaded) return emptyList()
+        val result = ArrayList<String>(maxResults)
+        val seen = HashSet<String>(maxResults * 2)
+
+        // 1. Personal Bigram history takes highest priority
+        if (userFreqStore.hasBigrams) {
+            for ((nextWord, _) in userFreqStore.getBigramsAfter(previousWord, maxResults)) {
+                if (seen.add(nextWord)) {
+                    result.add(nextWord)
+                    if (result.size >= maxResults) return result
+                }
+            }
+        }
+
+        // 2. Full previousWord prefix continuations from dictionary
+        val idx = nextWordIndex
+        idx[previousWord]?.let { list ->
+            for (item in list) {
+                if (seen.add(item.nextText)) {
+                    result.add(item.nextText)
+                    if (result.size >= maxResults) return result
+                }
+            }
+        }
+
+        // 3. Fallback to trailing 2-char or 1-char suffix if previousWord is a longer phrase
+        if (previousWord.length > 2) {
+            idx[previousWord.substring(previousWord.length - 2)]?.let { list ->
+                for (item in list) {
+                    if (seen.add(item.nextText)) {
+                        result.add(item.nextText)
+                        if (result.size >= maxResults) return result
+                    }
+                }
+            }
+        }
+        if (previousWord.length > 1) {
+            idx[previousWord.substring(previousWord.length - 1)]?.let { list ->
+                for (item in list) {
+                    if (seen.add(item.nextText)) {
+                        result.add(item.nextText)
+                        if (result.size >= maxResults) return result
+                    }
+                }
+            }
+        }
+        return result
+    }
+
     /**
      * Rebuilds the Trie and initials index for [newLayout] in-memory from already-parsed records
-     * (~30-60ms on Dispatchers.IO) and atomically swaps the active index snapshot.
+     * and atomically swaps the active index snapshot.
      */
     fun rebuildForLayout(newLayout: ZhuyinLayoutPreset) {
         val current = compiledIndex
@@ -348,9 +483,11 @@ class ZhuyinEngine(
         val records = rawRecords
         if (records.isEmpty()) {
             compiledIndex = buildEmptyIndex(newLayout)
+            invalidateCache()
             return
         }
         compiledIndex = compileIndexForLayout(records, newLayout)
+        invalidateCache()
     }
 
     private fun compileIndexForLayout(
@@ -358,7 +495,7 @@ class ZhuyinEngine(
         layout: ZhuyinLayoutPreset
     ): CompiledIndex {
         val newTrie = ZhuyinTrie()
-        val newInitials = HashMap<String, MutableList<DictEntry>>(16384)
+        val newInitials = HashMap<String, MutableList<DictEntry>>(24_000)
         val keyBuf = StringBuilder(24)
         val initBuf = StringBuilder(12)
 
@@ -419,6 +556,7 @@ class ZhuyinEngine(
             }
             prev = segment.word
         }
+        invalidateCache()
     }
 
     fun queryKeyCodes(
@@ -458,6 +596,19 @@ class ZhuyinEngine(
         }
 
         val snapshot = compiledIndex
+        val cacheKey = buildQueryCacheKey(
+            layout = snapshot.layout,
+            tokens = tokens,
+            toneFilter = toneFilter,
+            lockedReading = lockedReading,
+            maxResults = maxResults,
+            previousCommittedWord = previousCommittedWord,
+            autoSegment = autoSegment
+        )
+        synchronized(cacheLock) {
+            queryCache[cacheKey]?.let { return it }
+        }
+
         val parsed = ParsedInput.parse(
             rawTokens = tokens,
             layout = snapshot.layout,
@@ -594,17 +745,11 @@ class ZhuyinEngine(
 
         val sortedAll = bestByWordAndReading.values.sortedWith(CANDIDATE_COMPARATOR)
 
-        // Extract top distinct readings for the left vertical reading filter column
-        val readingOrder = LinkedHashMap<String, Candidate>(32)
-        for (cand in sortedAll) {
-            if (cand.entry.zhuyin !in readingOrder) {
-                readingOrder[cand.entry.zhuyin] = cand
-                if (readingOrder.size >= 32) break
-            }
-        }
-        val readings = readingOrder.keys.toList()
+        // Build complete, non-truncated, base-phonetic grouped readings in strict 5-tone order
+        val readings = buildGroupedReadings(sortedAll)
+        val readingSet = readings.toHashSet()
 
-        val finalCandidates = if (lockedReading != null && lockedReading in readingOrder) {
+        val finalCandidates = if (lockedReading != null && lockedReading in readingSet) {
             sortedAll.filter { it.entry.zhuyin == lockedReading }
         } else {
             sortedAll
@@ -619,11 +764,158 @@ class ZhuyinEngine(
             }
         }
 
-        return QueryResult(
+        val result = QueryResult(
             readings = readings,
             candidates = dedupedWords,
             hasFirstToneMatches = hasFirstToneMatches
         )
+        synchronized(cacheLock) {
+            queryCache[cacheKey] = result
+        }
+        return result
+    }
+
+    /**
+     * Groups readings cleanly so users never see missing 4th tones or jumping tone order:
+     * 1. Category 0: ALL valid single-syllable exact matches (NEVER truncated).
+     * 2. Category 1: Multi-syllable combinations (EXACT + VITERBI_SENTENCE + PARTIAL_PREFIX).
+     * Within each category:
+     * - Grouped by toneless base phonetic (e.g., ㄔㄨ, ㄔㄤ, ㄧㄤ).
+     * - Groups sorted descending by group's highest candidate score.
+     * - Inside each group, strictly ordered by 5-tone order: FIRST -> SECOND -> THIRD -> FOURTH -> NEUTRAL.
+     */
+    private fun buildGroupedReadings(sortedAll: List<Candidate>): List<String> {
+        data class ReadingInfo(
+            val zhuyin: String,
+            val basePhonetic: String,
+            val syllables: List<ZhuyinSyllable>,
+            var bestScore: Long,
+            var bestFreq: Int
+        )
+
+        val singleGroups = HashMap<String, HashMap<String, ReadingInfo>>()
+        val multiGroups = HashMap<String, HashMap<String, ReadingInfo>>()
+
+        fun record(
+            target: HashMap<String, HashMap<String, ReadingInfo>>,
+            cand: Candidate
+        ) {
+            val entry = cand.entry
+            val base = entry.phoneticOnly
+            val bucket = target.getOrPut(base) { HashMap(6) }
+            val existing = bucket[entry.zhuyin]
+            if (existing == null) {
+                bucket[entry.zhuyin] = ReadingInfo(
+                    zhuyin = entry.zhuyin,
+                    basePhonetic = base,
+                    syllables = entry.syllables,
+                    bestScore = cand.score,
+                    bestFreq = entry.baseFreq
+                )
+            } else {
+                if (cand.score > existing.bestScore) existing.bestScore = cand.score
+                if (entry.baseFreq > existing.bestFreq) existing.bestFreq = entry.baseFreq
+            }
+        }
+
+        for (cand in sortedAll) {
+            val sylCount = cand.entry.syllables.size
+            when {
+                cand.tier == MatchTier.EXACT && sylCount == 1 -> record(singleGroups, cand)
+                sylCount >= 2 && (cand.tier == MatchTier.EXACT || cand.tier == MatchTier.VITERBI_SENTENCE) ->
+                    record(multiGroups, cand)
+            }
+        }
+
+        // If no exact/viterbi readings exist yet (e.g. mid-syllable prefix), fall back to prefix/partial readings
+        if (singleGroups.isEmpty() && multiGroups.isEmpty()) {
+            for (cand in sortedAll) {
+                if (cand.entry.syllables.size == 1) {
+                    record(singleGroups, cand)
+                } else {
+                    record(multiGroups, cand)
+                }
+            }
+        }
+
+        fun compareReadingTones(a: ReadingInfo, b: ReadingInfo): Int {
+            val len = minOf(a.syllables.size, b.syllables.size)
+            for (i in 0 until len) {
+                val diff = toneSortRank(a.syllables[i].tone).compareTo(toneSortRank(b.syllables[i].tone))
+                if (diff != 0) return diff
+            }
+            val sizeDiff = a.syllables.size.compareTo(b.syllables.size)
+            if (sizeDiff != 0) return sizeDiff
+            return b.bestScore.compareTo(a.bestScore)
+        }
+
+        val ordered = ArrayList<String>(32)
+
+        // Category 0: ALL single-syllable readings (never truncated!)
+        val sortedSingleGroups = singleGroups.values.sortedWith(
+            compareByDescending<HashMap<String, ReadingInfo>> { grp -> grp.values.maxOf { it.bestFreq } }
+                .thenByDescending { grp -> grp.values.maxOf { it.bestScore } }
+        )
+        for (group in sortedSingleGroups) {
+            val inToneOrder = group.values.sortedWith(::compareReadingTones)
+            for (info in inToneOrder) {
+                ordered.add(info.zhuyin)
+            }
+        }
+
+        // Category 1: Multi-syllable combinations
+        val sortedMultiGroups = multiGroups.values.sortedWith(
+            compareByDescending<HashMap<String, ReadingInfo>> { grp -> grp.values.maxOf { it.bestScore } }
+                .thenByDescending { grp -> grp.values.maxOf { it.bestFreq } }
+        )
+        var multiAdded = 0
+        for (group in sortedMultiGroups) {
+            val inToneOrder = group.values.sortedWith(::compareReadingTones)
+            for (info in inToneOrder) {
+                ordered.add(info.zhuyin)
+                multiAdded++
+                if (multiAdded >= MAX_MULTI_SYLLABLE_READINGS) break
+            }
+            if (multiAdded >= MAX_MULTI_SYLLABLE_READINGS) break
+        }
+
+        return ordered
+    }
+
+    private fun toneSortRank(tone: ZhuyinTone): Int = when (tone) {
+        ZhuyinTone.FIRST -> 0
+        ZhuyinTone.SECOND -> 1
+        ZhuyinTone.THIRD -> 2
+        ZhuyinTone.FOURTH -> 3
+        ZhuyinTone.NEUTRAL -> 4
+        ZhuyinTone.ANY -> 5
+    }
+
+    private fun buildQueryCacheKey(
+        layout: ZhuyinLayoutPreset,
+        tokens: List<InputToken>,
+        toneFilter: ZhuyinTone,
+        lockedReading: String?,
+        maxResults: Int,
+        previousCommittedWord: String?,
+        autoSegment: Boolean
+    ): String {
+        val sb = StringBuilder(48)
+        sb.append(layout.ordinal).append('|')
+        for (t in tokens) {
+            when (t) {
+                is InputToken.Digit -> sb.append('D').append(t.digit)
+                is InputToken.ExactSymbol -> sb.append('E').append(t.symbol)
+                is InputToken.ToneAnchor -> sb.append('T').append(t.tone.ordinal)
+                InputToken.SyllableBreak -> sb.append('B')
+            }
+        }
+        sb.append('|').append(toneFilter.ordinal)
+            .append('|').append(lockedReading.orEmpty())
+            .append('|').append(maxResults)
+            .append('|').append(previousCommittedWord.orEmpty())
+            .append('|').append(if (autoSegment) '1' else '0')
+        return sb.toString()
     }
 
     private fun checkHasFirstToneMatches(snapshot: CompiledIndex, parsed: ParsedInput): Boolean {
@@ -692,6 +984,9 @@ class ZhuyinEngine(
     companion object {
         private const val USER_UNIGRAM_WEIGHT = 250_000L
         private const val USER_BIGRAM_WEIGHT = 350_000L
+        private const val QUERY_CACHE_CAPACITY = 256
+        private const val MAX_ASSOCIATIONS_PER_PREFIX = 16
+        private const val MAX_MULTI_SYLLABLE_READINGS = 32
 
         private val CANDIDATE_COMPARATOR = Comparator<Candidate> { a, b ->
             val tierDiff = a.tier.priority.compareTo(b.tier.priority)

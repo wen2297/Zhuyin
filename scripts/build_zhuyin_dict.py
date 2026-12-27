@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
 import math
 import subprocess
 import sys
@@ -38,8 +39,27 @@ ZHUYIN_SYMBOLS = set("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗ�
 TONE_MARKS = set("ˊˇˋ˙")
 VALID_BOPOMOFO_CHARS = ZHUYIN_SYMBOLS | TONE_MARKS
 
-# 220+ Taiwan high-frequency everyday colloquial & LINE chat phrases
+# 280+ Taiwan high-frequency everyday colloquial, tech, brand & LINE chat phrases
 TAIWAN_COLLOQUIAL_PHRASES: list[tuple[str, str, int]] = [
+    # Tech, Brand & IME Staples
+    ("觸寶", "ㄔㄨˋㄅㄠˇ", 260000),
+    ("觸控", "ㄔㄨˋㄎㄨㄥˋ", 240000),
+    ("觸發", "ㄔㄨˋㄈㄚ", 210000),
+    ("觸碰", "ㄔㄨˋㄆㄥˋ", 190000),
+    ("觸及", "ㄔㄨˋㄐㄧˊ", 160000),
+    ("小米", "ㄒㄧㄠˇㄇㄧˇ", 260000),
+    ("澎湃", "ㄆㄥˊㄆㄞˋ", 210000),
+    ("反重力", "ㄈㄢˇㄓㄨㄥˋㄌㄧˋ", 200000),
+    ("習慣", "ㄒㄧˊㄍㄨㄢˋ", 280000),
+    ("習慣了", "ㄒㄧˊㄍㄨㄢˋㄌㄜ˙", 240000),
+    ("習慣用", "ㄒㄧˊㄍㄨㄢˋㄩㄥˋ", 200000),
+    ("習慣性", "ㄒㄧˊㄍㄨㄢˋㄒㄧㄥˋ", 190000),
+    ("還是", "ㄏㄞˊㄕˋ", 310000),
+    ("比較", "ㄅㄧˇㄐㄧㄠˋ", 300000),
+    ("我覺得", "ㄨㄛˇㄐㄩㄝˊㄉㄜ˙", 290000),
+    ("觸", "ㄔㄨˋ", 160000),
+    ("處", "ㄔㄨˋ", 180000),
+    ("處", "ㄔㄨˇ", 140000),
     # Greetings & Politeness
     ("你好", "ㄋㄧˇㄏㄠˇ", 350000),
     ("哈囉", "ㄏㄚㄌㄨㄛˊ", 160000),
@@ -681,9 +701,14 @@ def write_dictionary(
     all_rows.sort(key=lambda item: (-item[2], len(item[0]), item[0], item[1]))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open("w", encoding="utf-8", newline="\n") as out:
-        for phrase, zhuyin, freq in all_rows:
-            out.write(f"{phrase}\t{zhuyin}\t{freq}\n")
+    if output_path.suffix == ".gz":
+        with gzip.open(output_path, "wt", encoding="utf-8", newline="\n", compresslevel=9) as out:
+            for phrase, zhuyin, freq in all_rows:
+                out.write(f"{phrase}\t{zhuyin}\t{freq}\n")
+    else:
+        with output_path.open("w", encoding="utf-8", newline="\n") as out:
+            for phrase, zhuyin, freq in all_rows:
+                out.write(f"{phrase}\t{zhuyin}\t{freq}\n")
 
     unique_single_chars = len({item[0] for item in singles})
     unique_phrases = len({item[0] for item in phrases})
@@ -695,15 +720,15 @@ def write_dictionary(
         f"filtered {filtered_obscure} obscure phrases, {size_kb:.1f} KB)"
     )
 
-    if unique_single_chars < 5000:
-        raise RuntimeError(f"Too few single chars: {unique_single_chars} < 5000")
-    if len(phrases) < 20000:
-        raise RuntimeError(f"Too few phrase entries: {len(phrases)} < 20000")
+    if unique_single_chars < 10000:
+        raise RuntimeError(f"Too few single chars: {unique_single_chars} < 10000")
+    if len(all_rows) < 100000:
+        raise RuntimeError(f"Too few total entries: {len(all_rows)} < 100000")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build Zhuyin TSV dictionary from libchewing + rime-essay + Taiwan colloquial phrases."
+        description="Build full 130k+ gzipped Zhuyin TSV dictionary from libchewing + rime-essay + Taiwan colloquial phrases."
     )
     parser.add_argument(
         "--source-dir",
@@ -714,13 +739,13 @@ def main() -> int:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("app/src/main/assets/zhuyin_dict.tsv"),
-        help="Output TSV path.",
+        default=Path("app/src/main/assets/zhuyin_dict.tsv.gz"),
+        help="Output TSV or .tsv.gz path.",
     )
     parser.add_argument(
         "--max-phrases",
         type=int,
-        default=45000,
+        default=0,
         help="Maximum number of multi-character phrase entries to retain (0 = unlimited).",
     )
     args = parser.parse_args()

@@ -92,6 +92,15 @@ class UserDictionaryStore(
         return next
     }
 
+    override fun getBigramsAfter(prevWord: String, limit: Int): List<Pair<String, Int>> = synchronized(lock) {
+        if (bigrams.isEmpty() || prevWord.isEmpty()) return emptyList()
+        bigrams.values
+            .filter { it.prev == prevWord }
+            .sortedByDescending { it.count }
+            .take(limit)
+            .map { it.next to it.count }
+    }
+
     fun reloadFromDisk() {
         synchronized(lock) {
             unigrams.clear()

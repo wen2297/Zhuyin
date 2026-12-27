@@ -224,7 +224,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val initialCheckedId = buttonPresetPairs.firstOrNull { it.second == prefs.layoutPreset }?.first
-            ?: R.id.rb_layout_traditional
+            ?: R.id.rb_layout_htc
         radioGroup.check(initialCheckedId)
 
         radioGroup.setOnCheckedChangeListener { _, checkedId ->

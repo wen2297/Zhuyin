@@ -17,30 +17,35 @@ class ZhuyinEngineTest {
 
         private fun locateDictionaryFile(): File {
             val candidates = listOf(
-                File("src/main/assets/zhuyin_dict.tsv"),
-                File("app/src/main/assets/zhuyin_dict.tsv")
+                File("src/main/assets/zhuyin_dict.tsv.gz"),
+                File("app/src/main/assets/zhuyin_dict.tsv.gz")
             )
             return candidates.firstOrNull { it.isFile }
                 ?: error(
-                    "Could not find zhuyin_dict.tsv from working dir: ${File(".").absolutePath}"
+                    "Could not find zhuyin_dict.tsv.gz from working dir: ${File(".").absolutePath}"
                 )
         }
 
         @JvmStatic
         @BeforeClass
         fun setUpDictionary() {
+            assertEquals(
+                "Default layout must be HTC_TOUCHPAL_11",
+                ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+                ZhuyinLayoutPreset.DEFAULT
+            )
             sharedEngine = ZhuyinEngine(
                 userFreqStore = InMemoryUserFrequencyStore(),
                 initialLayout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
             )
             FileInputStream(locateDictionaryFile()).use { stream ->
-                loadedStats = sharedEngine.loadFromStream(stream, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
+                loadedStats = sharedEngine.loadFromGzipStream(stream, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
             }
         }
     }
 
     @Test
-    fun allFiveLayoutsCoverExactly37ZhuyinSymbolsWithoutDuplicatesOrOmissions() {
+    fun allSixLayoutsCoverExactly37ZhuyinSymbolsWithoutDuplicatesOrOmissions() {
         val expected37 = ZhuyinLayout.ALL_37_SYMBOLS
         assertEquals("Standard Taiwan Zhuyin must have 37 symbols", 37, expected37.size)
 
@@ -97,13 +102,71 @@ class ZhuyinEngineTest {
         assertTrue("Dictionary should be marked loaded", sharedEngine.isLoaded)
         assertEquals("Dictionary TSV should have zero malformed lines", 0, loadedStats.malformedLines)
         assertTrue(
-            "Expected at least 5,000 unique single Traditional Chinese characters, got ${loadedStats.uniqueSingleChars}",
-            loadedStats.uniqueSingleChars >= 5000
+            "Expected at least 100,000 total entries, got ${loadedStats.totalEntries}",
+            loadedStats.totalEntries >= 100_000
         )
         assertTrue(
-            "Expected at least 20,000 multi-character phrases, got ${loadedStats.phraseEntries}",
-            loadedStats.phraseEntries >= 20000
+            "Expected at least 10,000 unique single Traditional Chinese characters, got ${loadedStats.uniqueSingleChars}",
+            loadedStats.uniqueSingleChars >= 10_000
         )
+        assertTrue(
+            "Expected at least 100,000 multi-character phrases, got ${loadedStats.phraseEntries}",
+            loadedStats.phraseEntries >= 100_000
+        )
+    }
+
+    @Test
+    fun htc11ReadingGroupOrderingContinuousSentenceAndAssociationsRegressionTest() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        sharedEngine.rebuildForLayout(preset)
+
+        // 1. Typing ㄔㄘㄣㄧ ('5') + ㄕㄙㄤㄨ ('8') must include ㄔㄨˋ and keep ㄔㄨ/ㄔㄨˊ/ㄔㄨˇ/ㄔㄨˋ contiguous
+        val chuCode = preset.encodeZhuyin("ㄔㄨ")
+        assertEquals("58", chuCode)
+        val chuRes = sharedEngine.queryKeyCodes(chuCode)
+        val readings = chuRes.readings
+        assertTrue("Readings for '58' must include ㄔㄨˋ, got $readings", "ㄔㄨˋ" in readings)
+
+        val idx1 = readings.indexOf("ㄔㄨ")
+        val idx2 = readings.indexOf("ㄔㄨˊ")
+        val idx3 = readings.indexOf("ㄔㄨˇ")
+        val idx4 = readings.indexOf("ㄔㄨˋ")
+        assertTrue("Expected all 4 tones of ㄔㄨ in readings: $readings", idx1 >= 0 && idx2 >= 0 && idx3 >= 0 && idx4 >= 0)
+        assertEquals("ㄔㄨˊ must immediately follow ㄔㄨ", idx1 + 1, idx2)
+        assertEquals("ㄔㄨˇ must immediately follow ㄔㄨˊ", idx2 + 1, idx3)
+        assertEquals("ㄔㄨˋ must immediately follow ㄔㄨˇ", idx3 + 1, idx4)
+
+        // Locking ㄔㄨˋ must return 觸 and 處 cleanly
+        val lockedRes = sharedEngine.queryKeyCodes(chuCode, lockedReading = "ㄔㄨˋ")
+        assertTrue("Locked ㄔㄨˋ must contain 觸", lockedRes.candidates.any { it.entry.word == "觸" })
+        assertTrue("Locked ㄔㄨˋ must contain 處", lockedRes.candidates.any { it.entry.word == "處" })
+        assertTrue("Locked ㄔㄨˋ must filter exclusively to ㄔㄨˋ", lockedRes.candidates.all { it.entry.zhuyin == "ㄔㄨˋ" })
+
+        // 2. Continuous typing '觸寶' (4 keys) must predict '觸寶' directly
+        val touchPalCode = preset.encodeZhuyin("ㄔㄨˋㄅㄠˇ")
+        assertEquals(4, touchPalCode.length)
+        val touchPalRes = sharedEngine.queryKeyCodes(touchPalCode)
+        assertEquals(
+            "Expected '觸寶' as #1 candidate for '$touchPalCode', got ${touchPalRes.candidates.take(6).map { it.entry.word }}",
+            "觸寶",
+            touchPalRes.candidates.first().entry.word
+        )
+
+        // 3. Continuous typing 7-char sentence '今天晚上吃什麼'
+        val dinnerCode = preset.encodeZhuyin("ㄐㄧㄣㄊㄧㄢㄨㄢˇㄕㄤˋㄔㄕㄣˊㄇㄜ˙")
+        val dinnerRes = sharedEngine.queryKeyCodes(dinnerCode)
+        assertTrue(
+            "Expected '今天晚上吃什麼' in top candidates, got ${dinnerRes.candidates.take(8).map { it.entry.word }}",
+            dinnerRes.candidates.any { it.entry.word == "今天晚上吃什麼" }
+        )
+
+        // 4. Next-word associations after '觸' must include '寶' and '控'
+        val assocTouch = sharedEngine.getNextWordAssociations("觸")
+        assertTrue("Associations after '觸' should contain '寶', got $assocTouch", "寶" in assocTouch)
+        assertTrue("Associations after '觸' should contain '控', got $assocTouch", "控" in assocTouch)
+
+        val assocHabit = sharedEngine.getNextWordAssociations("習慣")
+        assertTrue("Associations after '習慣' should contain '了', got $assocHabit", "了" in assocHabit)
     }
 
     @Test
@@ -358,7 +421,7 @@ class ZhuyinEngineTest {
         val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
         val localStore = InMemoryUserFrequencyStore()
         val localEngine = ZhuyinEngine(localStore, initialLayout = preset)
-        FileInputStream(locateDictionaryFile()).use { localEngine.loadFromStream(it, preset) }
+        FileInputStream(locateDictionaryFile()).use { localEngine.loadFromGzipStream(it, preset) }
 
         val baCode = preset.encodeZhuyin("ㄅㄚ")
         val before = localEngine.queryKeyCodes(baCode, toneFilter = ZhuyinTone.FIRST)

@@ -198,6 +198,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var lastClearedTokens: List<InputToken> = emptyList()
     private var lockedReading: String? = null
     private var lastQueryResult: QueryResult = QueryResult(emptyList(), emptyList(), false)
+    private var nextWordAssociations: List<String> = emptyList()
 
     private var repeatDeleteRunnable: Runnable? = null
 
@@ -239,7 +240,10 @@ class Zhuyin9GridImeService : InputMethodService() {
 
                 ImePreferences.KEY_LEXICON_VERSION -> {
                     serviceScope.launch {
-                        withContext(Dispatchers.IO) { userDictStore.reloadFromDisk() }
+                        withContext(Dispatchers.IO) {
+                            userDictStore.reloadFromDisk()
+                            engine.invalidateCache()
+                        }
                         if (inputTokens.isNotEmpty()) {
                             scheduleCandidatesRefresh()
                         }
@@ -278,7 +282,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             val loaded = withContext(Dispatchers.IO) {
                 runCatching {
                     assets.open(DICTIONARY_ASSET_NAME).use { stream ->
-                        engine.loadFromStream(stream, initialLayout)
+                        engine.loadFromGzipStream(stream, initialLayout)
                     }
                 }.isSuccess
             }
@@ -727,8 +731,13 @@ class Zhuyin9GridImeService : InputMethodService() {
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener {
-                    val candidate = lastQueryResult.candidates.getOrNull(i) ?: return@setOnClickListener
-                    commitCandidate(candidate)
+                    if (inputTokens.isNotEmpty()) {
+                        val candidate = lastQueryResult.candidates.getOrNull(i) ?: return@setOnClickListener
+                        commitCandidate(candidate)
+                    } else {
+                        val assoc = nextWordAssociations.getOrNull(i) ?: return@setOnClickListener
+                        commitAssociationWord(assoc)
+                    }
                 }
             }
             candidateTextPool.add(tv)
@@ -2295,6 +2304,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         lastCommittedWord = null
         lastClearedTokens = emptyList()
+        if (nextWordAssociations.isNotEmpty()) {
+            nextWordAssociations = emptyList()
+            renderTopBarsAndCandidates()
+        }
         updateDynamicSideKeys()
 
         val ic = currentInputConnection ?: return
@@ -2373,6 +2386,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         lastCommittedWord = null
         lastClearedTokens = emptyList()
+        if (nextWordAssociations.isNotEmpty()) {
+            nextWordAssociations = emptyList()
+            renderTopBarsAndCandidates()
+        }
         updateDynamicSideKeys()
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)
@@ -2572,21 +2589,44 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun commitCandidate(candidate: Candidate) {
         currentInputConnection?.commitText(candidate.entry.word, 1)
+        val committedTail = candidate.segments.lastOrNull()?.word ?: candidate.entry.word
         if (!isPasswordMode) {
             engine.recordCandidateSelection(candidate, lastCommittedWord)
-            lastCommittedWord = candidate.segments.lastOrNull()?.word ?: candidate.entry.word
+            lastCommittedWord = committedTail
         }
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
         val remaining = ZhuyinEngine.consumeCandidateTokens(inputTokens, candidate)
         if (remaining.isEmpty()) {
-            clearComposingState(updateConnection = false)
+            val associations = if (!isPasswordMode) {
+                engine.getNextWordAssociations(committedTail, maxResults = CANDIDATE_POOL_SIZE)
+            } else {
+                emptyList()
+            }
+            clearComposingState(updateConnection = false, keepAssociations = associations)
         } else {
+            nextWordAssociations = emptyList()
             inputTokens.clear()
             inputTokens.addAll(remaining)
             lockedReading = null
             scheduleCandidatesRefresh()
         }
+    }
+
+    private fun commitAssociationWord(word: String) {
+        currentInputConnection?.commitText(word, 1)
+        if (!isPasswordMode) {
+            val prev = lastCommittedWord
+            if (!prev.isNullOrEmpty()) {
+                userDictStore.incrementBigramCount(prev, word)
+                engine.invalidateCache()
+            }
+            lastCommittedWord = word
+            nextWordAssociations = engine.getNextWordAssociations(word, maxResults = CANDIDATE_POOL_SIZE)
+        } else {
+            nextWordAssociations = emptyList()
+        }
+        renderTopBarsAndCandidates()
     }
 
     private fun commitComposingTopIfNeeded() {
@@ -2601,7 +2641,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
-    private fun clearComposingState(updateConnection: Boolean) {
+    private fun clearComposingState(
+        updateConnection: Boolean,
+        keepAssociations: List<String> = emptyList()
+    ) {
         queryJob?.cancel()
         queryGeneration++
         isQueryPending = false
@@ -2609,6 +2652,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         lockedReading = null
         isCandidatesExpanded = false
         lastQueryResult = QueryResult(emptyList(), emptyList(), false)
+        nextWordAssociations = keepAssociations
         if (updateConnection) {
             currentInputConnection?.setComposingText("", 1)
             currentInputConnection?.finishComposingText()
@@ -2634,16 +2678,18 @@ class Zhuyin9GridImeService : InputMethodService() {
         val ctx = themedContext ?: return
         val palette = currentPalette()
         val isComposing = inputTokens.isNotEmpty() && currentMode == KeyboardMode.ZHUYIN
+        val showAssociations = !isComposing && currentMode == KeyboardMode.ZHUYIN && nextWordAssociations.isNotEmpty()
+        val showCandidateBar = isComposing || showAssociations
 
         // Minimal 24dp composing preview strip (strictly hidden when idle)
         barComposingStrip?.visibility = if (isComposing) View.VISIBLE else View.GONE
         if (isComposing) {
-            renderComposingPreviewStrip(palette)
+            renderComposingPreviewStrip(ctx, palette)
         }
 
-        // Single 44dp top bar toggles cleanly between Idle toolbar and Composing bar
-        barTopIdle?.visibility = if (isComposing) View.GONE else View.VISIBLE
-        barTopComposing?.visibility = if (isComposing) View.VISIBLE else View.GONE
+        // Single 44dp top bar toggles cleanly between Idle toolbar and Composing / Association bar
+        barTopIdle?.visibility = if (showCandidateBar) View.GONE else View.VISIBLE
+        barTopComposing?.visibility = if (showCandidateBar) View.VISIBLE else View.GONE
 
         btnExpandCandidates?.apply {
             visibility = if (isComposing) View.VISIBLE else View.GONE
@@ -2655,7 +2701,28 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         updatePanelVisibilities()
 
-        if (!isComposing) return
+        if (!showCandidateBar) return
+
+        if (showAssociations) {
+            emptyCandidateHintView?.visibility = View.GONE
+            val count = nextWordAssociations.size.coerceAtMost(candidateTextPool.size)
+            for (i in 0 until candidateTextPool.size) {
+                val tv = candidateTextPool[i]
+                if (i < count) {
+                    tv.text = nextWordAssociations[i]
+                    tv.setTypeface(null, Typeface.NORMAL)
+                    tv.visibility = View.VISIBLE
+                    if (i > 0) candidateDividerPool[i - 1].visibility = View.VISIBLE
+                } else {
+                    if (tv.visibility != View.GONE) tv.visibility = View.GONE
+                    if (i > 0 && candidateDividerPool[i - 1].visibility != View.GONE) {
+                        candidateDividerPool[i - 1].visibility = View.GONE
+                    }
+                }
+            }
+            scrollCandidates?.scrollTo(0, 0)
+            return
+        }
 
         // Update pooled candidate views with ZERO allocations
         val candidates = lastQueryResult.candidates
@@ -2686,12 +2753,39 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
-    private fun renderComposingPreviewStrip(palette: KeyboardThemePalette) {
+    private fun renderComposingPreviewStrip(ctx: Context, palette: KeyboardThemePalette) {
         val hasFilter = lockedReading != null || trailingToneAnchor() != ZhuyinTone.ANY
         resetFilterChipView?.visibility = if (hasFilter) View.VISIBLE else View.GONE
 
         val readings = lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
-        val count = readings.size.coerceAtMost(readingChipPool.size)
+        // Dynamically grow pool if needed so NO valid reading is ever truncated
+        val readingsBox = containerComposingReadings
+        while (readingChipPool.size < readings.size && readingsBox != null) {
+            val chip = TextView(ctx).apply {
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                includeFontPadding = false
+                maxLines = 1
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setPadding(dp(7), dp(1), dp(7), dp(1))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(20)
+                ).apply { marginEnd = dp(4) }
+                visibility = View.GONE
+                attachCrispDownHaptic(this)
+                setOnClickListener { v ->
+                    val reading = v.tag as? String ?: return@setOnClickListener
+                    lockedReading = if (lockedReading == reading) null else reading
+                    scheduleCandidatesRefresh()
+                }
+            }
+            readingChipPool.add(chip)
+            readingsBox.addView(chip)
+        }
+
+        val count = readings.size
         val lockedBgCorner = dpFloat(10)
 
         for (i in 0 until readingChipPool.size) {
@@ -2813,7 +2907,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     companion object {
-        private const val DICTIONARY_ASSET_NAME = "zhuyin_dict.tsv"
+        private const val DICTIONARY_ASSET_NAME = "zhuyin_dict.tsv.gz"
         private const val TAG_ENTER_KEY = "enter_action_key"
         private const val KEY_CORNER_DP = 10
         private const val ENTER_PILL_CORNER_DP = 22
@@ -2825,7 +2919,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val MAX_COMPOSING_TOKENS = 40
         private const val TRANSLATE_CONTEXT_CHAR_LIMIT = 200
         private const val CANDIDATE_POOL_SIZE = 22
-        private const val READING_POOL_SIZE = 10
+        private const val READING_POOL_SIZE = 32
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
 
