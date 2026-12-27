@@ -56,6 +56,21 @@ later (LGPL-3.0-or-later)** 授權，完整條款見 [LICENSE](LICENSE)
 人工校正），隨本專案以 LGPL-3.0-or-later 授權。裝置端只新增內建
 詞庫缺少的詞條，不覆寫既有詞頻。
 
+### 本機神經模型（assets/model_vocab.tsv、model_emb_*.b64）
+
+小型詞向量語言模型（context/candidate embedding 點積，dim 48，
+int8 量化約 1.5 MB），由 `scripts/train_neural_model.py` 離線訓練，
+推論完全在裝置本機（純 Kotlin，無雲端、無網路）。訓練資料：
+
+- Tatoeba 中文句子（cmn）：**CC BY 2.0 FR**，署名 Tatoeba
+  contributors（<https://tatoeba.org>）。以內建詞庫斷詞後取相鄰
+  詞對訓練。
+- libchewing-data chewing_v4 語料 bigram 統計：**CC BY 4.0**，
+  署名同上節。
+
+模型權重為上述資料的衍生統計，散布時保留本署名。個人學習資料
+不參與模型訓練、不離開裝置。
+
 ### 個人學習資料
 
 使用者習慣詞、個人雙詞搭配與自訂短語只儲存在裝置本機

@@ -6,11 +6,9 @@
     <cloud-backup>
         <include domain="sharedpref" path="." />
         <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
-        <exclude domain="file" path="user_lexicon.json" />
-    </cloud-backup>
+        </cloud-backup>
     <device-transfer>
         <include domain="sharedpref" path="." />
         <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
-        <exclude domain="file" path="user_lexicon.json" />
-    </device-transfer>
+        </device-transfer>
 </data-extraction-rules>

@@ -5,5 +5,4 @@
 <full-backup-content>
     <include domain="sharedpref" path="." />
     <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
-    <exclude domain="file" path="user_lexicon.json" />
 </full-backup-content>

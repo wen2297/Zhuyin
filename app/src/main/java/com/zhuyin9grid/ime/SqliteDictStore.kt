@@ -33,6 +33,9 @@ interface DictLookup {
     /** Corpus bigram score (capped PMI, 0 when unknown). */
     fun bigramScore(prevWord: String, nextWord: String): Double = 0.0
 
+    /** On-device neural model score (0 when model not loaded / OOV). */
+    fun neuralScore(prevWord: String, nextWord: String): Double = 0.0
+
     fun queryByBaseReading(baseReading: String, limit: Int = 40): List<DictHit>
     fun queryAssociations(firstChar: String, limit: Int = 15): List<String>
     fun totalCount(): Int
@@ -318,6 +321,9 @@ class SqliteDictStore(context: Context) : DictLookup {
         synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
         result
     }
+
+    override fun neuralScore(prevWord: String, nextWord: String): Double =
+        NeuralModel.get(appContext)?.score(prevWord, nextWord) ?: 0.0
 
     override fun bigramScore(prevWord: String, nextWord: String): Double {
         if (prevWord.isEmpty() || nextWord.isEmpty()) return 0.0

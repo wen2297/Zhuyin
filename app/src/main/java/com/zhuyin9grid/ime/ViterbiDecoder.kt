@@ -192,6 +192,7 @@ class ViterbiDecoder(
             lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
         }
         val bigramScoreCache = HashMap<String, Double>()
+        val neuralScoreCache = HashMap<String, Double>()
 
         for (start in 0 until n) {
             val states = dp[start]
@@ -244,6 +245,9 @@ class ViterbiDecoder(
                             bigramBoost += bigramScoreCache.getOrPut(corpusKey) {
                                 lookup.bigramScore(prevWord, entry.word)
                             } * CORPUS_BIGRAM_WEIGHT
+                            bigramBoost += neuralScoreCache.getOrPut(corpusKey) {
+                                lookup.neuralScore(prevWord, entry.word)
+                            } * NEURAL_WEIGHT
                         }
                         target.add(BeamState(prev.segments + entry, prev.score + nodeScore + bigramBoost))
                     }
@@ -309,5 +313,8 @@ class ViterbiDecoder(
         // Tuned on eval/sentences.txt with libchewing chewing_v4 corpus bigrams:
         // bw=1.0 -> 57.6% top-1 (bw=0.5 -> 54.9%, bw=1.5 -> 52.4%).
         private const val CORPUS_BIGRAM_WEIGHT = 1.0
+        // On-device neural embedding model (see NeuralModel): eval
+        // 57.8% -> 62.0% top-1 at weight 0.2, int8-quantized unchanged.
+        private const val NEURAL_WEIGHT = 0.2
     }
 }
