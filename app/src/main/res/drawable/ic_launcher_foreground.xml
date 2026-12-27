@@ -5,53 +5,26 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
     <!--
-      9-grid Zhuyin keypad: nine rounded keys kept inside the adaptive-icon
-      safe zone (center 66 of 108, i.e. roughly 21..87 on each axis; the
-      grid spans 23.5..84.5). Corner keys are near-solid white, edge keys
-      are translucent, and the center key carries the amber accent with a
-      tone-dot mark, echoing a Zhuyin tone dot without faking a glyph.
+      A single bold gold Zhuyin "ㄅ" drawn as two calligraphic strokes,
+      kept inside the adaptive-icon safe zone (roughly 30..80 on each axis).
+      A small vermillion seal dot sits at the top-right, like a chop stamp.
+      No keypad grid: this is a clean break from the previous icon.
     -->
-    <!-- Row 1 -->
+    <!-- Top bar of ㄅ -->
     <path
-        android:fillAlpha="0.95"
-        android:fillColor="#FFFFFF"
-        android:pathData="M29,23.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
+        android:pathData="M32,36 L74,36"
+        android:strokeColor="#E9C25E"
+        android:strokeLineCap="round"
+        android:strokeWidth="10" />
+    <!-- Stem curving into the bottom bar with an upward hook -->
     <path
-        android:fillAlpha="0.55"
-        android:fillColor="#FFFFFF"
-        android:pathData="M51,23.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
+        android:pathData="M40,36 L40,66 Q40,76 50,76 L66,76 Q76,76 76,64"
+        android:strokeColor="#E9C25E"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10" />
+    <!-- Vermillion seal dot -->
     <path
-        android:fillAlpha="0.95"
-        android:fillColor="#FFFFFF"
-        android:pathData="M73,23.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <!-- Row 2 -->
-    <path
-        android:fillAlpha="0.55"
-        android:fillColor="#FFFFFF"
-        android:pathData="M29,45.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <!-- Center accent key -->
-    <path
-        android:fillColor="#FFB84D"
-        android:pathData="M51,45.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <path
-        android:fillAlpha="0.55"
-        android:fillColor="#FFFFFF"
-        android:pathData="M73,45.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <!-- Row 3 -->
-    <path
-        android:fillAlpha="0.95"
-        android:fillColor="#FFFFFF"
-        android:pathData="M29,67.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <path
-        android:fillAlpha="0.55"
-        android:fillColor="#FFFFFF"
-        android:pathData="M51,67.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <path
-        android:fillAlpha="0.95"
-        android:fillColor="#FFFFFF"
-        android:pathData="M73,67.5h6a5.5,5.5 0 0 1 5.5,5.5v6a5.5,5.5 0 0 1 -5.5,5.5h-6a5.5,5.5 0 0 1 -5.5,-5.5v-6a5.5,5.5 0 0 1 5.5,-5.5z" />
-    <!-- Tone dot on the center key -->
-    <path
-        android:fillColor="#2B4ACB"
-        android:pathData="M51,54a3,3 0 1,0 6,0a3,3 0 1,0 -6,0z" />
+        android:fillColor="#D64533"
+        android:pathData="M76.5,28.5a4.5,4.5 0 1,0 9,0a4.5,4.5 0 1,0 -9,0z" />
 </vector>
