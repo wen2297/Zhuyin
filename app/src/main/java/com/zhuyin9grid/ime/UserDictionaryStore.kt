@@ -304,7 +304,7 @@ class UserDictionaryStore(
         val ageMs = System.currentTimeMillis() - lastUsedMs
         if (ageMs <= 0L) return count
         val decayed = count * Math.pow(0.5, ageMs.toDouble() / DECAY_HALF_LIFE_MS)
-        return decayed.toInt()
+        return Math.round(decayed).toInt()
     }
 
     private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
