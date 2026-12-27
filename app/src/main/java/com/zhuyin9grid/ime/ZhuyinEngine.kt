@@ -432,6 +432,26 @@ class ZhuyinEngine(
             }
         }
 
+        // 4. Initials-only （首音簡拼）: one key per syllable, e.g. ㄋㄏ -> 你好.
+        // Only for short inputs where each key can be a syllable initial;
+        // ranked below exact/viterbi/partial so full input always wins.
+        if (!isExactMode && parsed.phoneticLength in 2..6 &&
+            !parsed.hasExactSymbolConstraint && !parsed.hasAnyBreak
+        ) {
+            val initialsHits = dictLookup.queryByInitialsCode(parsed.digitString, 40)
+            for (hit in initialsHits) {
+                val entry = buildEntryFromHit(hit, layout) ?: continue
+                if (entry.syllables.size != parsed.phoneticLength) continue
+                if (entry.initialsKey != parsed.digitString) continue
+                consider(
+                    entry = entry,
+                    tier = MatchTier.INITIALS,
+                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L),
+                    consumedRawCount = fullRawCount
+                )
+            }
+        }
+
         val sortedAll = bestByWordAndReading.values.sortedWith(CANDIDATE_COMPARATOR)
         val readings = buildGroupedReadings(sortedAll)
         val readingSet = readings.toHashSet()
@@ -556,6 +576,25 @@ class ZhuyinEngine(
                 collectVariant(mutable, FUZZY_ONE_KEY_PENALTY)
             }
             mutable[pos] = original
+        }
+
+        // Deletion （多按一鍵） and transposition （順序顛倒） variants, higher
+        // penalty than adjacent-key substitution; bounded variant count.
+        if (phoneticPositions.size >= 3) {
+            for (pos in phoneticPositions) {
+                val variant = tokens.toMutableList().apply { removeAt(pos) }
+                collectVariant(variant, FUZZY_STRUCTURAL_PENALTY)
+            }
+            for (i in 0 until phoneticPositions.size - 1) {
+                val a = phoneticPositions[i]
+                val b = phoneticPositions[i + 1]
+                if (b != a + 1) continue
+                val variant = tokens.toMutableList()
+                val tmp = variant[a]
+                variant[a] = variant[b]
+                variant[b] = tmp
+                collectVariant(variant, FUZZY_STRUCTURAL_PENALTY)
+            }
         }
 
         if (aggregated.isEmpty()) return null
@@ -733,9 +772,16 @@ class ZhuyinEngine(
         previousCommittedWord: String?,
         bonus: Long
     ): Long {
-        val unigramBoost = userFreqStore.getUnigramCount(entry.word, entry.zhuyin).toLong() * USER_UNIGRAM_WEIGHT
+        // Log-scaled: one selection boosts ~55k (visible but not dominating
+        // a 700k-frequency word), ten selections ~190k, then saturates.
+        // Counts themselves decay with a 30-day half-life in the store.
+        val unigramBoost = (kotlin.math.ln(
+            1.0 + userFreqStore.getUnigramCount(entry.word, entry.zhuyin)
+        ) * USER_UNIGRAM_WEIGHT).toLong()
         val bigramBoost = if (!previousCommittedWord.isNullOrEmpty()) {
-            userFreqStore.getBigramCount(previousCommittedWord, entry.word).toLong() * USER_BIGRAM_WEIGHT
+            (kotlin.math.ln(
+                1.0 + userFreqStore.getBigramCount(previousCommittedWord, entry.word)
+            ) * USER_BIGRAM_WEIGHT).toLong()
         } else {
             0L
         }
@@ -744,13 +790,14 @@ class ZhuyinEngine(
     }
 
     companion object {
-        private const val USER_UNIGRAM_WEIGHT = 250_000L
-        private const val USER_BIGRAM_WEIGHT = 350_000L
+        private const val USER_UNIGRAM_WEIGHT = 80_000.0
+        private const val USER_BIGRAM_WEIGHT = 100_000.0
         private const val QUERY_CACHE_CAPACITY = 128
         private const val SQL_EXACT_QUERY_LIMIT = 120
         private const val MAX_MULTI_SYLLABLE_READINGS = 32
         private const val MAX_FUZZY_INPUT_LEN = 10
         private const val FUZZY_ONE_KEY_PENALTY = 50_000L
+        private const val FUZZY_STRUCTURAL_PENALTY = 80_000L
 
         /**
          * Renders input tokens as human-readable Zhuyin symbols only — NEVER emits internal

@@ -300,6 +300,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     // Already-created layout columns make this O(1).
                     val targetMeta = ZhuyinEngineHolder.layoutMetaId(initialLayout)
                     dictStore.ensureGridCodeColumnForLayout(targetMeta, initialLayout.symbolToKey)
+                    dictStore.ensureInitialsColumnForLayout(targetMeta, initialLayout.symbolToKey)
                 }
                 ok
             }
@@ -331,6 +332,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (ok) {
                     val targetMeta = ZhuyinEngineHolder.layoutMetaId(newPreset)
                     dictStore.ensureGridCodeColumnForLayout(targetMeta, newPreset.symbolToKey)
+                    dictStore.ensureInitialsColumnForLayout(targetMeta, newPreset.symbolToKey)
                 }
             }
             engine.setLayout(newPreset)
@@ -616,6 +618,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     override fun onDestroy() {
+        if (::userDictStore.isInitialized) userDictStore.flushPendingSave()
         prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
         resetAllKeyInteractions()
         translateHelper.release()
@@ -1117,15 +1120,19 @@ class Zhuyin9GridImeService : InputMethodService() {
                 if (inputTokens.isEmpty()) return@setOnClickListener
                 isCandidatesExpanded = !isCandidatesExpanded
                 if (isCandidatesExpanded) {
-                    ensureQueryUpToDateSync(maxResults = 80)
+                    ensureQueryUpToDate(maxResults = 80) { renderTopBarsAndCandidates() }
+                } else {
+                    renderTopBarsAndCandidates()
                 }
-                renderTopBarsAndCandidates()
             }
         }
     }
 
     private fun executeOfflineTranslation() {
-        commitComposingTopIfNeeded()
+        commitComposingTopIfNeeded { executeOfflineTranslationAfterCommit() }
+    }
+
+    private fun executeOfflineTranslationAfterCommit() {
         val ic = currentInputConnection
         val selected = ic?.getSelectedText(0)?.toString().orEmpty()
         val wasSelection = selected.isNotBlank()
@@ -2248,16 +2255,14 @@ class Zhuyin9GridImeService : InputMethodService() {
         val btnPunct = createThemedTextKey(ctx, "。，", 0.95f, true, 4).apply {
             textSize = 13.5f
             setOnClickListener {
-                if (inputTokens.isNotEmpty()) {
-                    commitComposingTopIfNeeded()
+                commitComposingTopIfNeeded {
+                    currentInputConnection?.commitText("，", 1)
                 }
-                currentInputConnection?.commitText("，", 1)
             }
             setOnLongClickListener {
-                if (inputTokens.isNotEmpty()) {
-                    commitComposingTopIfNeeded()
+                commitComposingTopIfNeeded {
+                    currentInputConnection?.commitText("。", 1)
                 }
-                currentInputConnection?.commitText("。", 1)
                 true
             }
         }
@@ -2477,8 +2482,11 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
-        ensureQueryUpToDateSync()
+        ensureQueryUpToDate { continueSpaceTap() }
+    }
 
+    private fun continueSpaceTap() {
+        if (inputTokens.isEmpty()) return
         val last = inputTokens.lastOrNull()
         val lastIsDelimiter = last is InputToken.ToneAnchor || last is InputToken.SyllableBreak
         if (!prefs.autoSegment && !lastIsDelimiter) {
@@ -2719,26 +2727,57 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     /**
-     * Guarantees up-to-date query results synchronously right before Space/Enter commit
-     * or when expanding the full candidate grid.
+     * Guarantees up-to-date query results before Space/Enter commit or
+     * expanding the candidate grid -- without running the decoder on the
+     * main thread. When the per-keystroke query already finished (the
+     * common case) [onReady] runs immediately; otherwise the query runs
+     * on Dispatchers.Default and [onReady] is invoked on the main thread.
      */
-    private fun ensureQueryUpToDateSync(maxResults: Int = CANDIDATE_POOL_SIZE) {
-        if (inputTokens.isEmpty()) return
-        if (!isQueryPending && maxResults <= CANDIDATE_POOL_SIZE) return
+    private fun ensureQueryUpToDate(
+        maxResults: Int = CANDIDATE_POOL_SIZE,
+        onReady: () -> Unit
+    ) {
+        if (inputTokens.isEmpty()) {
+            onReady()
+            return
+        }
+        if (!isQueryPending && maxResults <= CANDIDATE_POOL_SIZE) {
+            onReady()
+            return
+        }
+        val snapshotTokens = inputTokens.toList()
+        val snapshotLocked = lockedReading
+        val snapshotPrev = if (isPasswordMode) null else lastCommittedWord
+        val snapshotAutoSeg = prefs.autoSegment
+        val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
+        val snapshotFullKb = prefs.useFullKeyboard
         queryJob?.cancel()
-        queryGeneration++
-        isQueryPending = false
-        val base = engine.query(
-            tokens = inputTokens,
-            toneFilter = ZhuyinTone.ANY,
-            lockedReading = lockedReading,
-            maxResults = maxResults,
-            previousCommittedWord = if (isPasswordMode) null else lastCommittedWord,
-            autoSegment = prefs.autoSegment,
-            enableFuzzyCorrection = prefs.fuzzyCorrectionEnabled,
-            useFullKeyboard = prefs.useFullKeyboard
-        )
-        applyQueryResult(mergeCustomPhraseCandidates(base, inputTokens))
+        val gen = ++queryGeneration
+        isQueryPending = true
+        queryJob = serviceScope.launch {
+            val result = withContext(Dispatchers.Default) {
+                val base = engine.query(
+                    tokens = snapshotTokens,
+                    toneFilter = ZhuyinTone.ANY,
+                    lockedReading = snapshotLocked,
+                    maxResults = maxResults,
+                    previousCommittedWord = snapshotPrev,
+                    autoSegment = snapshotAutoSeg,
+                    enableFuzzyCorrection = snapshotFuzzy,
+                    useFullKeyboard = snapshotFullKb
+                )
+                mergeCustomPhraseCandidates(base, snapshotTokens)
+            }
+            if (gen != queryGeneration) return@launch
+            isQueryPending = false
+            if (inputTokens != snapshotTokens) {
+                // User kept typing while we queried; re-run for the new input.
+                ensureQueryUpToDate(maxResults, onReady)
+                return@launch
+            }
+            applyQueryResult(result)
+            onReady()
+        }
     }
 
     private fun mergeCustomPhraseCandidates(base: QueryResult, tokens: List<InputToken>): QueryResult {
@@ -2841,15 +2880,24 @@ class Zhuyin9GridImeService : InputMethodService() {
         renderTopBarsAndCandidates()
     }
 
-    private fun commitComposingTopIfNeeded() {
-        if (inputTokens.isEmpty()) return
-        ensureQueryUpToDateSync()
-        val top = lastQueryResult.candidates.firstOrNull()
-        if (top != null) {
-            commitCandidate(top)
-        } else {
-            // Never commit raw internal keypad digit codes (e.g. 08650868) to the input field
-            clearComposingState(updateConnection = true)
+    private fun commitComposingTopIfNeeded(onDone: () -> Unit = {}) {
+        if (inputTokens.isEmpty()) {
+            onDone()
+            return
+        }
+        ensureQueryUpToDate {
+            if (inputTokens.isEmpty()) {
+                onDone()
+                return@ensureQueryUpToDate
+            }
+            val top = lastQueryResult.candidates.firstOrNull()
+            if (top != null) {
+                commitCandidate(top)
+            } else {
+                // Never commit raw internal keypad digit codes (e.g. 08650868) to the input field
+                clearComposingState(updateConnection = true)
+            }
+            onDone()
         }
     }
 

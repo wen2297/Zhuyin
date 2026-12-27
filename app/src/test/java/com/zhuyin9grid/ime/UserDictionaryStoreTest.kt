@@ -32,6 +32,7 @@ class UserDictionaryStoreTest {
         assertTrue(exportedJson.contains("你好呀\\\"測試\\\""))
 
         // Reload in a fresh store instance backed by the same file
+        store.flushPendingSave()
         val reloaded = UserDictionaryStore(file)
         assertEquals(2, reloaded.getUnigramCount("你好", "ㄋㄧˇㄏㄠˇ"))
         assertEquals(1, reloaded.getUnigramCount("超讚", "ㄔㄠㄗㄢˋ"))
@@ -94,6 +95,7 @@ class UserDictionaryStoreTest {
         assertEquals(0, store.totalCustomPhraseCount())
 
         // Verify deletion persisted to disk
+        store.flushPendingSave()
         val reloaded = UserDictionaryStore(file)
         assertEquals(0, reloaded.getUnigramCount("誤記詞", "ㄨˋㄐㄧˋㄘˊ"))
         assertEquals(0, reloaded.totalCustomPhraseCount())
@@ -117,5 +119,20 @@ class UserDictionaryStoreTest {
         val matchesTrad = store.findMatchingCustomPhrases(codeTrad, trad)
         assertEquals(1, matchesTrad.size)
         assertEquals("哈囉你好", matchesTrad.first().phrase)
+    }
+
+    @Test
+    fun learnedCountsDecayWithAge() {
+        val dir = tempFolder.newFolder("lexicon_decay")
+        val store = UserDictionaryStore(File(dir, "decay.json"))
+        val ninetyDaysAgo = System.currentTimeMillis() - 90L * 24 * 60 * 60 * 1000
+        val json = """
+            {"version": 1,
+             "unigrams": [{"word": "舊習慣", "zhuyin": "ㄐㄧㄡˋㄒㄧˊㄍㄨㄢˋ", "count": 80, "ts": $ninetyDaysAgo}],
+             "bigrams": [], "customPhrases": []}
+        """.trimIndent()
+        store.importFromJson(json)
+        // 90 days = 3 half-lives -> 80 / 8 = 10
+        assertEquals(10, store.getUnigramCount("舊習慣", "ㄐㄧㄡˋㄒㄧˊㄍㄨㄢˋ"))
     }
 }

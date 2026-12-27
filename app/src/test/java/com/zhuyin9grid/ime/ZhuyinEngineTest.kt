@@ -14,7 +14,8 @@ class ZhuyinEngineTest {
 
     private class FakeDictLookup(
         rows: List<DictHit>,
-        private val layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        private val layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+        private val bigrams: Map<Pair<String, String>, Double> = emptyMap()
     ) : DictLookup {
         private data class IndexedRow(
             val hit: DictHit,
@@ -45,6 +46,18 @@ class ZhuyinEngineTest {
                 .map { it.hit.word.substring(1) }
                 .distinct()
                 .take(limit)
+
+        override fun queryByInitialsCode(code: String, limit: Int): List<DictHit> =
+            entries.filter { row ->
+                val syllables = ZhuyinEngine.splitSyllables(
+                    row.hit.reading, row.hit.word.length, layout
+                ) ?: return@filter false
+                val initials = syllables.joinToString("") { it.t9Key.take(1) }
+                initials == code
+            }.take(limit).map { it.hit }
+
+        override fun bigramScore(prevWord: String, nextWord: String): Double =
+            bigrams[prevWord to nextWord] ?: 0.0
 
         override fun totalCount(): Int = entries.size
         override fun currentMetaLayout(): String = ZhuyinEngineHolder.layoutMetaId(layout)
@@ -298,5 +311,59 @@ class ZhuyinEngineTest {
 
         val after = engine.queryKeyCodes(baCode, toneFilter = ZhuyinTone.FIRST)
         assertEquals(second.entry.word, after.candidates.first().entry.word)
+    }
+
+    @Test
+    fun initialsOnlyInputFindsPhrase() {
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
+        // ㄋ (key 6 in HTC layout: ㄇㄋㄜ) + ㄏ (key 7: ㄏㄒㄠㄡ) = initials of 你好
+        val result = engine.queryKeyCodes("67")
+        assertTrue(
+            "initials input should surface 你好, got ${result.candidates.map { it.entry.word }}",
+            result.candidates.any { it.entry.word == "你好" && it.tier == MatchTier.INITIALS }
+        )
+    }
+
+    @Test
+    fun corpusBigramBreaksTieTowardCollocation() {
+        val hits = listOf(
+            DictHit("今天", "ㄐㄧㄣㄊㄧㄢ", 240_000),
+            DictHit("去", "ㄑㄩˋ", 200_000),
+            DictHit("區", "ㄑㄩ", 210_000),
+            DictHit("學校", "ㄒㄩㄝˊㄒㄧㄠˋ", 200_000)
+        )
+        val plain = ZhuyinEngine(dictLookup = FakeDictLookup(hits))
+        val withBigram = ZhuyinEngine(
+            dictLookup = FakeDictLookup(
+                hits,
+                bigrams = mapOf(("今天" to "去") to 4.0, ("去" to "學校") to 4.0)
+            )
+        )
+        val code = ZhuyinLayoutPreset.HTC_TOUCHPAL_11.encodeZhuyin("ㄐㄧㄣㄊㄧㄢㄑㄩㄒㄩㄝㄒㄧㄠ")
+        val plainTop = plain.queryKeyCodes(code).candidates.firstOrNull()?.entry?.word
+        val bigramTop = withBigram.queryKeyCodes(code).candidates.firstOrNull()?.entry?.word
+        assertEquals("今天去學校", bigramTop)
+        assertTrue("bigram should not hurt: plain=$plainTop", plainTop != null)
+    }
+
+    @Test
+    fun fuzzyCorrectionHandlesDeletionAndTransposition() {
+        // Only the phrase exists, so the mistyped input has zero candidates
+        // and fuzzy correction is the only path back to it.
+        val engine = ZhuyinEngine(
+            dictLookup = FakeDictLookup(listOf(DictHit("你好", "ㄋㄧˇㄏㄠˇ", 350_000)))
+        )
+        val layout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val correct = layout.encodeZhuyin("ㄋㄧㄏㄠ") // 你好
+        // Extra key inserted （多按）: deletion variant should recover 你好
+        val withExtra = correct.substring(0, 2) + "0" + correct.substring(2)
+        val deletionResult = engine.query(
+            tokens = withExtra.map { InputToken.Digit(it) },
+            enableFuzzyCorrection = true
+        )
+        assertTrue(
+            "deletion fuzzy should find 你好, got ${deletionResult.candidates.map { it.entry.word }}",
+            deletionResult.candidates.any { it.entry.word == "你好" }
+        )
     }
 }

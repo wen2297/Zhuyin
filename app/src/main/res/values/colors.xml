@@ -1,50 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="md_theme_primary">#2563EB</color>
+    <color name="md_theme_primary">#3568D4</color>
     <color name="md_theme_on_primary">#FFFFFF</color>
-    <color name="md_theme_primary_container">#DBEAFE</color>
-    <color name="md_theme_on_primary_container">#1E3A5F</color>
+    <color name="md_theme_primary_container">#DCE6FB</color>
+    <color name="md_theme_on_primary_container">#1E3A6E</color>
 
-    <color name="md_theme_secondary">#4A607A</color>
+    <color name="md_theme_secondary">#6E6A63</color>
     <color name="md_theme_on_secondary">#FFFFFF</color>
-    <color name="md_theme_secondary_container">#D7E3F0</color>
-    <color name="md_theme_on_secondary_container">#1A2C42</color>
+    <color name="md_theme_secondary_container">#E7E1D8</color>
+    <color name="md_theme_on_secondary_container">#3F3A34</color>
 
-    <color name="md_theme_surface">#F5F7FA</color>
-    <color name="md_theme_on_surface">#1A222C</color>
-    <color name="md_theme_on_surface_variant">#526071</color>
-    <color name="md_theme_outline">#CBD5E1</color>
+    <color name="md_theme_surface">#F7F5F1</color>
+    <color name="md_theme_on_surface">#292524</color>
+    <color name="md_theme_on_surface_variant">#6F6A63</color>
+    <color name="md_theme_outline">#D8D2C8</color>
 
-    <!-- SwiftKey / 0c clean cool gray-blue palette (Light) -->
-    <color name="kb_background">#E8EDF2</color>
-    <color name="kb_bar_background">#F4F6F9</color>
-    <color name="kb_divider">#CFD7E0</color>
+    <!-- Soft modern warm gray-white palette (Light) -->
+    <color name="kb_background">#ECE8E1</color>
+    <color name="kb_bar_background">#F6F3EE</color>
+    <color name="kb_divider">#DDD6CB</color>
 
-    <color name="kb_key_bg">#FFFFFF</color>
-    <color name="kb_key_shadow">#C5CFD9</color>
-    <color name="kb_key_pressed">#E6EEF6</color>
-    <color name="kb_key_stroke">#DCE3EB</color>
-    <color name="kb_key_text">#1D2733</color>
-    <color name="kb_key_subtext">#64748B</color>
+    <color name="kb_key_bg">#FFFEFB</color>
+    <color name="kb_key_shadow">#DCD4C7</color>
+    <color name="kb_key_pressed">#EAE4DA</color>
+    <color name="kb_key_stroke">#E6E0D5</color>
+    <color name="kb_key_text">#292524</color>
+    <color name="kb_key_subtext">#7A736A</color>
 
-    <color name="kb_tone_bg">#F5F7FA</color>
-    <color name="kb_tone_text">#334155</color>
+    <color name="kb_tone_bg">#F6F2EC</color>
+    <color name="kb_tone_text">#44403C</color>
 
-    <color name="kb_func_bg">#D7E1EC</color>
-    <color name="kb_func_shadow">#BFCBD9</color>
-    <color name="kb_func_pressed">#C2D1E0</color>
-    <color name="kb_func_text">#243447</color>
+    <color name="kb_func_bg">#E4DDD2</color>
+    <color name="kb_func_shadow">#CFC6B8</color>
+    <color name="kb_func_pressed">#D8CFBF</color>
+    <color name="kb_func_text">#3F3A34</color>
 
-    <color name="kb_accent_bg">#2563EB</color>
-    <color name="kb_accent_pressed">#1D4ED8</color>
+    <color name="kb_accent_bg">#3568D4</color>
+    <color name="kb_accent_pressed">#2B57B5</color>
     <color name="kb_accent_text">#FFFFFF</color>
 
-    <color name="kb_chip_bg">#E2EAF2</color>
-    <color name="kb_chip_selected_bg">#2563EB</color>
-    <color name="kb_chip_text">#1E293B</color>
+    <color name="kb_chip_bg">#E9E2D6</color>
+    <color name="kb_chip_selected_bg">#3568D4</color>
+    <color name="kb_chip_text">#33302B</color>
     <color name="kb_chip_selected_text">#FFFFFF</color>
 
-    <color name="kb_reading_panel_bg">#DDE6F0</color>
-    <color name="kb_popup_bg">#FFFFFF</color>
-    <color name="kb_popup_stroke">#B8C7D6</color>
+    <color name="kb_reading_panel_bg">#E7E0D3</color>
+    <color name="kb_popup_bg">#FFFEFB</color>
+    <color name="kb_popup_stroke">#DDD5C8</color>
 </resources>

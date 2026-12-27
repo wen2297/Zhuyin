@@ -3,18 +3,24 @@
     android:color="@color/kb_key_pressed">
     <item>
         <layer-list>
-            <!-- Subtle bottom elevation shadow -->
-            <item android:top="1.5dp">
+            <!-- Soft, thin bottom shadow lip, pulled in from the sides -->
+            <item
+                android:left="2dp"
+                android:right="2dp"
+                android:top="1dp">
                 <shape android:shape="rectangle">
                     <solid android:color="@color/kb_key_shadow" />
-                    <corners android:radius="8dp" />
+                    <corners android:radius="13dp" />
                 </shape>
             </item>
-            <!-- Crisp white main key face -->
-            <item android:bottom="1.5dp">
+            <!-- Warm-white key face with a hairline edge -->
+            <item android:bottom="1dp">
                 <shape android:shape="rectangle">
                     <solid android:color="@color/kb_key_bg" />
-                    <corners android:radius="8dp" />
+                    <corners android:radius="13dp" />
+                    <stroke
+                        android:width="0.5dp"
+                        android:color="@color/kb_key_stroke" />
                 </shape>
             </item>
         </layer-list>

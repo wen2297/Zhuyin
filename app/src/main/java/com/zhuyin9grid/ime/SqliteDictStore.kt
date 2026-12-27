@@ -22,6 +22,17 @@ data class DictHit(
  */
 interface DictLookup {
     fun queryByGridCode(code: String, limit: Int = 40): List<DictHit>
+
+    /** Batch variant: one round-trip for many codes (Viterbi edge prefetch). */
+    fun queryByGridCodes(codes: Collection<String>, limit: Int = 12): Map<String, List<DictHit>> =
+        codes.associateWith { queryByGridCode(it, limit) }
+
+    /** Initials-only （首音簡拼） lookup: one key per syllable, first symbol only. */
+    fun queryByInitialsCode(code: String, limit: Int = 40): List<DictHit> = emptyList()
+
+    /** Corpus bigram score (capped PMI, 0 when unknown). */
+    fun bigramScore(prevWord: String, nextWord: String): Double = 0.0
+
     fun queryByBaseReading(baseReading: String, limit: Int = 40): List<DictHit>
     fun queryAssociations(firstChar: String, limit: Int = 15): List<String>
     fun totalCount(): Int
@@ -67,6 +78,20 @@ class SqliteDictStore(context: Context) : DictLookup {
     @Volatile
     private var cachedTotalCount: Int = 0
 
+    /** Column currently used by [queryByInitialsCode]; changed under write lock. */
+    @Volatile
+    private var activeInitialsColumn: String? = null
+
+    // Small LRU caches: typing re-queries the same prefixes/spans constantly.
+    private val gridQueryCache = object : LinkedHashMap<String, List<DictHit>>(256, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<DictHit>>?) =
+            size > 256
+    }
+    private val bigramCache = object : LinkedHashMap<String, Double>(512, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?) =
+            size > 512
+    }
+
     val isReady: Boolean
         get() = db != null && db?.isOpen == true
 
@@ -103,6 +128,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                         writeMetaLocked(opened, META_GRID_CODE_LAYOUT, legacy)
                     }
                 cachedTotalCount = readCountLocked(opened)
+                ensureDerivedTablesLocked(opened)
                 lastError = null
                 true
             } catch (t: Throwable) {
@@ -200,6 +226,210 @@ class SqliteDictStore(context: Context) : DictLookup {
             }
             out
         }.getOrElse { emptyList() }
+    }
+
+    override fun queryByGridCodes(
+        codes: Collection<String>,
+        limit: Int
+    ): Map<String, List<DictHit>> = rwLock.read {
+        val distinct = codes.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty() || limit <= 0) return@read emptyMap()
+        val database = db ?: return@read emptyMap()
+        if (!database.isOpen) return@read emptyMap()
+        val out = HashMap<String, List<DictHit>>(distinct.size * 2)
+        val missing = ArrayList<String>()
+        synchronized(gridQueryCache) {
+            for (code in distinct) {
+                val cached = gridQueryCache["$activeGridColumn|$code|$limit"]
+                if (cached != null) out[code] = cached else missing.add(code)
+            }
+        }
+        if (missing.isNotEmpty()) {
+            runCatching {
+                // One IN query for every span instead of one query per span;
+                // rows come back freq-ordered, per-code limit applied in memory.
+                val placeholders = missing.joinToString(",") { "?" }
+                val grouped = HashMap<String, MutableList<DictHit>>()
+                database.rawQuery(
+                    "SELECT $activeGridColumn, word, reading, freq FROM entries " +
+                        "WHERE $activeGridColumn IN ($placeholders) ORDER BY freq DESC",
+                    missing.toTypedArray()
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val code = cursor.getString(0) ?: continue
+                        val list = grouped.getOrPut(code) { ArrayList() }
+                        if (list.size < limit) {
+                            list.add(DictHit(cursor.getString(1), cursor.getString(2), cursor.getInt(3)))
+                        }
+                    }
+                }
+                synchronized(gridQueryCache) {
+                    for (code in missing) {
+                        val hits = grouped[code] ?: emptyList()
+                        gridQueryCache["$activeGridColumn|$code|$limit"] = hits
+                        out[code] = hits
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    override fun queryByInitialsCode(code: String, limit: Int): List<DictHit> = rwLock.read {
+        val column = activeInitialsColumn ?: return@read emptyList()
+        if (code.isEmpty() || limit <= 0) return@read emptyList()
+        val database = db ?: return@read emptyList()
+        if (!database.isOpen) return@read emptyList()
+        runCatching {
+            val out = ArrayList<DictHit>(minOf(limit, 32))
+            database.rawQuery(
+                "SELECT word, reading, freq FROM entries WHERE $column = ? ORDER BY freq DESC LIMIT ?",
+                arrayOf(code, limit.toString())
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    out.add(DictHit(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
+                }
+            }
+            out
+        }.getOrElse { emptyList() }
+    }
+
+    override fun bigramScore(prevWord: String, nextWord: String): Double {
+        if (prevWord.isEmpty() || nextWord.isEmpty()) return 0.0
+        val key = "$prevWord\t$nextWord"
+        synchronized(bigramCache) { bigramCache[key]?.let { return it } }
+        val score = rwLock.read {
+            val database = db ?: return@read 0.0
+            if (!database.isOpen) return@read 0.0
+            runCatching {
+                database.rawQuery(
+                    "SELECT score FROM bigrams WHERE prev_word = ? AND next_word = ? LIMIT 1",
+                    arrayOf(prevWord, nextWord)
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getInt(0) / 100.0 else 0.0
+                }
+            }.getOrDefault(0.0)
+        }
+        synchronized(bigramCache) { bigramCache[key] = score }
+        return score
+    }
+
+    /**
+     * One-time derived data, built on device so the bundled DB asset stays
+     * unchanged: corpus bigrams (from assets/bigrams.tsv, derived from the
+     * lexicon itself by scripts/build_bigram.py) and per-entry initials
+     * readings for 首音簡拼. Guarded by meta 'derived_version'.
+     */
+    private fun ensureDerivedTablesLocked(database: SQLiteDatabase) {
+        val version = readMetaLocked(database, META_DERIVED_VERSION)?.toIntOrNull() ?: 0
+        if (version >= DERIVED_VERSION) return
+        runCatching {
+            database.execSQL(
+                "CREATE TABLE IF NOT EXISTS bigrams (" +
+                    "prev_word TEXT NOT NULL, next_word TEXT NOT NULL, score INTEGER NOT NULL, " +
+                    "PRIMARY KEY (prev_word, next_word))"
+            )
+            database.beginTransaction()
+            try {
+                database.execSQL("DELETE FROM bigrams")
+                database.compileStatement(
+                    "INSERT OR REPLACE INTO bigrams (prev_word, next_word, score) VALUES (?, ?, ?)"
+                ).use { stmt ->
+                    appContext.assets.open(BIGRAMS_ASSET).bufferedReader().useLines { lines ->
+                        for (line in lines) {
+                            val parts = line.split('\t')
+                            val score = if (parts.size == 3) parts[2].toLongOrNull() else null
+                            if (score != null) {
+                                stmt.clearBindings()
+                                stmt.bindString(1, parts[0])
+                                stmt.bindString(2, parts[1])
+                                stmt.bindLong(3, score)
+                                stmt.executeInsert()
+                            }
+                        }
+                    }
+                }
+                database.setTransactionSuccessful()
+            } finally {
+                database.endTransaction()
+            }
+            if (!columnExistsLocked(database, INITIALS_READING_COLUMN)) {
+                database.execSQL("ALTER TABLE entries ADD COLUMN $INITIALS_READING_COLUMN TEXT")
+                populateInitialsReadingLocked(database)
+            }
+            writeMetaLocked(database, META_DERIVED_VERSION, DERIVED_VERSION.toString())
+        }.onFailure {
+            android.util.Log.e(TAG, "Derived tables build failed: ${it.message}", it)
+        }
+    }
+
+    private fun populateInitialsReadingLocked(database: SQLiteDatabase) {
+        val batch = ArrayList<Pair<Long, String>>(REBUILD_BATCH_SIZE)
+        database.beginTransaction()
+        try {
+            database.compileStatement(
+                "UPDATE entries SET $INITIALS_READING_COLUMN = ? WHERE id = ?"
+            ).use { stmt ->
+                fun flushBatch() {
+                    for ((id, initials) in batch) {
+                        stmt.clearBindings()
+                        stmt.bindString(1, initials)
+                        stmt.bindLong(2, id)
+                        stmt.executeUpdateDelete()
+                    }
+                    batch.clear()
+                }
+                database.rawQuery("SELECT id, word, reading FROM entries", null).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        val word = cursor.getString(1)
+                        val reading = cursor.getString(2)
+                        val syllables = ZhuyinEngine.splitSyllables(
+                            reading,
+                            word.codePointCount(0, word.length)
+                        ) ?: continue
+                        val initials = buildString(syllables.size) {
+                            for (syl in syllables) {
+                                if (syl.phonetic.isNotEmpty()) append(syl.phonetic[0])
+                            }
+                        }
+                        if (initials.isNotEmpty()) {
+                            batch.add(cursor.getLong(0) to initials)
+                            if (batch.size >= REBUILD_BATCH_SIZE) flushBatch()
+                        }
+                    }
+                }
+                if (batch.isNotEmpty()) flushBatch()
+            }
+            database.setTransactionSuccessful()
+        } finally {
+            database.endTransaction()
+        }
+    }
+
+    /**
+     * Lazily creates (once) and activates the initials-code column for a
+     * layout, mirroring [ensureGridCodeColumnForLayout].
+     */
+    fun ensureInitialsColumnForLayout(layoutId: String, charToKeyMap: Map<Char, Char>): Boolean {
+        rwLock.write {
+            val database = db ?: return false
+            if (!database.isOpen) return false
+            if (!columnExistsLocked(database, INITIALS_READING_COLUMN)) return false
+            val targetColumn = initialsColumnForLayout(layoutId)
+            if (activeInitialsColumn == targetColumn) return true
+            return try {
+                if (!columnExistsLocked(database, targetColumn)) {
+                    populateCodeColumnLocked(
+                        database, targetColumn, INITIALS_READING_COLUMN, charToKeyMap
+                    )
+                }
+                activeInitialsColumn = targetColumn
+                true
+            } catch (t: Throwable) {
+                android.util.Log.e(TAG, "Failed to prepare initials column: ${t.message}", t)
+                false
+            }
+        }
     }
 
     override fun queryByBaseReading(baseReading: String, limit: Int): List<DictHit> = rwLock.read {
@@ -321,12 +551,13 @@ class SqliteDictStore(context: Context) : DictLookup {
                 if (targetColumn != BASE_GRID_COLUMN &&
                     !columnExistsLocked(database, targetColumn)
                 ) {
-                    populateGridColumnLocked(database, targetColumn, charToKeyMap)
+                    populateCodeColumnLocked(database, targetColumn, "base_reading", charToKeyMap)
                 }
                 writeMetaLocked(database, META_LAYOUT, layoutId)
                 // Flip only after the column is fully populated and indexed,
                 // still under the write lock: readers see old or new, never half.
                 activeGridColumn = targetColumn
+                synchronized(gridQueryCache) { gridQueryCache.clear() }
                 true
             } catch (t: Throwable) {
                 lastError = "${t.javaClass.simpleName}: ${t.message ?: "索引建立失敗"}"
@@ -337,9 +568,10 @@ class SqliteDictStore(context: Context) : DictLookup {
     }
 
     /** Caller must hold the write lock. Creates, fills and indexes [column] in one transaction. */
-    private fun populateGridColumnLocked(
+    private fun populateCodeColumnLocked(
         database: SQLiteDatabase,
         column: String,
+        sourceColumn: String,
         charToKeyMap: Map<Char, Char>
     ) {
         database.execSQL("ALTER TABLE entries ADD COLUMN $column TEXT")
@@ -359,10 +591,10 @@ class SqliteDictStore(context: Context) : DictLookup {
                     }
                     batch.clear()
                 }
-                database.rawQuery("SELECT id, base_reading FROM entries", null).use { cursor ->
+                database.rawQuery("SELECT id, $sourceColumn FROM entries", null).use { cursor ->
                     while (cursor.moveToNext()) {
                         val id = cursor.getLong(0)
-                        val baseReading = cursor.getString(1)
+                        val baseReading = cursor.getString(1) ?: continue
                         sb.setLength(0)
                         for (ch in baseReading) {
                             charToKeyMap[ch]?.let { sb.append(it) }
@@ -402,6 +634,10 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val BASE_GRID_COLUMN = "grid_code"
         private const val META_LAYOUT = "layout"
         private const val META_GRID_CODE_LAYOUT = "grid_code_layout"
+        private const val META_DERIVED_VERSION = "derived_version"
+        private const val DERIVED_VERSION = 1
+        private const val BIGRAMS_ASSET = "bigrams.tsv"
+        private const val INITIALS_READING_COLUMN = "initials_reading"
 
         /**
          * Builds a safe SQL identifier for a layout's grid-code column.
@@ -416,5 +652,8 @@ class SqliteDictStore(context: Context) : DictLookup {
             require(sanitized.isNotEmpty()) { "Invalid layout id: $layoutId" }
             return "grid_code_$sanitized"
         }
+
+        internal fun initialsColumnForLayout(layoutId: String): String =
+            "initials_" + gridColumnForLayout(layoutId).removePrefix("grid_code_")
     }
 }

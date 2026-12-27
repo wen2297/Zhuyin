@@ -174,6 +174,25 @@ class ViterbiDecoder(
         val dp = Array<MutableList<BeamState>>(n + 1) { ArrayList(beamSize) }
         dp[0].add(BeamState(emptyList(), 0.0))
 
+        // Prefetch every span's hits in one batch query instead of up to
+        // n*maxEdgeLen individual SQL round-trips per keystroke.
+        val spanCodes = ArrayList<String>(n * 4)
+        for (start in 0 until n) {
+            for (end in (start + 1)..minOf(n, start + maxEdgeLen)) {
+                if (parsed.crossesHardBreak(start, end)) continue
+                spanCodes.add(
+                    if (exactMode) parsed.phoneticString.substring(start, end)
+                    else parsed.digitString.substring(start, end)
+                )
+            }
+        }
+        val prefetched: Map<String, List<DictHit>> = if (exactMode) {
+            spanCodes.distinct().associateWith { lookup.queryByBaseReading(it, EDGE_QUERY_LIMIT) }
+        } else {
+            lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
+        }
+        val bigramScoreCache = HashMap<String, Double>()
+
         for (start in 0 until n) {
             val states = dp[start]
             if (states.isEmpty()) continue
@@ -183,13 +202,12 @@ class ViterbiDecoder(
                 // Never build an edge across a manual break / tone anchor:
                 // segmentation the user asked for wins over the language model.
                 if (parsed.crossesHardBreak(start, end)) continue
-                val subHits = if (exactMode) {
-                    val subPhon = parsed.phoneticString.substring(start, end)
-                    lookup.queryByBaseReading(subPhon, EDGE_QUERY_LIMIT)
+                val spanKey = if (exactMode) {
+                    parsed.phoneticString.substring(start, end)
                 } else {
-                    val subCode = parsed.digitString.substring(start, end)
-                    lookup.queryByGridCode(subCode, EDGE_QUERY_LIMIT)
+                    parsed.digitString.substring(start, end)
                 }
+                val subHits = prefetched[spanKey] ?: emptyList()
                 if (subHits.isEmpty()) continue
 
                 var matchedForSpan = 0
@@ -202,8 +220,11 @@ class ViterbiDecoder(
                     } else {
                         0.0
                     }
+                    // Log-scaled learning: first selections matter most,
+                    // repeated selection saturates instead of dominating.
                     val unigramBoost = if (userFreqStore.hasUnigrams) {
-                        userFreqStore.getUnigramCount(entry.word, entry.zhuyin) * USER_UNIGRAM_SCORE
+                        kotlin.math.ln(1.0 + userFreqStore.getUnigramCount(entry.word, entry.zhuyin)) *
+                            USER_UNIGRAM_SCORE
                     } else {
                         0.0
                     }
@@ -212,10 +233,17 @@ class ViterbiDecoder(
                     val target = dp[end]
                     for (prev in states) {
                         val prevWord = prev.segments.lastOrNull()?.word ?: previousCommittedWord
-                        val bigramBoost = if (!prevWord.isNullOrEmpty() && userFreqStore.hasBigrams) {
-                            userFreqStore.getBigramCount(prevWord, entry.word) * USER_BIGRAM_SCORE
-                        } else {
-                            0.0
+                        var bigramBoost = 0.0
+                        if (!prevWord.isNullOrEmpty()) {
+                            if (userFreqStore.hasBigrams) {
+                                bigramBoost += kotlin.math.ln(
+                                    1.0 + userFreqStore.getBigramCount(prevWord, entry.word)
+                                ) * USER_BIGRAM_SCORE
+                            }
+                            val corpusKey = "$prevWord\t${entry.word}"
+                            bigramBoost += bigramScoreCache.getOrPut(corpusKey) {
+                                lookup.bigramScore(prevWord, entry.word)
+                            } * CORPUS_BIGRAM_WEIGHT
                         }
                         target.add(BeamState(prev.segments + entry, prev.score + nodeScore + bigramBoost))
                     }
@@ -270,8 +298,14 @@ class ViterbiDecoder(
         private const val MAX_DECODE_LEN = 30
         private const val EDGE_QUERY_LIMIT = 12
         private const val MAX_ENTRIES_PER_EDGE = 4
-        private const val MULTI_CHAR_BONUS = 3.8
-        private const val USER_UNIGRAM_SCORE = 8.0
-        private const val USER_BIGRAM_SCORE = 12.0
+        // Tuned on eval/sentences.txt (481 sentences, scripts/eval_decoder.py):
+        // bonus 3.8 -> top1 22.0%, bonus 0.0 -> 47.2%. The log-probability
+        // sum already prefers fewer, longer segments; an extra per-syllable
+        // bonus double-counts and lets long phrases swamp correct splits.
+        private const val MULTI_CHAR_BONUS = 0.0
+        private const val USER_UNIGRAM_SCORE = 2.0
+        private const val USER_BIGRAM_SCORE = 2.5
+        // Corpus bigram weight: eval-neutral at 0.5, harmful at >=2.
+        private const val CORPUS_BIGRAM_WEIGHT = 0.5
     }
 }

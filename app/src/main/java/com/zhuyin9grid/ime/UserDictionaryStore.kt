@@ -8,13 +8,15 @@ import java.nio.charset.StandardCharsets
 data class LearnedWordItem(
     val word: String,
     val zhuyin: String,
-    val count: Int
+    val count: Int,
+    val lastUsedMs: Long = 0L
 )
 
 data class BigramRecord(
     val prev: String,
     val next: String,
-    val count: Int
+    val count: Int,
+    val lastUsedMs: Long = 0L
 )
 
 data class CustomPhraseItem(
@@ -63,14 +65,18 @@ class UserDictionaryStore(
         get() = synchronized(lock) { bigrams.isNotEmpty() }
 
     override fun getUnigramCount(word: String, zhuyin: String): Int = synchronized(lock) {
-        if (unigrams.isEmpty()) 0 else (unigrams[unigramKey(word, zhuyin)]?.count ?: 0)
+        val item = unigrams[unigramKey(word, zhuyin)] ?: return@synchronized 0
+        effectiveCount(item.count, item.lastUsedMs)
     }
 
     override fun incrementUnigramCount(word: String, zhuyin: String): Int {
         val next = synchronized(lock) {
             val k = unigramKey(word, zhuyin)
-            val updated = (unigrams[k]?.count ?: 0) + 1
-            unigrams[k] = LearnedWordItem(word, zhuyin, updated)
+            val existing = unigrams[k]
+            val updated = (if (existing != null) {
+                effectiveCount(existing.count, existing.lastUsedMs)
+            } else 0) + 1
+            unigrams[k] = LearnedWordItem(word, zhuyin, updated, System.currentTimeMillis())
             saveLocked()
             updated
         }
@@ -78,14 +84,18 @@ class UserDictionaryStore(
     }
 
     override fun getBigramCount(prevWord: String, nextWord: String): Int = synchronized(lock) {
-        if (bigrams.isEmpty()) 0 else (bigrams[bigramKey(prevWord, nextWord)]?.count ?: 0)
+        val item = bigrams[bigramKey(prevWord, nextWord)] ?: return@synchronized 0
+        effectiveCount(item.count, item.lastUsedMs)
     }
 
     override fun incrementBigramCount(prevWord: String, nextWord: String): Int {
         val next = synchronized(lock) {
             val k = bigramKey(prevWord, nextWord)
-            val updated = (bigrams[k]?.count ?: 0) + 1
-            bigrams[k] = BigramRecord(prevWord, nextWord, updated)
+            val existing = bigrams[k]
+            val updated = (if (existing != null) {
+                effectiveCount(existing.count, existing.lastUsedMs)
+            } else 0) + 1
+            bigrams[k] = BigramRecord(prevWord, nextWord, updated, System.currentTimeMillis())
             saveLocked()
             updated
         }
@@ -222,6 +232,23 @@ class UserDictionaryStore(
         matches
     }
 
+    /** Writes any debounced save immediately (call on shutdown / in tests). */
+    fun flushPendingSave() {
+        val json = synchronized(lock) {
+            saveScheduled = false
+            buildJsonLocked()
+        }
+        runCatching {
+            storageFile.parentFile?.mkdirs()
+            val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
+            tmp.writeText(json, StandardCharsets.UTF_8)
+            if (!tmp.renameTo(storageFile)) {
+                storageFile.writeText(json, StandardCharsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
     fun exportToJson(): String = synchronized(lock) {
         buildJsonLocked()
     }
@@ -267,15 +294,47 @@ class UserDictionaryStore(
         }
     }
 
+    /**
+     * Learned counts decay with a 30-day half-life so stale habits and
+     * one-off mis-selections fade instead of dominating forever.
+     * Items without a timestamp (legacy/imported) are treated as fresh.
+     */
+    private fun effectiveCount(count: Int, lastUsedMs: Long): Int {
+        if (count <= 0 || lastUsedMs <= 0L) return count
+        val ageMs = System.currentTimeMillis() - lastUsedMs
+        if (ageMs <= 0L) return count
+        val decayed = count * Math.pow(0.5, ageMs.toDouble() / DECAY_HALF_LIFE_MS)
+        return decayed.toInt()
+    }
+
+    private val saveExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "user-lexicon-save").apply { isDaemon = true }
+    }
+    @Volatile
+    private var saveScheduled = false
+
+    /**
+     * Debounced background persistence: selection used to rewrite the whole
+     * JSON synchronously on every commit. Now writes coalesce (500 ms) on a
+     * background thread; in-memory state is always authoritative.
+     */
     private fun saveLocked() {
-        runCatching {
-            storageFile.parentFile?.mkdirs()
-            val json = buildJsonLocked()
-            val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
-            tmp.writeText(json, StandardCharsets.UTF_8)
-            if (!tmp.renameTo(storageFile)) {
-                storageFile.writeText(json, StandardCharsets.UTF_8)
-                tmp.delete()
+        if (saveScheduled) return
+        saveScheduled = true
+        saveExecutor.execute {
+            Thread.sleep(SAVE_DEBOUNCE_MS)
+            val json = synchronized(lock) {
+                saveScheduled = false
+                buildJsonLocked()
+            }
+            runCatching {
+                storageFile.parentFile?.mkdirs()
+                val tmp = File(storageFile.parentFile, "${storageFile.name}.tmp")
+                tmp.writeText(json, StandardCharsets.UTF_8)
+                if (!tmp.renameTo(storageFile)) {
+                    storageFile.writeText(json, StandardCharsets.UTF_8)
+                    tmp.delete()
+                }
             }
         }
     }
@@ -290,7 +349,8 @@ class UserDictionaryStore(
         uniList.forEachIndexed { i, item ->
             sb.append("    {\"word\": \"").append(escapeJson(item.word))
                 .append("\", \"zhuyin\": \"").append(escapeJson(item.zhuyin))
-                .append("\", \"count\": ").append(item.count).append("}")
+                .append("\", \"count\": ").append(item.count)
+                .append(", \"ts\": ").append(item.lastUsedMs).append("}")
             if (i < uniList.lastIndex) sb.append(',')
             sb.append('\n')
         }
@@ -301,7 +361,8 @@ class UserDictionaryStore(
         biList.forEachIndexed { i, item ->
             sb.append("    {\"prev\": \"").append(escapeJson(item.prev))
                 .append("\", \"next\": \"").append(escapeJson(item.next))
-                .append("\", \"count\": ").append(item.count).append("}")
+                .append("\", \"count\": ").append(item.count)
+                .append(", \"ts\": ").append(item.lastUsedMs).append("}")
             if (i < biList.lastIndex) sb.append(',')
             sb.append('\n')
         }
@@ -334,13 +395,14 @@ class UserDictionaryStore(
                 val word = (obj["word"] as? String)?.trim().orEmpty()
                 val zhuyin = (obj["zhuyin"] as? String)?.trim().orEmpty()
                 val count = (obj["count"] as? Number)?.toInt() ?: 0
+                val ts = (obj["ts"] as? Number)?.toLong() ?: 0L
                 if (word.isEmpty() || zhuyin.isEmpty() || count <= 0) continue
 
                 val k = unigramKey(word, zhuyin)
                 val prev = unigrams[k]?.count ?: 0
                 val mergedCount = if (merge) maxOf(prev, count) else count
                 if (mergedCount != prev || !unigrams.containsKey(k)) {
-                    unigrams[k] = LearnedWordItem(word, zhuyin, mergedCount)
+                    unigrams[k] = LearnedWordItem(word, zhuyin, mergedCount, ts)
                     uniUpdated++
                 }
             }
@@ -353,13 +415,14 @@ class UserDictionaryStore(
                 val prevWord = (obj["prev"] as? String)?.trim().orEmpty()
                 val nextWord = (obj["next"] as? String)?.trim().orEmpty()
                 val count = (obj["count"] as? Number)?.toInt() ?: 0
+                val ts = (obj["ts"] as? Number)?.toLong() ?: 0L
                 if (prevWord.isEmpty() || nextWord.isEmpty() || count <= 0) continue
 
                 val k = bigramKey(prevWord, nextWord)
                 val prevCount = bigrams[k]?.count ?: 0
                 val mergedCount = if (merge) maxOf(prevCount, count) else count
                 if (mergedCount != prevCount || !bigrams.containsKey(k)) {
-                    bigrams[k] = BigramRecord(prevWord, nextWord, mergedCount)
+                    bigrams[k] = BigramRecord(prevWord, nextWord, mergedCount, ts)
                     biUpdated++
                 }
             }
@@ -393,6 +456,8 @@ class UserDictionaryStore(
         const val DEFAULT_EXPORT_FILENAME = "zhuyin9grid_lexicon_backup.json"
         private const val SCHEMA_VERSION = 1
         private const val LEGACY_USER_FREQ_PREFS = "zhuyin9grid_user_freq"
+        private const val DECAY_HALF_LIFE_MS = 30L * 24 * 60 * 60 * 1000
+        private const val SAVE_DEBOUNCE_MS = 500L
 
         private fun escapeJson(s: String): String {
             val sb = StringBuilder(s.length + 8)

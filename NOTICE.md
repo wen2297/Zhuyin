@@ -32,6 +32,12 @@ later (LGPL-3.0-or-later)** 授權，完整條款見 [LICENSE](LICENSE)
 - 本專案的使用方式：僅取詞頻數字對既有詞條加權，未整包收錄
   essay.txt 原文。
 
+### 語料 bigram（assets/bigrams.tsv）
+
+由 `scripts/build_bigram.py` 從上列內建詞庫本身衍生（多字詞條拆分
+為詞庫內詞彙的相鄰搭配，PMI 加權），未引入新的外部語料；授權
+隨詞庫來源（LGPL）辦理。
+
 ### 本專案自加資料
 
 台灣口語／LINE 常用短語等自加詞條（見建置腳本）由本專案作者加入，
