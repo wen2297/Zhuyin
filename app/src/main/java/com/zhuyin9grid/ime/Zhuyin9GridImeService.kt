@@ -2707,6 +2707,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         queryJob?.cancel()
 
         queryJob = serviceScope.launch {
+            val startedNs = System.nanoTime()
             val result = withContext(Dispatchers.Default) {
                 val base = engine.query(
                     tokens = snapshotTokens,
@@ -2716,10 +2717,15 @@ class Zhuyin9GridImeService : InputMethodService() {
                     previousCommittedWord = snapshotPrev,
                     autoSegment = snapshotAutoSeg,
                     enableFuzzyCorrection = snapshotFuzzy,
-                    useFullKeyboard = snapshotFullKb
+                    useFullKeyboard = snapshotFullKb,
+                    shouldContinue = { gen == queryGeneration }
                 )
                 mergeCustomPhraseCandidates(base, snapshotTokens)
             }
+            android.util.Log.d(
+                "ZhuyinLatency",
+                "query tokens=${snapshotTokens.size} ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+            )
             if (gen != queryGeneration) return@launch
             isQueryPending = false
             applyQueryResult(result)

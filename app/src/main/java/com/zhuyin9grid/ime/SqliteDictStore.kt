@@ -83,9 +83,9 @@ class SqliteDictStore(context: Context) : DictLookup {
     private var activeInitialsColumn: String? = null
 
     // Small LRU caches: typing re-queries the same prefixes/spans constantly.
-    private val gridQueryCache = object : LinkedHashMap<String, List<DictHit>>(256, 0.75f, true) {
+    private val gridQueryCache = object : LinkedHashMap<String, List<DictHit>>(1024, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<DictHit>>?) =
-            size > 256
+            size > 1024
     }
     private val bigramCache = object : LinkedHashMap<String, Double>(512, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?) =
@@ -117,6 +117,13 @@ class SqliteDictStore(context: Context) : DictLookup {
                     SQLiteDatabase.OPEN_READWRITE
                 )
                 runCatching { opened.enableWriteAheadLogging() }
+                // Read-mostly dictionary: bigger page cache + mmap so hot
+                // index pages stay resident across keystrokes.
+                runCatching {
+                    opened.execSQL("PRAGMA cache_size = -8000")
+                    opened.execSQL("PRAGMA mmap_size = 268435456")
+                    opened.execSQL("PRAGMA temp_store = MEMORY")
+                }
                 db = opened
                 // The bundled DB's grid_code column holds one layout's codes
                 // (meta 'layout' at build time; older builds overwrote it on
@@ -204,9 +211,14 @@ class SqliteDictStore(context: Context) : DictLookup {
 
     private fun queryByGridCodeLocked(code: String, limit: Int): List<DictHit> {
         if (code.isEmpty() || limit <= 0) return emptyList()
+        // Exact + partial-prefix queries repeat the same codes every
+        // keystroke (yesterday's exact is today's prefix); serve from the
+        // same LRU the batch path uses instead of hitting SQLite each time.
+        val cacheKey = "$activeGridColumn|$code|$limit"
+        synchronized(gridQueryCache) { gridQueryCache[cacheKey]?.let { return it } }
         val database = db ?: return emptyList()
         if (!database.isOpen) return emptyList()
-        return runCatching {
+        val result = runCatching {
             val out = ArrayList<DictHit>(minOf(limit, 32))
             // activeGridColumn is only ever BASE_GRID_COLUMN or a sanitized
             // grid_code_<layout> identifier built by gridColumnForLayout().
@@ -226,6 +238,8 @@ class SqliteDictStore(context: Context) : DictLookup {
             }
             out
         }.getOrElse { emptyList() }
+        synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
+        return result
     }
 
     override fun queryByGridCodes(
@@ -246,15 +260,22 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
         if (missing.isNotEmpty()) {
             runCatching {
-                // One IN query for every span instead of one query per span;
-                // rows come back freq-ordered, per-code limit applied in memory.
-                val placeholders = missing.joinToString(",") { "?" }
+                // One UNION ALL of per-code index lookups, each with its own
+                // LIMIT. The previous single IN (...) query had no LIMIT:
+                // short span codes match hundreds of rows, so SQLite sorted
+                // thousands of rows through a temp B-tree and the cursor
+                // walked all of them just to keep `limit` per code -- that
+                // was the per-keystroke latency. Each branch here walks the
+                // (code, freq DESC) index and stops at `limit` rows.
+                val branch = "SELECT * FROM (SELECT ? AS qcode, word, reading, freq FROM entries " +
+                    "WHERE $activeGridColumn = ? ORDER BY freq DESC LIMIT ?)"
+                val sql = missing.joinToString(" UNION ALL ") { branch }
+                val args = ArrayList<String>(missing.size * 3)
+                for (code in missing) {
+                    args.add(code); args.add(code); args.add(limit.toString())
+                }
                 val grouped = HashMap<String, MutableList<DictHit>>()
-                database.rawQuery(
-                    "SELECT $activeGridColumn, word, reading, freq FROM entries " +
-                        "WHERE $activeGridColumn IN ($placeholders) ORDER BY freq DESC",
-                    missing.toTypedArray()
-                ).use { cursor ->
+                database.rawQuery(sql, args.toTypedArray()).use { cursor ->
                     while (cursor.moveToNext()) {
                         val code = cursor.getString(0) ?: continue
                         val list = grouped.getOrPut(code) { ArrayList() }
@@ -278,9 +299,11 @@ class SqliteDictStore(context: Context) : DictLookup {
     override fun queryByInitialsCode(code: String, limit: Int): List<DictHit> = rwLock.read {
         val column = activeInitialsColumn ?: return@read emptyList()
         if (code.isEmpty() || limit <= 0) return@read emptyList()
+        val cacheKey = "$column|$code|$limit"
+        synchronized(gridQueryCache) { gridQueryCache[cacheKey]?.let { return@read it } }
         val database = db ?: return@read emptyList()
         if (!database.isOpen) return@read emptyList()
-        runCatching {
+        val result = runCatching {
             val out = ArrayList<DictHit>(minOf(limit, 32))
             database.rawQuery(
                 "SELECT word, reading, freq FROM entries WHERE $column = ? ORDER BY freq DESC LIMIT ?",
@@ -292,6 +315,8 @@ class SqliteDictStore(context: Context) : DictLookup {
             }
             out
         }.getOrElse { emptyList() }
+        synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
+        result
     }
 
     override fun bigramScore(prevWord: String, nextWord: String): Double {
@@ -438,9 +463,11 @@ class SqliteDictStore(context: Context) : DictLookup {
 
     private fun queryByBaseReadingLocked(baseReading: String, limit: Int): List<DictHit> {
         if (baseReading.isEmpty() || limit <= 0) return emptyList()
+        val cacheKey = "base|$baseReading|$limit"
+        synchronized(gridQueryCache) { gridQueryCache[cacheKey]?.let { return it } }
         val database = db ?: return emptyList()
         if (!database.isOpen) return emptyList()
-        return runCatching {
+        val result = runCatching {
             val out = ArrayList<DictHit>(minOf(limit, 32))
             database.rawQuery(
                 "SELECT word, reading, freq FROM entries WHERE base_reading = ? ORDER BY freq DESC LIMIT ?",
@@ -458,6 +485,8 @@ class SqliteDictStore(context: Context) : DictLookup {
             }
             out
         }.getOrElse { emptyList() }
+        synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
+        return result
     }
 
     override fun queryAssociations(firstChar: String, limit: Int): List<String> = rwLock.read {

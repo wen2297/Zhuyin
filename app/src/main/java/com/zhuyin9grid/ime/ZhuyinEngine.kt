@@ -216,6 +216,14 @@ class ZhuyinEngine(
             size > QUERY_CACHE_CAPACITY
     }
 
+    // buildEntryFromHit re-splits syllables (backtracking + validity checks)
+    // for every hit of every stage; the same word+reading recurs across
+    // exact/Viterbi spans/partial/initials and across keystrokes.
+    private val entryCache = object : LinkedHashMap<String, DictEntry?>(1024, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DictEntry?>?): Boolean =
+            size > 1024
+    }
+
     val loadedEntryCount: Int
         get() = dictLookup.totalCount()
 
@@ -301,7 +309,8 @@ class ZhuyinEngine(
         previousCommittedWord: String? = null,
         autoSegment: Boolean = true,
         enableFuzzyCorrection: Boolean = false,
-        useFullKeyboard: Boolean = false
+        useFullKeyboard: Boolean = false,
+        shouldContinue: () -> Boolean = { true }
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
@@ -385,6 +394,10 @@ class ZhuyinEngine(
             }
         }
 
+        // Stale keystroke query: bail before the expensive stages so rapid
+        // typing does not queue obsolete decodes competing for CPU.
+        if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
+
         // 2. Continuous DAG + Viterbi Beam Search via DictLookup
         if (parsed.phoneticLength >= 2) {
             val sentences = decoder.decodeTopK(
@@ -404,16 +417,28 @@ class ZhuyinEngine(
             }
         }
 
+        if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
+
         // 3. Partial-prefix exact matches for incremental selection (逐步選字)
         if (parsed.phoneticLength >= 2) {
             val maxPrefix = minOf(parsed.phoneticLength - 1, 8)
+            // One batch round-trip for all prefixes instead of up to 8
+            // separate SQL queries per keystroke (exact mode keeps the
+            // per-prefix path; its readings are longer and rarer).
+            val prefixBatch: Map<String, List<DictHit>> = if (isExactMode) {
+                emptyMap()
+            } else {
+                dictLookup.queryByGridCodes(
+                    (1..maxPrefix).map { parsed.digitString.substring(0, it) }, 12
+                )
+            }
             for (prefixEnd in maxPrefix downTo 1) {
                 if (!autoSegment && !parsed.hardBreaks[prefixEnd]) continue
                 if (parsed.crossesManualBreak(0, prefixEnd)) continue
                 val subHits = if (isExactMode) {
                     dictLookup.queryByBaseReading(parsed.phoneticString.substring(0, prefixEnd), 12)
                 } else {
-                    dictLookup.queryByGridCode(parsed.digitString.substring(0, prefixEnd), 12)
+                    prefixBatch[parsed.digitString.substring(0, prefixEnd)] ?: emptyList()
                 }
                 val consumedRaw = parsed.rawCountAfterPhonetic[prefixEnd]
                 var added = 0
@@ -435,8 +460,11 @@ class ZhuyinEngine(
         // 4. Initials-only （首音簡拼）: one key per syllable, e.g. ㄋㄏ -> 你好.
         // Only for short inputs where each key can be a syllable initial;
         // ranked below exact/viterbi/partial so full input always wins.
+        // Initials rank below every other tier, so when higher tiers already
+        // fill the requested pool they can never be shown; skip the query.
         if (!isExactMode && parsed.phoneticLength in 2..6 &&
-            !parsed.hasExactSymbolConstraint && !parsed.hasAnyBreak
+            !parsed.hasExactSymbolConstraint && !parsed.hasAnyBreak &&
+            bestByWordAndReading.size < maxResults
         ) {
             val initialsHits = dictLookup.queryByInitialsCode(parsed.digitString, 40)
             for (hit in initialsHits) {
@@ -617,6 +645,16 @@ class ZhuyinEngine(
     }
 
     private fun buildEntryFromHit(hit: DictHit, layout: ZhuyinLayoutPreset): DictEntry? {
+        val cacheKey = "${layout.ordinal}|${hit.word}|${hit.reading}|${hit.freq}"
+        synchronized(entryCache) {
+            if (entryCache.containsKey(cacheKey)) return entryCache[cacheKey]
+        }
+        val built = buildEntryFromHitUncached(hit, layout)
+        synchronized(entryCache) { entryCache[cacheKey] = built }
+        return built
+    }
+
+    private fun buildEntryFromHitUncached(hit: DictHit, layout: ZhuyinLayoutPreset): DictEntry? {
         val codePointCount = hit.word.codePointCount(0, hit.word.length)
         val syllables = splitSyllables(hit.reading, codePointCount, layout) ?: return null
         val phonetic = buildString(hit.reading.length) {
