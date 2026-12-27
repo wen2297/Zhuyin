@@ -701,7 +701,9 @@ def write_dictionary(
     all_rows.sort(key=lambda item: (-item[2], len(item[0]), item[0], item[1]))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    if output_path.suffix == ".gz":
+    if output_path.suffix == ".db":
+        write_sqlite_db(all_rows, output_path)
+    elif output_path.suffix == ".gz":
         with gzip.open(output_path, "wt", encoding="utf-8", newline="\n", compresslevel=9) as out:
             for phrase, zhuyin, freq in all_rows:
                 out.write(f"{phrase}\t{zhuyin}\t{freq}\n")
@@ -726,9 +728,143 @@ def write_dictionary(
         raise RuntimeError(f"Too few total entries: {len(all_rows)} < 100000")
 
 
+HTC_11_CHAR_TO_KEY: dict[str, str] = {
+    ch: key
+    for key, chars in [
+        ("0", "ㄅㄉㄚ"),
+        ("1", "ㄍㄐㄞ"),
+        ("2", "ㄓㄗㄢㄦ"),
+        ("3", "ㄆㄊㄛ"),
+        ("4", "ㄎㄑㄟ"),
+        ("5", "ㄔㄘㄣㄧ"),
+        ("6", "ㄇㄋㄜ"),
+        ("7", "ㄏㄒㄠㄡ"),
+        ("8", "ㄕㄙㄤㄨ"),
+        ("9", "ㄈㄌㄝ"),
+        ("A", "ㄖㄥㄩ"),
+    ]
+    for ch in chars
+}
+TONE_CHARS_SET = set("ˊˇˋ˙ˉ")
+
+
+def strip_tones(reading: str) -> str:
+    return "".join(ch for ch in reading if ch not in TONE_CHARS_SET)
+
+
+def encode_htc11(base_reading: str) -> str:
+    return "".join(HTC_11_CHAR_TO_KEY.get(ch, "") for ch in base_reading)
+
+
+def write_sqlite_db(rows: list[tuple[str, str, int]], output_path: Path) -> None:
+    import sqlite3
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_path.exists():
+        output_path.unlink()
+
+    conn = sqlite3.connect(str(output_path))
+    try:
+        cur = conn.cursor()
+        cur.execute("PRAGMA journal_mode = OFF;")
+        cur.execute("PRAGMA synchronous = OFF;")
+        cur.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        cur.execute(
+            """
+            CREATE TABLE entries (
+                id INTEGER PRIMARY KEY,
+                word TEXT NOT NULL,
+                reading TEXT NOT NULL,
+                base_reading TEXT NOT NULL,
+                grid_code TEXT NOT NULL,
+                first_char TEXT NOT NULL,
+                freq INTEGER NOT NULL
+            );
+            """
+        )
+
+        insert_rows = []
+        for idx, (word, reading, freq) in enumerate(rows, start=1):
+            base_reading = strip_tones(reading)
+            grid_code = encode_htc11(base_reading)
+            if not word or not reading or not base_reading or not grid_code:
+                continue
+            first_char = word[0]
+            insert_rows.append((idx, word, reading, base_reading, grid_code, first_char, freq))
+
+        cur.executemany(
+            "INSERT INTO entries (id, word, reading, base_reading, grid_code, first_char, freq) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            insert_rows,
+        )
+        cur.execute("CREATE INDEX idx_grid_code ON entries(grid_code, freq DESC);")
+        cur.execute("CREATE INDEX idx_base_reading ON entries(base_reading, freq DESC);")
+        cur.execute("CREATE INDEX idx_first_char ON entries(first_char, freq DESC);")
+
+        total_inserted = len(insert_rows)
+        cur.executemany(
+            "INSERT INTO meta (key, value) VALUES (?, ?)",
+            [
+                ("version", "1"),
+                ("layout", "HTC_11"),
+                ("count", str(total_inserted)),
+            ],
+        )
+        conn.commit()
+        cur.execute("VACUUM;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    verify_sqlite_db(output_path)
+
+
+def verify_sqlite_db(db_path: Path) -> None:
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        cur = conn.cursor()
+        count = cur.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+        zenme = [r[0] for r in cur.execute("SELECT word FROM entries WHERE base_reading='ㄗㄣㄇㄜ' ORDER BY freq DESC LIMIT 20")]
+        chu = [r[0] for r in cur.execute("SELECT word FROM entries WHERE reading='ㄔㄨˋ' ORDER BY freq DESC LIMIT 20")]
+        chubao = [r[0] for r in cur.execute("SELECT word FROM entries WHERE reading='ㄔㄨˋㄅㄠˇ' ORDER BY freq DESC LIMIT 20")]
+        meta = dict(cur.execute("SELECT key, value FROM meta").fetchall())
+    finally:
+        conn.close()
+
+    size_mb = db_path.stat().st_size / (1024.0 * 1024.0)
+    print(f"Verified SQLite DB {db_path} ({size_mb:.2f} MB): count={count}, meta={meta}")
+    if count < 100000:
+        raise RuntimeError(f"SQLite DB count too small: {count} < 100000")
+    if "怎麼" not in zenme:
+        raise RuntimeError(f"Verification failed: '怎麼' missing for base_reading='ㄗㄣㄇㄜ', got {zenme}")
+    if "觸" not in chu:
+        raise RuntimeError(f"Verification failed: '觸' missing for reading='ㄔㄨˋ', got {chu}")
+    if "觸寶" not in chubao:
+        raise RuntimeError(f"Verification failed: '觸寶' missing for reading='ㄔㄨˋㄅㄠˇ', got {chubao}")
+    print("SQLite verification PASSED: 怎麼, 觸, 觸寶 all found with indexes!")
+
+
+def load_rows_from_tsv(tsv_path: Path) -> list[tuple[str, str, int]]:
+    rows: list[tuple[str, str, int]] = []
+    with tsv_path.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) != 3:
+                continue
+            word, reading, freq_s = parts[0].strip(), parts[1].strip(), parts[2].strip()
+            if not word or not reading or not freq_s.isdigit():
+                continue
+            rows.append((word, reading, int(freq_s)))
+    return rows
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Build full 130k+ gzipped Zhuyin TSV dictionary from libchewing + rime-essay + Taiwan colloquial phrases."
+        description="Build indexed SQLite Zhuyin dictionary DB (zhuyin_dict.db) from libchewing + rime-essay + Taiwan colloquial phrases."
     )
     parser.add_argument(
         "--source-dir",
@@ -737,10 +873,16 @@ def main() -> int:
         help="Optional local checkout directory for libchewing.",
     )
     parser.add_argument(
+        "--from-tsv",
+        type=Path,
+        default=None,
+        help="Build SQLite .db directly from an existing verified UTF-8 zhuyin_dict.tsv.",
+    )
+    parser.add_argument(
         "--output",
         type=Path,
-        default=Path("app/src/main/assets/zhuyin_dict.tsv.gz"),
-        help="Output TSV or .tsv.gz path.",
+        default=Path("app/src/main/assets/zhuyin_dict.db"),
+        help="Output .db (SQLite), .tsv, or .tsv.gz path.",
     )
     parser.add_argument(
         "--max-phrases",
@@ -749,6 +891,11 @@ def main() -> int:
         help="Maximum number of multi-character phrase entries to retain (0 = unlimited).",
     )
     args = parser.parse_args()
+
+    if args.from_tsv is not None:
+        rows = load_rows_from_tsv(args.from_tsv)
+        write_sqlite_db(rows, args.output)
+        return 0
 
     entries: dict[tuple[str, str], int] = {}
     if args.source_dir is not None:

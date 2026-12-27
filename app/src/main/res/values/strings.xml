@@ -12,7 +12,7 @@
     <string name="step2_select_ime">步驟 2：切換輸入法</string>
     <string name="ime_status_enabled">狀態：已啟用「九宮格注音」</string>
     <string name="ime_status_disabled">狀態：尚未在系統設定中啟用</string>
-    <string name="dict_status_loaded">詞庫狀態：已載入 %1$d 筆</string>
+    <string name="dict_status_loaded">詞庫狀態：本機 SQLite 已就緒（%1$d 筆）</string>
     <string name="dict_status_loading">詞庫狀態：載入檢查中…</string>
     <string name="dict_status_error">詞庫狀態：載入失敗（%1$s）</string>
 
@@ -24,9 +24,9 @@
 
     <string name="section_input_behavior">排版與輸入行為</string>
     <string name="pref_key_font_size">按鍵字體大小</string>
-    <string name="font_size_small">小 (13sp)</string>
-    <string name="font_size_medium">適中 (14.5sp)</string>
-    <string name="font_size_large">大 (16sp)</string>
+    <string name="font_size_small">小</string>
+    <string name="font_size_medium">適中</string>
+    <string name="font_size_large">大</string>
     <string name="pref_five_tone_title">五聲常駐橫列</string>
     <string name="pref_five_tone_summary">於候選列下方常駐「ˉ一 ˊ二 ˇ三 ˋ四 ˙輕」快捷列，關閉可保持極簡 4 排高度</string>
     <string name="pref_auto_segment_title">自動切字連打</string>

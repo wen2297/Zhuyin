@@ -1,0 +1,64 @@
+package com.zhuyin9grid.ime
+
+import android.content.Context
+
+/**
+ * Process-wide singleton ensuring [MainActivity] and [Zhuyin9GridImeService]
+ * share a single [SqliteDictStore], [UserDictionaryStore], and [ZhuyinEngine] instance
+ * with zero duplicate dictionary loading.
+ */
+object ZhuyinEngineHolder {
+
+    private val lock = Any()
+
+    @Volatile
+    private var dictStoreInstance: SqliteDictStore? = null
+
+    @Volatile
+    private var userStoreInstance: UserDictionaryStore? = null
+
+    @Volatile
+    private var engineInstance: ZhuyinEngine? = null
+
+    fun getDictStore(context: Context): SqliteDictStore {
+        dictStoreInstance?.let { return it }
+        synchronized(lock) {
+            dictStoreInstance?.let { return it }
+            return SqliteDictStore(context.applicationContext).also { dictStoreInstance = it }
+        }
+    }
+
+    fun getUserStore(context: Context): UserDictionaryStore {
+        userStoreInstance?.let { return it }
+        synchronized(lock) {
+            userStoreInstance?.let { return it }
+            val appCtx = context.applicationContext
+            val prefs = ImePreferences(appCtx)
+            return prefs.createUserDictionaryStore(notifyChanges = true).also { userStoreInstance = it }
+        }
+    }
+
+    fun getEngine(context: Context): ZhuyinEngine {
+        engineInstance?.let { return it }
+        synchronized(lock) {
+            engineInstance?.let { return it }
+            val appCtx = context.applicationContext
+            val prefs = ImePreferences(appCtx)
+            val dictStore = getDictStore(appCtx)
+            val userStore = getUserStore(appCtx)
+            return ZhuyinEngine(
+                userFreqStore = userStore,
+                initialLayout = prefs.layoutPreset,
+                dictLookup = dictStore
+            ).also { engineInstance = it }
+        }
+    }
+
+    /**
+     * Maps a [ZhuyinLayoutPreset] to the `meta.layout` identifier stored in `zhuyin_dict.db`.
+     */
+    fun layoutMetaId(preset: ZhuyinLayoutPreset): String = when (preset) {
+        ZhuyinLayoutPreset.HTC_TOUCHPAL_11 -> "HTC_11"
+        else -> preset.prefValue.uppercase()
+    }
+}

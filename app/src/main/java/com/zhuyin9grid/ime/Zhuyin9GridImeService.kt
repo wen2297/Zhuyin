@@ -62,6 +62,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private lateinit var prefs: ImePreferences
+    private lateinit var dictStore: SqliteDictStore
     private lateinit var userDictStore: UserDictionaryStore
     private lateinit var engine: ZhuyinEngine
     private val translateHelper = OfflineTranslateHelper()
@@ -281,39 +282,38 @@ class Zhuyin9GridImeService : InputMethodService() {
         activeThemePreset = prefs.themePreset
         activeKeyFontSize = prefs.keyFontSizeMode
         prefs.registerOnPreferenceChangeListener(preferenceChangeListener)
-        userDictStore = prefs.createUserDictionaryStore(notifyChanges = false)
-        engine = ZhuyinEngine(userDictStore, initialLayout = activeLayoutPreset)
+        dictStore = ZhuyinEngineHolder.getDictStore(this)
+        userDictStore = ZhuyinEngineHolder.getUserStore(this)
+        engine = ZhuyinEngineHolder.getEngine(this)
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         loadDictionaryAsync(activeLayoutPreset)
     }
 
     private fun loadDictionaryAsync(initialLayout: ZhuyinLayoutPreset) {
         serviceScope.launch {
-            val outcome = withContext(Dispatchers.IO) {
-                try {
-                    val loadedStats = assets.open(DICTIONARY_ASSET_NAME).use { stream ->
-                        engine.loadFromStream(stream, initialLayout)
+            val ready = withContext(Dispatchers.IO) {
+                val ok = dictStore.ensureDatabaseReady()
+                if (ok) {
+                    val targetMeta = ZhuyinEngineHolder.layoutMetaId(initialLayout)
+                    if (dictStore.currentMetaLayout() != targetMeta) {
+                        dictStore.rebuildGridCodeForLayout(targetMeta, initialLayout.symbolToKey)
                     }
-                    Result.success(loadedStats)
-                } catch (t: Throwable) {
-                    val errMsg = "${t.javaClass.simpleName}: ${t.message ?: "載入失敗"}"
-                    android.util.Log.e(TAG, "Failed to load $DICTIONARY_ASSET_NAME: $errMsg", t)
-                    Result.failure<DictionaryStats>(t)
                 }
+                ok
             }
-            outcome.onSuccess { loadedStats ->
-                prefs.dictLoadedCount = loadedStats.totalEntries
-                prefs.dictLastError = engine.lastLoadError
+            if (ready) {
+                engine.setLayout(initialLayout)
+                prefs.dictLoadedCount = dictStore.totalCount()
+                prefs.dictLastError = dictStore.lastError
                 val desired = prefs.layoutPreset
                 if (engine.currentLayout != desired) {
                     rebuildEngineIndexAsync(desired)
                 } else if (inputTokens.isNotEmpty()) {
                     scheduleCandidatesRefresh()
                 }
-            }.onFailure { err ->
-                val errMsg = engine.lastLoadError ?: "${err.javaClass.simpleName}: ${err.message ?: "載入失敗"}"
+            } else {
                 prefs.dictLoadedCount = 0
-                prefs.dictLastError = errMsg
+                prefs.dictLastError = dictStore.lastError ?: "SQLite 初始化失敗"
                 if (inputTokens.isNotEmpty()) {
                     renderTopBarsAndCandidates()
                 }
@@ -325,8 +325,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         layoutRebuildJob?.cancel()
         layoutRebuildJob = serviceScope.launch {
             withContext(Dispatchers.IO) {
-                engine.rebuildForLayout(newPreset)
+                val ok = dictStore.ensureDatabaseReady()
+                if (ok) {
+                    val targetMeta = ZhuyinEngineHolder.layoutMetaId(newPreset)
+                    dictStore.rebuildGridCodeForLayout(targetMeta, newPreset.symbolToKey)
+                }
             }
+            engine.setLayout(newPreset)
             if (inputTokens.isNotEmpty()) {
                 scheduleCandidatesRefresh()
             }
@@ -3108,8 +3113,6 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     companion object {
-        private const val TAG = "Zhuyin9GridIME"
-        private const val DICTIONARY_ASSET_NAME = "zhuyin_dict.tsv"
         private const val TAG_ENTER_KEY = "enter_action_key"
         private const val TAG_FULL_ZHUYIN_ROW = "full_zhuyin_row"
         private const val KEY_CORNER_DP = 10

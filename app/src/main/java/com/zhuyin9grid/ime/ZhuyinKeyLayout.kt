@@ -193,6 +193,6 @@ enum class ZhuyinLayoutPreset(
             else -> -1
         }
 
-        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until ZhuyinTrie.BRANCH_FACTOR
+        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 11
     }
 }

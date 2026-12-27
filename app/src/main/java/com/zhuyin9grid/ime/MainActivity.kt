@@ -108,10 +108,20 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(scrollView)
 
         prefs = ImePreferences(this)
-        userDictStore = prefs.createUserDictionaryStore(notifyChanges = true)
+        userDictStore = ZhuyinEngineHolder.getUserStore(this)
         tvImeStatus = findViewById(R.id.tv_ime_status)
         tvDictStatus = findViewById(R.id.tv_dict_status)
         prefs.registerOnPreferenceChangeListener(dictStatusListener)
+        Thread {
+            val store = ZhuyinEngineHolder.getDictStore(this)
+            if (store.ensureDatabaseReady()) {
+                prefs.dictLoadedCount = store.totalCount()
+                prefs.dictLastError = store.lastError
+            } else {
+                prefs.dictLoadedCount = 0
+                prefs.dictLastError = store.lastError ?: "SQLite 初始化失敗"
+            }
+        }.start()
         tvLexiconStats = findViewById(R.id.tv_lexicon_stats)
         tvLexiconActionStatus = findViewById(R.id.tv_lexicon_action_status)
         btnToggleLexiconList = findViewById(R.id.btn_toggle_lexicon_list)
