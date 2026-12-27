@@ -60,6 +60,33 @@ data class ParsedInput(
         return true
     }
 
+    /**
+     * True when [entry] is a longer word whose reading starts with
+     * everything typed so far (prefix completion / incremental
+     * prediction). Typed symbols must match the entry's leading symbols;
+     * tone anchors at syllable boundaries inside the typed span must
+     * match that syllable's tone.
+     */
+    fun matchesEntryPrefix(entry: DictEntry): Boolean {
+        if (entry.phoneticOnly.length <= phoneticLength) return false
+        for (i in 0 until phoneticLength) {
+            if (!phoneticTokens[i].matchesSymbol(entry.phoneticOnly[i], layout)) {
+                return false
+            }
+        }
+        var cursor = 0
+        for (syl in entry.syllables) {
+            val nextCursor = cursor + syl.phonetic.length
+            if (nextCursor > phoneticLength) break
+            val anchor = toneAnchors.getOrNull(nextCursor)
+            if (anchor != null && anchor != ZhuyinTone.ANY && syl.tone != anchor) {
+                return false
+            }
+            cursor = nextCursor
+        }
+        return true
+    }
+
     companion object {
         fun parse(
             rawTokens: List<InputToken>,

@@ -59,6 +59,19 @@ class ZhuyinEngineTest {
         override fun bigramScore(prevWord: String, nextWord: String): Double =
             bigrams[prevWord to nextWord] ?: 0.0
 
+        override fun queryByGridCodePrefix(prefix: String, limit: Int): List<DictHit> =
+            entries.filter { it.gridCode.length > prefix.length && it.gridCode.startsWith(prefix) }
+                .take(limit).map { it.hit }
+
+        override fun queryBigramNext(prevWord: String, limit: Int): List<Pair<String, Double>> =
+            bigrams.entries.filter { it.key.first == prevWord }
+                .sortedByDescending { it.value }
+                .take(limit)
+                .map { it.key.second to it.value }
+
+        override fun queryWordFreq(word: String): Int =
+            entries.filter { it.hit.word == word }.maxOfOrNull { it.hit.freq } ?: 0
+
         override fun totalCount(): Int = entries.size
         override fun currentMetaLayout(): String = ZhuyinEngineHolder.layoutMetaId(layout)
     }
@@ -437,5 +450,63 @@ class ZhuyinEngineTest {
         )
         assertEquals("溫室", associations.first())
         assertTrue(associations.contains("市場"))
+    }
+
+    @Test
+    fun prefixCompletionPredictsWordBeforeTypingFinishes() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(sampleHits(), preset)
+        )
+        // Type 你好 minus its last key: 你好 must already be predicted.
+        val fullCode = preset.encodeZhuyin("ㄋㄧˇㄏㄠˇ")
+        val partial = fullCode.dropLast(1)
+        val result = engine.queryKeyCodes(partial)
+        val completion = result.candidates.firstOrNull {
+            it.entry.word == "你好" && it.tier == MatchTier.PREFIX
+        }
+        assertNotNull("Expected 你好 prefix completion for '$partial', got " +
+            result.candidates.map { it.entry.word to it.tier }, completion)
+        // Selecting the completion consumes everything typed.
+        assertEquals(partial.length, completion!!.consumedTokenCount)
+    }
+
+    @Test
+    fun associationsPredictNextWordFromCorpusBigram() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(
+                sampleHits(), preset,
+                bigrams = mapOf(("今天" to "你好") to 3.5, ("今天" to "九宮格") to 1.0)
+            )
+        )
+        val assoc = engine.getNextWordAssociations("今天")
+        assertEquals("你好", assoc.firstOrNull())
+        assertTrue(assoc.contains("九宮格"))
+    }
+
+    @Test
+    fun corpusContextReranksExactHomophones() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(
+                sampleHits(), preset,
+                // 八 is less frequent than 巴 but follows 你 in the corpus.
+                bigrams = mapOf(("你" to "八") to 4.0)
+            )
+        )
+        val code = preset.encodeZhuyin("ㄅㄚ")
+        val noCtx = engine.queryKeyCodes(code)
+        val withCtx = engine.queryKeyCodes(code, previousCommittedWord = "你")
+        val baNoCtx = noCtx.candidates.indexOfFirst { it.entry.word == "八" }
+        val baCtx = withCtx.candidates.indexOfFirst { it.entry.word == "八" }
+        assertTrue("八 should rise with context: $baNoCtx -> $baCtx",
+            baCtx in 0 until baNoCtx)
     }
 }

@@ -125,8 +125,13 @@ data class DictEntry(
 enum class MatchTier(val priority: Int) {
     EXACT(0),
     VITERBI_SENTENCE(1),
-    PARTIAL_PREFIX(2),
-    PREFIX(3),
+
+    // Prefix completions (predicted longer words) rank above partial
+    // segments: while the user is still typing a word, the predicted
+    // completion is the TouchPal-style candidate they reach for first;
+    // partial segments remain available further down the list.
+    PREFIX(2),
+    PARTIAL_PREFIX(3),
     INITIALS(4)
 }
 
@@ -352,6 +357,15 @@ class ZhuyinEngine(
         invalidateCache()
     }
 
+    /**
+     * Next-word associations shown right after a commit, before the user
+     * types anything: personal trigram/bigram habits first, then corpus
+     * bigram + neural-model predicted next words reranked with candidate
+     * frequency (scripts/eval_predict.py: next-word top-14 on
+     * eval/sentences_v2.txt 2.4% suffix-only -> 19.3% predicted), then
+     * continuation suffixes of compounds starting with the committed
+     * word's first/last char as filler. Runs off the main thread.
+     */
     fun getNextWordAssociations(
         previousWord: String,
         maxResults: Int = 14,
@@ -360,43 +374,65 @@ class ZhuyinEngine(
         if (previousWord.isEmpty() || !isLoaded) return emptyList()
         val result = ArrayList<String>(maxResults)
         val seen = HashSet<String>(maxResults * 2)
+        seen.add(previousWord)
+
+        fun offer(word: String): Boolean {
+            if (word.isNotEmpty() && seen.add(word)) {
+                result.add(word)
+            }
+            return result.size >= maxResults
+        }
 
         // Personal trigram context first: what this user actually typed
-        // after this exact word pair beats generic bigram associations.
+        // after this exact word pair beats generic predictions.
         if (!previousPreviousWord.isNullOrEmpty() && userFreqStore.hasTrigrams) {
             for ((nextWord, _) in userFreqStore.getTrigramsAfter(
                 previousPreviousWord, previousWord, maxResults
             )) {
-                if (seen.add(nextWord)) {
-                    result.add(nextWord)
-                    if (result.size >= maxResults) return result
-                }
+                if (offer(nextWord)) return result
             }
         }
-
         if (userFreqStore.hasBigrams) {
             for ((nextWord, _) in userFreqStore.getBigramsAfter(previousWord, maxResults)) {
-                if (seen.add(nextWord)) {
-                    result.add(nextWord)
-                    if (result.size >= maxResults) return result
-                }
+                if (offer(nextWord)) return result
             }
         }
 
+        // Corpus bigram + neural predicted next words, reranked:
+        // score = bigram PMI + 0.3 * neural + 0.4 * ln(freq + 1)
+        // (freq weight tuned in scripts/eval_predict.py).
+        val predicted = HashMap<String, Double>()
+        for ((nextWord, pmi) in dictLookup.queryBigramNext(previousWord, 80)) {
+            predicted[nextWord] = (predicted[nextWord] ?: 0.0) + pmi
+        }
+        for ((nextWord, neural) in dictLookup.neuralTopNext(previousWord, 60)) {
+            var score = (predicted[nextWord] ?: 0.0) + NEURAL_ASSOC_WEIGHT * neural
+            if (nextWord !in predicted) {
+                score += dictLookup.bigramScore(previousWord, nextWord)
+            }
+            predicted[nextWord] = score
+        }
+        if (predicted.isNotEmpty()) {
+            val ranked = predicted.entries
+                .map { (word, score) ->
+                    word to score + ASSOC_FREQ_ALPHA *
+                        kotlin.math.ln(dictLookup.queryWordFreq(word) + 1.0)
+                }
+                .sortedByDescending { it.second }
+            for ((word, _) in ranked) {
+                if (offer(word)) return result
+            }
+        }
+
+        // Continuation suffixes (e.g. 觸 -> 寶/控） as filler.
         val firstChar = previousWord.substring(0, 1)
         for (item in dictLookup.queryAssociations(firstChar, maxResults)) {
-            if (seen.add(item)) {
-                result.add(item)
-                if (result.size >= maxResults) return result
-            }
+            if (offer(item)) return result
         }
         if (previousWord.length > 1) {
             val lastChar = previousWord.substring(previousWord.length - 1)
             for (item in dictLookup.queryAssociations(lastChar, maxResults)) {
-                if (seen.add(item)) {
-                    result.add(item)
-                    if (result.size >= maxResults) return result
-                }
+                if (offer(item)) return result
             }
         }
         return result
@@ -465,6 +501,14 @@ class ZhuyinEngine(
         val isExactMode = useFullKeyboard ||
             (parsed.phoneticString.length == parsed.phoneticLength && parsed.hasExactSymbolConstraint)
 
+        // Corpus-bigram context for this keystroke, fetched once as a map
+        // (one indexed query) instead of a SQL point query per candidate.
+        val ctxBigram: Map<String, Double> = if (previousCommittedWord.isNullOrEmpty()) {
+            emptyMap()
+        } else {
+            dictLookup.queryBigramNext(previousCommittedWord, 256).toMap()
+        }
+
         val bestByWordAndReading = LinkedHashMap<String, Candidate>(128)
         var hasFirstToneMatches = false
 
@@ -506,7 +550,7 @@ class ZhuyinEngine(
                 consider(
                     entry = entry,
                     tier = MatchTier.EXACT,
-                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 10_000L, previousPreviousCommittedWord),
+                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 10_000L, previousPreviousCommittedWord, ctxBigram),
                     consumedRawCount = fullRawCount
                 )
             }
@@ -567,7 +611,7 @@ class ZhuyinEngine(
                     consider(
                         entry = entry,
                         tier = MatchTier.PARTIAL_PREFIX,
-                        score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord),
+                        score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord, ctxBigram),
                         consumedRawCount = consumedRaw
                     )
                     added++
@@ -575,6 +619,55 @@ class ZhuyinEngine(
                 }
             }
         }
+
+        // 3.5 Prefix completions （增量預判）: longer words whose grid code
+        // starts with everything typed so far, so the intended word pops
+        // up before the user finishes typing it. Ranked by log-frequency
+        // + corpus-bigram/neural context + personal habits, mirroring
+        // scripts/eval_predict.py (typed = full code minus last key:
+        // top-1 55.8% / top-5 80.6% on eval/sentences_v2.txt with context
+        // vs 42.4% / 68.7% frequency-only). Selecting a completion
+        // consumes all typed tokens.
+        if (!isExactMode && parsed.phoneticLength >= 2 &&
+            !parsed.crossesManualBreak(0, parsed.phoneticLength)
+        ) {
+            val completionHits = dictLookup.queryByGridCodePrefix(parsed.digitString, 80)
+            val scored = ArrayList<Pair<DictEntry, Long>>(completionHits.size)
+            for (hit in completionHits) {
+                val entry = buildEntryFromHit(hit, layout) ?: continue
+                if (!parsed.matchesEntryPrefix(entry)) continue
+                var score = kotlin.math.ln(entry.baseFreq + 1.0)
+                if (!previousCommittedWord.isNullOrEmpty()) {
+                    score += (ctxBigram[entry.word] ?: 0.0) +
+                        NEURAL_ASSOC_WEIGHT *
+                        dictLookup.neuralScore(previousCommittedWord, entry.word)
+                    if (userFreqStore.hasBigrams) {
+                        score += userFreqStore.personalBigramScore(
+                            previousCommittedWord, entry.word
+                        )
+                    }
+                }
+                if (userFreqStore.hasUnigrams) {
+                    score += userFreqStore.personalUnigramScore(entry.word, entry.zhuyin)
+                }
+                // Slight penalty per untyped key: among near-equal scores
+                // the completion needing fewer remaining keys wins.
+                score -= COMPLETION_REMAINING_KEY_PENALTY *
+                    (entry.phoneticOnly.length - parsed.phoneticLength)
+                scored.add(entry to (score * 1000.0).toLong())
+            }
+            scored.sortByDescending { it.second }
+            for ((entry, score) in scored.take(MAX_COMPLETION_CANDIDATES)) {
+                consider(
+                    entry = entry,
+                    tier = MatchTier.PREFIX,
+                    score = score,
+                    consumedRawCount = fullRawCount
+                )
+            }
+        }
+
+        if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 4. Initials-only （首音簡拼）: one key per syllable, e.g. ㄋㄏ -> 你好.
         // Only for short inputs where each key can be a syllable initial;
@@ -593,7 +686,7 @@ class ZhuyinEngine(
                 consider(
                     entry = entry,
                     tier = MatchTier.INITIALS,
-                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord),
+                    score = computeUnigramScore(entry, previousCommittedWord, bonus = 0L, previousPreviousCommittedWord, ctxBigram),
                     consumedRawCount = fullRawCount
                 )
             }
@@ -615,6 +708,26 @@ class ZhuyinEngine(
             if (seenWords.add(cand.entry.word)) {
                 dedupedWords.add(cand)
                 if (dedupedWords.size >= maxResults) break
+            }
+        }
+        // Reserve visible slots for prefix completions: with many exact
+        // homophones the pool would otherwise fill before any predicted
+        // completion is seen, defeating incremental prediction.
+        if (lockedReading == null && maxResults >= 12) {
+            val shownWords = dedupedWords.mapTo(HashSet()) { it.entry.word }
+            val missingCompletions = finalCandidates
+                .filter { it.tier == MatchTier.PREFIX && it.entry.word !in shownWords }
+                .distinctBy { it.entry.word }
+                .take(RESERVED_COMPLETION_SLOTS)
+            if (missingCompletions.isNotEmpty()) {
+                val insertAt = dedupedWords.indexOfFirst {
+                    it.tier.priority > MatchTier.VITERBI_SENTENCE.priority
+                }.let { if (it < 0) dedupedWords.size else it }
+                    .coerceAtMost(10)
+                dedupedWords.addAll(insertAt, missingCompletions)
+                while (dedupedWords.size > maxResults) {
+                    dedupedWords.removeAt(dedupedWords.lastIndex)
+                }
             }
         }
 
@@ -933,7 +1046,8 @@ class ZhuyinEngine(
         entry: DictEntry,
         previousCommittedWord: String?,
         bonus: Long,
-        previousPreviousCommittedWord: String? = null
+        previousPreviousCommittedWord: String? = null,
+        ctxBigram: Map<String, Double> = emptyMap()
     ): Long {
         // Log-scaled: one selection boosts ~55k (visible but not dominating
         // a 700k-frequency word), ten selections ~190k, then saturates.
@@ -966,9 +1080,21 @@ class ZhuyinEngine(
         } else {
             0L
         }
+        // Corpus context: a homophone that actually follows the previous
+        // committed word in real text outranks a merely frequent one.
+        // Bigram PMI is capped at 4.0, so this boost tops out near the
+        // personal-bigram scale without swamping raw frequency.
+        val corpusCtxBoost = if (!previousCommittedWord.isNullOrEmpty()) {
+            (((ctxBigram[entry.word] ?: 0.0) +
+                NEURAL_ASSOC_WEIGHT *
+                dictLookup.neuralScore(previousCommittedWord, entry.word)) *
+                CORPUS_CTX_WEIGHT).toLong()
+        } else {
+            0L
+        }
         val phraseBonus = if (entry.syllables.size >= 2) 5_000L else 0L
         return entry.baseFreq.toLong() + unigramBoost + bigramBoost +
-            trigramBoost + phraseBonus + bonus
+            trigramBoost + corpusCtxBoost + phraseBonus + bonus
     }
 
     companion object {
@@ -981,6 +1107,12 @@ class ZhuyinEngine(
         private const val MAX_FUZZY_INPUT_LEN = 10
         private const val FUZZY_ONE_KEY_PENALTY = 50_000L
         private const val FUZZY_STRUCTURAL_PENALTY = 80_000L
+        private const val NEURAL_ASSOC_WEIGHT = 0.3
+        private const val ASSOC_FREQ_ALPHA = 0.4
+        private const val CORPUS_CTX_WEIGHT = 20_000.0
+        private const val COMPLETION_REMAINING_KEY_PENALTY = 0.15
+        private const val MAX_COMPLETION_CANDIDATES = 24
+        private const val RESERVED_COMPLETION_SLOTS = 6
 
         /**
          * Renders input tokens as human-readable Zhuyin symbols only — NEVER emits internal

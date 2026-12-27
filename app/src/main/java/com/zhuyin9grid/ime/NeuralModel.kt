@@ -30,11 +30,60 @@ import java.util.concurrent.Executors
  */
 class NeuralModel private constructor(
     private val vocabIndex: Map<String, Int>,
+    private val vocabWords: List<String> = emptyList(),
     private val contextEmb: ByteArray,
     private val candidateEmb: ByteArray,
     private val dim: Int,
     private val scale: Float
 ) {
+    private val topNextCache = object : LinkedHashMap<String, List<Pair<String, Double>>>(
+        64, 0.75f, true
+    ) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<String, List<Pair<String, Double>>>?
+        ): Boolean = size > 64
+    }
+
+    /**
+     * Highest-scoring next words for [prevWord] over the whole vocabulary
+     * (next-word association prediction). One pass over the candidate
+     * embeddings (vocab x dim int8 multiplies, ~1.6M at vocab 32,658 /
+     * dim 48); results are cached per previous word, and callers run this
+     * off the main thread after a commit, never per keystroke.
+     */
+    fun topNext(prevWord: String, limit: Int): List<Pair<String, Double>> {
+        if (limit <= 0) return emptyList()
+        synchronized(topNextCache) { topNextCache[prevWord]?.let { return it.take(limit) } }
+        val pi = vocabIndex[prevWord] ?: return emptyList()
+        val pOff = pi * dim
+        // Bounded min-heap of (score, vocabIndex); vocab is large, limit small.
+        val heap = java.util.PriorityQueue<Pair<Int, Int>>(limit + 1) { a, b ->
+            a.first.compareTo(b.first)
+        }
+        val vocabSize = vocabIndex.size
+        for (ni in 0 until vocabSize) {
+            if (ni == pi) continue
+            val nOff = ni * dim
+            var sum = 0
+            for (i in 0 until dim) {
+                sum += contextEmb[pOff + i].toInt() * candidateEmb[nOff + i].toInt()
+            }
+            if (heap.size < limit) {
+                heap.add(sum to ni)
+            } else if (sum > heap.peek()!!.first) {
+                heap.poll()
+                heap.add(sum to ni)
+            }
+        }
+        val out = heap
+            .sortedByDescending { it.first }
+            .mapNotNull { (sum, ni) ->
+                vocabWords.getOrNull(ni)?.let { it to sum * scale.toDouble() }
+            }
+        synchronized(topNextCache) { topNextCache[prevWord] = out }
+        return out
+    }
+
     /** Raw dot-product score; 0 when either word is out of vocabulary. */
     fun score(prevWord: String, nextWord: String): Double {
         val pi = vocabIndex[prevWord] ?: return 0.0
@@ -65,6 +114,7 @@ class NeuralModel private constructor(
             scale: Float
         ): NeuralModel = NeuralModel(
             vocabIndex = vocab.withIndex().associate { (i, w) -> w to i },
+            vocabWords = vocab,
             contextEmb = contextEmb,
             candidateEmb = candidateEmb,
             dim = dim,
@@ -115,6 +165,7 @@ class NeuralModel private constructor(
             require(raw.size >= half * 2) { "model asset truncated: ${raw.size}" }
             return NeuralModel(
                 vocabIndex = index,
+                vocabWords = vocab,
                 contextEmb = raw.copyOfRange(0, half),
                 candidateEmb = raw.copyOfRange(half, half * 2),
                 dim = DIM,

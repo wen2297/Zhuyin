@@ -36,6 +36,25 @@ interface DictLookup {
     /** On-device neural model score (0 when model not loaded / OOV). */
     fun neuralScore(prevWord: String, nextWord: String): Double = 0.0
 
+    /**
+     * Prefix-completion hits: entries whose grid code is longer than
+     * [prefix] and starts with it, most frequent first. This is the
+     * incremental-prediction path: candidates appear before the user
+     * finishes typing the word.
+     */
+    fun queryByGridCodePrefix(prefix: String, limit: Int = 60): List<DictHit> = emptyList()
+
+    /** Corpus-bigram next words for [prevWord], best PMI score first. */
+    fun queryBigramNext(prevWord: String, limit: Int = 80): List<Pair<String, Double>> =
+        emptyList()
+
+    /** Neural-model predicted next words for [prevWord], best score first. */
+    fun neuralTopNext(prevWord: String, limit: Int = 60): List<Pair<String, Double>> =
+        emptyList()
+
+    /** Highest dictionary frequency for [word] (0 when unknown). */
+    fun queryWordFreq(word: String): Int = 0
+
     fun queryByBaseReading(baseReading: String, limit: Int = 40): List<DictHit>
     fun queryAssociations(firstChar: String, limit: Int = 15): List<String>
     fun totalCount(): Int
@@ -108,6 +127,16 @@ class SqliteDictStore(context: Context) : DictLookup {
     private val bigramCache = object : LinkedHashMap<String, Double>(512, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Double>?) =
             size > 512
+    }
+    private val bigramNextCache =
+        object : LinkedHashMap<String, List<Pair<String, Double>>>(256, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, List<Pair<String, Double>>>?
+            ) = size > 256
+        }
+    private val wordFreqCache = object : LinkedHashMap<String, Int>(1024, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Int>?) =
+            size > 1024
     }
 
     val isReady: Boolean
@@ -192,6 +221,7 @@ class SqliteDictStore(context: Context) : DictLookup {
             synchronized(derivedCallbacks) { derivedCallbacks.add(onDone) }
         }
         if (isDerivedReady()) {
+            ensureWordIndexAsync()
             drainDerivedCallbacks()
             return
         }
@@ -462,6 +492,89 @@ class SqliteDictStore(context: Context) : DictLookup {
         return score
     }
 
+    override fun queryByGridCodePrefix(prefix: String, limit: Int): List<DictHit> =
+        rwLock.read {
+            val column = activeGridColumn
+            if (prefix.length < 2 || limit <= 0) return@read emptyList()
+            val cacheKey = "prefix|$column|$prefix|$limit"
+            synchronized(gridQueryCache) { gridQueryCache[cacheKey]?.let { return@read it } }
+            val database = db ?: return@read emptyList()
+            if (!database.isOpen) return@read emptyList()
+            // Range scan on the (grid_code, freq DESC) index: codes strictly
+            // between prefix and prefix+'{' are exactly the longer codes
+            // starting with prefix (key codes are digits / 'A', all < '{').
+            val result = runCatching {
+                val out = ArrayList<DictHit>(minOf(limit, 32))
+                database.rawQuery(
+                    "SELECT word, reading, freq FROM entries " +
+                        "WHERE $column > ? AND $column < ? ORDER BY freq DESC LIMIT ?",
+                    arrayOf(prefix, prefix + "{", limit.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        out.add(DictHit(cursor.getString(0), cursor.getString(1), cursor.getInt(2)))
+                    }
+                }
+                out
+            }.getOrElse { emptyList() }
+            synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
+            result
+        }
+
+    override fun queryBigramNext(prevWord: String, limit: Int): List<Pair<String, Double>> {
+        if (prevWord.isEmpty() || limit <= 0) return emptyList()
+        val cacheKey = "$prevWord|$limit"
+        synchronized(bigramNextCache) { bigramNextCache[cacheKey]?.let { return it } }
+        val result = rwLock.read {
+            val database = db ?: return@read emptyList()
+            if (!database.isOpen) return@read emptyList()
+            runCatching {
+                val out = ArrayList<Pair<String, Double>>(minOf(limit, 32))
+                database.rawQuery(
+                    "SELECT next_word, score FROM bigrams WHERE prev_word = ? " +
+                        "ORDER BY score DESC LIMIT ?",
+                    arrayOf(prevWord, limit.toString())
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        out.add(cursor.getString(0) to cursor.getInt(1) / 100.0)
+                    }
+                }
+                out
+            }.getOrElse { emptyList() }
+        }
+        // Do not cache empty results: the derived bigram table may still be
+        // building on first run, and an empty cache entry would hide it.
+        if (result.isNotEmpty()) {
+            synchronized(bigramNextCache) { bigramNextCache[cacheKey] = result }
+        }
+        return result
+    }
+
+    override fun neuralTopNext(prevWord: String, limit: Int): List<Pair<String, Double>> {
+        val model = cachedNeuralModel ?: NeuralModel.get(appContext)?.also {
+            cachedNeuralModel = it
+        } ?: return emptyList()
+        return model.topNext(prevWord, limit)
+    }
+
+    override fun queryWordFreq(word: String): Int {
+        if (word.isEmpty()) return 0
+        synchronized(wordFreqCache) { wordFreqCache[word]?.let { return it } }
+        val freq = rwLock.read {
+            val database = db ?: return@read 0
+            if (!database.isOpen) return@read 0
+            runCatching {
+                database.rawQuery(
+                    "SELECT MAX(freq) FROM entries WHERE word = ?",
+                    arrayOf(word)
+                ).use { cursor ->
+                    if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getInt(0) else 0
+                }
+            }.getOrDefault(0)
+        }
+        synchronized(wordFreqCache) { wordFreqCache[word] = freq }
+        return freq
+    }
+
     /**
      * One-time derived data, built on device so the bundled DB asset stays
      * unchanged: corpus bigrams (from assets/bigrams*.tsv), per-entry
@@ -478,6 +591,35 @@ class SqliteDictStore(context: Context) : DictLookup {
      * [derivedBuildRunning]; [layoutMutex] serializes against layout-column
      * creation.
      */
+    @Volatile
+    private var wordIndexEnsured = false
+
+    /**
+     * One-time (word, freq) index for association reranking lookups.
+     * Created on a background thread; CREATE INDEX IF NOT EXISTS is a
+     * no-op scan once present. Without it queryWordFreq would table-scan.
+     */
+    private fun ensureWordIndexAsync() {
+        if (wordIndexEnsured) return
+        wordIndexEnsured = true
+        Thread({
+            android.os.Process.setThreadPriority(
+                android.os.Process.THREAD_PRIORITY_BACKGROUND
+            )
+            val database = db ?: return@Thread
+            if (!database.isOpen) return@Thread
+            runCatching {
+                rwLock.write {
+                    database.execSQL(
+                        "CREATE INDEX IF NOT EXISTS idx_word_freq ON entries(word, freq DESC)"
+                    )
+                }
+            }.onFailure {
+                android.util.Log.e(TAG, "word index create failed: ${it.message}", it)
+            }
+        }, "zhuyin-word-index").apply { isDaemon = true }.start()
+    }
+
     private fun ensureDerivedTablesLockedChunked(): Boolean {
         val database = db ?: return false
         if (!database.isOpen) return false
@@ -493,6 +635,8 @@ class SqliteDictStore(context: Context) : DictLookup {
                 }
                 synchronized(gridQueryCache) { gridQueryCache.clear() }
                 synchronized(bigramCache) { bigramCache.clear() }
+                synchronized(bigramNextCache) { bigramNextCache.clear() }
+                ensureWordIndexAsync()
                 true
             }.onFailure {
                 android.util.Log.e(TAG, "Derived tables build failed: ${it.message}", it)
