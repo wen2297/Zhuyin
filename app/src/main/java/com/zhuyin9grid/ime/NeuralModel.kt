@@ -1,7 +1,6 @@
 package com.zhuyin9grid.ime
 
 import android.content.Context
-import android.util.Base64
 import java.util.concurrent.Executors
 
 /**
@@ -190,15 +189,31 @@ class NeuralModel private constructor(
                 .useLines { it.filter { line -> line.isNotEmpty() }.toList() }
             val index = HashMap<String, Int>(vocab.size * 2)
             vocab.forEachIndexed { i, word -> index[word] = i }
-            val b64 = StringBuilder()
-            for (asset in EMB_ASSETS) {
-                b64.append(
-                    context.assets.open(asset).bufferedReader().use { it.readText() }
-                )
-            }
-            val raw = Base64.decode(b64.toString(), Base64.DEFAULT)
+            // Stream-decode the five base64 parts straight into the
+            // preallocated embedding buffer: the old path materialized
+            // ~4MB of base64 text plus a second full copy as a String,
+            // a GC spike on the cold-start path.
             val half = vocab.size * DIM
-            require(raw.size >= half * 2) { "model asset truncated: ${raw.size}" }
+            val raw = ByteArray(half * 2)
+            val streams = EMB_ASSETS.map { context.assets.open(it) }
+            try {
+                val joined = java.io.SequenceInputStream(
+                    java.util.Collections.enumeration(streams)
+                )
+                java.util.Base64.getMimeDecoder().wrap(joined).use { decoded ->
+                    var offset = 0
+                    while (offset < raw.size) {
+                        val read = decoded.read(raw, offset, raw.size - offset)
+                        if (read < 0) break
+                        offset += read
+                    }
+                    require(offset >= raw.size) {
+                        "model asset truncated: $offset"
+                    }
+                }
+            } finally {
+                streams.forEach { runCatching { it.close() } }
+            }
             return NeuralModel(
                 vocabIndex = index,
                 vocabWords = vocab,

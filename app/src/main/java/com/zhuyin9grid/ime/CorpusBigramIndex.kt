@@ -106,8 +106,20 @@ class CorpusBigramIndex private constructor(
         fun build(): CorpusBigramIndex {
             // Sort row indices by (prevId, nextId); duplicate pairs keep
             // the last row, matching INSERT OR REPLACE in the DB build.
-            val order = Array(size) { it }
-            order.sortWith(compareBy({ prevIds[it] }, { nextIds[it] }, { it }))
+            // Packed primitive sort: the boxed Array<Int> + comparator
+            // path allocated 300k Integers on the cold-start thread.
+            val order: IntArray = if (size < (1 shl 21) && idWords.size < (1 shl 21)) {
+                val packed = LongArray(size) { row ->
+                    (prevIds[row].toLong() shl 42) or
+                        (nextIds[row].toLong() shl 21) or row.toLong()
+                }
+                packed.sort()
+                IntArray(size) { (packed[it] and 0x1FFFFF).toInt() }
+            } else {
+                Array(size) { it }
+                    .sortedWith(compareBy({ prevIds[it] }, { nextIds[it] }, { it }))
+                    .toIntArray()
+            }
             val vocab = idWords.size
             val prevStarts = IntArray(vocab + 1)
             val sortedNext = IntArray(size)

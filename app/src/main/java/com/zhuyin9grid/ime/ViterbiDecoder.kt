@@ -222,7 +222,10 @@ class ViterbiDecoder(
 
         // Prefetch every span's hits in one batch query instead of up to
         // n*maxEdgeLen individual SQL round-trips per keystroke.
-        val spanCodes = ArrayList<String>(n * 4)
+        // Dedupe span codes: repeated syllables in a burst produce the
+        // same span string many times; each duplicate was a wasted
+        // UNION branch / cache probe in the batch query.
+        val spanCodes = LinkedHashSet<String>(n * 4)
         for (start in 0 until n) {
             for (end in (start + 1)..minOf(n, start + maxEdgeLen)) {
                 if (parsed.crossesHardBreak(start, end)) continue

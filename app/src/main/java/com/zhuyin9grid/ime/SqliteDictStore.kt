@@ -527,6 +527,35 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
     }
 
+    /**
+     * Prewarm prefix-completion cache: the first two keys of a burst hit
+     * the widest prefix ranges (grid 2-key up to ~10k rows, base 1-symbol
+     * up to ~12k; desktop p95 ~0.8-1.0ms cold, phone several x). Warming
+     * every 2-key grid prefix and 1-symbol base prefix on the background
+     * prewarm thread makes the first burst of a session cache-hot.
+     * Chunked with sleeps; gridQueryCache is bounded so this cannot grow
+     * memory beyond its cap.
+     */
+    fun prewarmPrefixes(gridSlotCodes: Collection<String>, baseSymbols: Collection<String>) {
+        var sinceYield = 0
+        fun tick() {
+            if (++sinceYield >= 8) {
+                sinceYield = 0
+                Thread.sleep(2)
+            }
+        }
+        for (first in gridSlotCodes) {
+            for (second in gridSlotCodes) {
+                queryByGridCodePrefix(first + second, PREFIX_QUERY_LIMIT_FOR_PREWARM)
+                tick()
+            }
+        }
+        for (symbol in baseSymbols) {
+            queryByBaseReadingPrefix(symbol, PREFIX_QUERY_LIMIT_FOR_PREWARM)
+            tick()
+        }
+    }
+
     override fun bigramScore(prevWord: String, nextWord: String): Double {
         if (prevWord.isEmpty() || nextWord.isEmpty()) return 0.0
         // In-memory index first: no cursor, no key-string allocation,
@@ -740,26 +769,47 @@ class SqliteDictStore(context: Context) : DictLookup {
             .any { it !in coveringIndexEnsuredFor }
         if (!needWord && !needCovering) return
         wordIndexEnsured = true
+        // If the initials index already exists from a previous run, mark
+        // it ready immediately instead of after the background thread.
+        if (!initialsReadingIndexReady) {
+            runCatching {
+                db?.rawQuery(
+                    "SELECT 1 FROM sqlite_master WHERE type='index' " +
+                        "AND name='idx_initials_reading'",
+                    null
+                )?.use { if (it.moveToFirst()) initialsReadingIndexReady = true }
+            }
+        }
         Thread({
             android.os.Process.setThreadPriority(
                 android.os.Process.THREAD_PRIORITY_BACKGROUND
             )
-            val database = db ?: return@Thread
-            if (!database.isOpen) return@Thread
+            // Separate connection, no rwLock: the first-ever CREATE INDEX
+            // over 160k rows used to hold the write lock and block every
+            // typing query for its whole duration. WAL readers keep
+            // serving from existing indexes while these build.
             runCatching {
-                rwLock.write {
-                    database.execSQL(
+                val dbFile = appContext.getDatabasePath(DB_NAME)
+                if (!dbFile.exists()) return@runCatching
+                val conn = SQLiteDatabase.openDatabase(
+                    dbFile.path, null, SQLiteDatabase.OPEN_READWRITE
+                )
+                try {
+                    conn.execSQL("PRAGMA busy_timeout = 5000")
+                    conn.execSQL(
                         "CREATE INDEX IF NOT EXISTS idx_word_freq ON entries(word, freq DESC)"
                     )
                     // Exact-symbol initials （簡拼） lookup index; created
                     // here so the query never table-scans before it exists.
                     runCatching {
-                        database.execSQL(
+                        conn.execSQL(
                             "CREATE INDEX IF NOT EXISTS idx_initials_reading " +
                                 "ON entries($INITIALS_READING_COLUMN, freq DESC)"
                         )
                         initialsReadingIndexReady = true
                     }
+                } finally {
+                    conn.close()
                 }
             }.onFailure {
                 android.util.Log.e(TAG, "word index create failed: ${it.message}", it)
@@ -1464,6 +1514,7 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val DERIVED_CHUNK_SIZE = 4000
         private const val SUPPLEMENTARY_CHUNK_SIZE = 400
         private const val PREWARM_CHUNK = 8
+        private const val PREFIX_QUERY_LIMIT_FOR_PREWARM = 48
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         private const val KEY_DICT_DB_VERSION = "dict_db_version"
         private const val BASE_GRID_COLUMN = "grid_code"

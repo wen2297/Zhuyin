@@ -482,6 +482,17 @@ class Zhuyin9GridImeService : InputMethodService() {
                         if (code.isNotEmpty()) codes.add(code)
                     }
                     dictStore.prewarmGridCodes(codes, limit = 40)
+                    // Prefix-completion ranges are widest at burst start;
+                    // warm every 2-key grid prefix + 1-symbol base prefix
+                    // so the first burst is cache-hot (background, chunked).
+                    val slotCodes = LinkedHashSet<String>()
+                    for (slot in layout.gridSlots) {
+                        slot?.let { slotCodes.add(it.keyCode.toString()) }
+                    }
+                    dictStore.prewarmPrefixes(
+                        slotCodes,
+                        "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ".map { it.toString() }
+                    )
                 }
             }
         }, DERIVED_PREWARM_DELAY_MS)
