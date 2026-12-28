@@ -184,6 +184,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var btnVoiceToggle: ImageView? = null
     private var voiceController: VoiceDictationController? = null
     private var btnTopLang: ImageView? = null
+    private var dividerToolbarGroup: View? = null
+    private var lastLangToggleActive: Boolean? = null
+    private var lastLangToggleTint: Int = 0
     private var btnKeyboardToggle: ImageView? = null
     private var btnOpenSettings: ImageView? = null
     private var btnHideKeyboard: ImageView? = null
