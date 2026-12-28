@@ -3763,9 +3763,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val DERIVED_PREWARM_DELAY_MS = 250L
         // Rapid-typing coalescing: keystrokes closer than the window are
         // treated as a burst; only the latest state is decoded, after a
-        // one-frame-ish idle pause. Tone/space/enter stay immediate.
+        // short idle pause. Tone/space/enter stay immediate. Debounce
+        // was 24ms; with stale-query bail between decode stages and the
+        // in-memory bigram index, 10ms still coalesces a burst (keys
+        // land ~50-100ms apart even fast) while candidates surface
+        // ~14ms sooner after the last key of a burst.
         private const val RAPID_TYPING_WINDOW_MS = 120L
-        private const val QUERY_DEBOUNCE_MS = 24L
+        private const val QUERY_DEBOUNCE_MS = 10L
         private const val FUZZY_FILL_IN_DELAY_MS = 200L
 
     }

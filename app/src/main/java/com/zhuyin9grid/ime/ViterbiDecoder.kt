@@ -237,8 +237,7 @@ class ViterbiDecoder(
         } else {
             lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
         }
-        val bigramScoreCache = HashMap<String, Double>()
-        val neuralScoreCache = HashMap<String, Double>()
+        val neuralScoreCache = HashMap<String, HashMap<String, Double>>()
 
         for (start in 0 until n) {
             // Rapid typing: a stale decode aborts between positions
@@ -303,16 +302,20 @@ class ViterbiDecoder(
                                     prev2Word, prevWord, entry.word
                                 ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                             }
-                            val corpusKey = "$prevWord\t${entry.word}"
                             // Guardrails: corpus/model terms are clamped so
                             // big-data statistics rerank plausible segments
                             // without washing out common-word readings.
-                            bigramBoost += bigramScoreCache.getOrPut(corpusKey) {
-                                lookup.bigramScore(prevWord, entry.word)
-                            }.coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT
-                            bigramBoost += neuralScoreCache.getOrPut(corpusKey) {
-                                lookup.neuralScore(prevWord, entry.word)
-                            }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
+                            // Corpus lookup is an in-memory index probe now
+                            // (no SQL, no key-string allocation per
+                            // transition); only the neural dot product is
+                            // cached, keyed without building a pair string.
+                            bigramBoost += lookup.bigramScore(prevWord, entry.word)
+                                .coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT
+                            bigramBoost += neuralScoreCache
+                                .getOrPut(prevWord) { HashMap() }
+                                .getOrPut(entry.word) {
+                                    lookup.neuralScore(prevWord, entry.word)
+                                }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
                                 NEURAL_WEIGHT
                         }
                         target.add(

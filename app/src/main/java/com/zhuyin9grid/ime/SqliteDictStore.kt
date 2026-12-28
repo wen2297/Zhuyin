@@ -116,6 +116,16 @@ class SqliteDictStore(context: Context) : DictLookup {
     @Volatile
     private var cachedNeuralModel: NeuralModel? = null
 
+    /**
+     * In-memory corpus-bigram index (see [CorpusBigramIndex]). Loaded on
+     * a background thread once the derived bigram table exists; until
+     * then bigram lookups fall back to SQL point queries. Once loaded,
+     * decode transitions never touch SQLite for bigram scores.
+     */
+    @Volatile
+    private var bigramIndex: CorpusBigramIndex? = null
+    private val bigramIndexLoading = java.util.concurrent.atomic.AtomicBoolean(false)
+
     /** Column currently used by [queryByGridCode]; only changed under the write lock. */
     @Volatile
     private var activeGridColumn: String = BASE_GRID_COLUMN
@@ -241,6 +251,7 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
         if (isDerivedReady()) {
             ensureWordIndexAsync()
+            loadBigramIndexAsync()
             drainDerivedCallbacks()
             return
         }
@@ -493,6 +504,9 @@ class SqliteDictStore(context: Context) : DictLookup {
 
     override fun bigramScore(prevWord: String, nextWord: String): Double {
         if (prevWord.isEmpty() || nextWord.isEmpty()) return 0.0
+        // In-memory index first: no cursor, no key-string allocation,
+        // no lock. SQL below is only the pre-load fallback.
+        bigramIndex?.let { return it.score(prevWord, nextWord) }
         val key = "$prevWord\t$nextWord"
         synchronized(bigramCache) { bigramCache[key]?.let { return it } }
         val score = rwLock.read {
@@ -551,6 +565,7 @@ class SqliteDictStore(context: Context) : DictLookup {
 
     override fun queryBigramNext(prevWord: String, limit: Int): List<Pair<String, Double>> {
         if (prevWord.isEmpty() || limit <= 0) return emptyList()
+        bigramIndex?.let { return it.topNext(prevWord, limit) }
         val cacheKey = "$prevWord|$limit"
         synchronized(bigramNextCache) { bigramNextCache[cacheKey]?.let { return it } }
         val result = rwLock.read {
@@ -709,6 +724,9 @@ class SqliteDictStore(context: Context) : DictLookup {
         val database = db ?: return false
         if (!database.isOpen) return false
         if (isDerivedReady()) return true
+        // Bigram data is about to be rebuilt; drop the in-memory index
+        // so lookups fall back to SQL instead of serving stale scores.
+        bigramIndex = null
         val startedNs = System.nanoTime()
         val ok = synchronized(layoutMutex) {
             runCatching {
@@ -731,7 +749,66 @@ class SqliteDictStore(context: Context) : DictLookup {
             "ZhuyinStartup",
             "derivedTables ok=$ok ms=${(System.nanoTime() - startedNs) / 1_000_000}"
         )
+        if (ok) loadBigramIndexAsync()
         return ok
+    }
+
+    /**
+     * Loads the corpus-bigram table into a compact in-memory index on a
+     * background-priority daemon thread. Uses its own read-only
+     * connection so the ~300k-row scan never holds [rwLock] against
+     * typing queries or layout switches; lookups keep using SQL until
+     * the index swaps in atomically. No-op when already loaded/loading.
+     */
+    fun loadBigramIndexAsync() {
+        if (bigramIndex != null) return
+        if (!bigramIndexLoading.compareAndSet(false, true)) return
+        Thread({
+            try {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_BACKGROUND
+                )
+                val startedNs = System.nanoTime()
+                val dbFile = appContext.getDatabasePath(DB_NAME)
+                if (!dbFile.exists()) return@Thread
+                val builder = CorpusBigramIndex.Builder()
+                val readonly = SQLiteDatabase.openDatabase(
+                    dbFile.path, null, SQLiteDatabase.OPEN_READONLY
+                )
+                try {
+                    readonly.rawQuery(
+                        "SELECT prev_word, next_word, score FROM bigrams", null
+                    ).use { cursor ->
+                        while (cursor.moveToNext()) {
+                            builder.add(
+                                cursor.getString(0) ?: continue,
+                                cursor.getString(1) ?: continue,
+                                cursor.getInt(2)
+                            )
+                        }
+                    }
+                } finally {
+                    readonly.close()
+                }
+                val index = builder.build()
+                if (index.rowCount > 0) {
+                    bigramIndex = index
+                    // SQL-era caches are redundant now; drop their memory.
+                    synchronized(bigramCache) { bigramCache.clear() }
+                    synchronized(bigramNextCache) { bigramNextCache.clear() }
+                }
+                android.util.Log.d(
+                    "ZhuyinStartup",
+                    "bigramIndex rows=${index.rowCount} vocab=${index.vocabSize} " +
+                        "ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+                )
+            } catch (t: Throwable) {
+                // SQL fallback stays in place; typing is unaffected.
+                android.util.Log.e(TAG, "bigram index load failed: ${t.message}", t)
+            } finally {
+                bigramIndexLoading.set(false)
+            }
+        }, "zhuyin-bigram-index").apply { isDaemon = true }.start()
     }
 
     private fun buildBigramsChunked(database: SQLiteDatabase) {

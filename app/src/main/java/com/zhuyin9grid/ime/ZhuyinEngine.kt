@@ -303,7 +303,7 @@ class ZhuyinEngine(
     private var decoder: ViterbiDecoder = ViterbiDecoder(dictLookup, userFreqStore, ::buildEntryFromHit)
 
     private val cacheLock = Any()
-    private val queryCache = object : LinkedHashMap<String, QueryResult>(128, 0.75f, true) {
+    private val queryCache = object : LinkedHashMap<String, QueryResult>(384, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, QueryResult>?): Boolean =
             size > QUERY_CACHE_CAPACITY
     }
@@ -1382,7 +1382,7 @@ class ZhuyinEngine(
         private const val USER_UNIGRAM_WEIGHT = 80_000.0
         private const val USER_BIGRAM_WEIGHT = 100_000.0
         private const val USER_TRIGRAM_WEIGHT = 130_000.0
-        private const val QUERY_CACHE_CAPACITY = 128
+        private const val QUERY_CACHE_CAPACITY = 384
         private const val SQL_EXACT_QUERY_LIMIT = 120
         private const val MAX_MULTI_SYLLABLE_READINGS = 32
         private const val MAX_FUZZY_INPUT_LEN = 10
