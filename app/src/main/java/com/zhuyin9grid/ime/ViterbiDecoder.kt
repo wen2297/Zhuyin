@@ -183,10 +183,27 @@ class ViterbiDecoder(
     private val userFreqStore: UserFrequencyStore,
     private val entryBuilder: (DictHit, ZhuyinLayoutPreset) -> DictEntry?
 ) {
-    private data class BeamState(
-        val segments: List<DictEntry>,
+    // Parent-pointer chain instead of copying the whole segment list on
+    // every transition: a burst decode creates hundreds of states, and
+    // list copies were pure GC pressure. Segments are materialized only
+    // for the final top-K.
+    private class BeamState(
+        val entry: DictEntry?,
+        val parent: BeamState?,
+        val depth: Int,
         val score: Double
-    )
+    ) {
+        fun segments(): List<DictEntry> {
+            val out = ArrayList<DictEntry>(depth)
+            var cur: BeamState? = this
+            while (cur != null) {
+                cur.entry?.let { out.add(it) }
+                cur = cur.parent
+            }
+            out.reverse()
+            return out
+        }
+    }
 
     fun decodeTopK(
         parsed: ParsedInput,
@@ -201,7 +218,7 @@ class ViterbiDecoder(
         if (n < 2 || n > MAX_DECODE_LEN) return emptyList()
 
         val dp = Array<MutableList<BeamState>>(n + 1) { ArrayList(beamSize) }
-        dp[0].add(BeamState(emptyList(), 0.0))
+        dp[0].add(BeamState(null, null, 0, 0.0))
 
         // Prefetch every span's hits in one batch query instead of up to
         // n*maxEdgeLen individual SQL round-trips per keystroke.
@@ -265,13 +282,13 @@ class ViterbiDecoder(
 
                     val target = dp[end]
                     for (prev in states) {
-                        val prevWord = prev.segments.lastOrNull()?.word ?: previousCommittedWord
+                        val prevWord = prev.entry?.word ?: previousCommittedWord
                         // Word before prevWord, for personal trigram context:
                         // inside the decode it is the second-last segment,
                         // at the boundary it is the committed context.
                         val prev2Word = when {
-                            prev.segments.size >= 2 -> prev.segments[prev.segments.size - 2].word
-                            prev.segments.size == 1 -> previousCommittedWord
+                            prev.depth >= 2 -> prev.parent?.entry?.word
+                            prev.depth == 1 -> previousCommittedWord
                             else -> previousPreviousCommittedWord
                         }
                         var bigramBoost = 0.0
@@ -298,7 +315,9 @@ class ViterbiDecoder(
                             }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
                                 NEURAL_WEIGHT
                         }
-                        target.add(BeamState(prev.segments + entry, prev.score + nodeScore + bigramBoost))
+                        target.add(
+                            BeamState(entry, prev, prev.depth + 1, prev.score + nodeScore + bigramBoost)
+                        )
                     }
                     matchedForSpan++
                     if (matchedForSpan >= MAX_ENTRIES_PER_EDGE) break
@@ -322,8 +341,8 @@ class ViterbiDecoder(
 
         val out = ArrayList<DecodedSentence>(minOf(finals.size, beamSize))
         for (state in finals) {
-            if (state.segments.isEmpty()) continue
-            val segs = state.segments
+            if (state.depth == 0) continue
+            val segs = state.segments()
             val combinedWord = buildString { for (s in segs) append(s.word) }
             val combinedZhuyin = buildString { for (s in segs) append(s.zhuyin) }
             val combinedPhonetic = buildString { for (s in segs) append(s.phoneticOnly) }

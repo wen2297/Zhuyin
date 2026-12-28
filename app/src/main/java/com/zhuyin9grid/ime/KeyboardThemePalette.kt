@@ -447,30 +447,20 @@ data class KeyboardThemePalette(
             // Pill-shaped accent keys already exceed half their height, so the
             // same scale factor simply keeps them fully rounded.
             val radius = cornerPx * 1.35f
-            val effectiveShadowPx = if (shadowPx <= 0) 0 else max(1, (shadowPx * 0.65f).roundToInt())
-            val softShadow = ColorUtils.setAlphaComponent(
-                shadow,
-                (Color.alpha(shadow) * 0.60f).roundToInt()
-            )
-            // Hairline edge derived from the shadow tone replaces the heavy
-            // shadow as the main source of key definition.
+            // Flat single-layer keycap (Gboard-style): no shadow layer, no
+            // gradient, no ripple animation. Each of those added per-frame
+            // draw cost on every tap -- shadow+gradient double-draws the
+            // key area, ripple redraws for ~200ms -- which reads as mushy
+            // during fast bursts. A hairline stroke keeps key definition;
+            // pressed state is an instant color swap.
             val strokeColor = ColorUtils.setAlphaComponent(
                 shadow,
                 (Color.alpha(shadow) * 1.5f).roundToInt().coerceIn(0x2A, 0x70)
             )
-            val shadowShape = GradientDrawable().apply {
+            val normalFace = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = radius
-                setColor(softShadow)
-            }
-            // Barely-there top light: lighter at the top edge, flat fill below.
-            val faceTop = ColorUtils.blendARGB(fill, Color.WHITE, 0.06f)
-            val normalFace = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(faceTop, fill)
-            ).apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = radius
+                setColor(fill)
                 setStroke(1, strokeColor)
             }
             val pressedFace = GradientDrawable().apply {
@@ -479,22 +469,10 @@ data class KeyboardThemePalette(
                 setColor(pressed)
                 setStroke(1, strokeColor)
             }
-            val stateList = StateListDrawable().apply {
+            return StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_pressed), pressedFace)
                 addState(intArrayOf(), normalFace)
             }
-            val layered = LayerDrawable(arrayOf<Drawable>(shadowShape, stateList)).apply {
-                // Pull the shadow in from the sides so only a soft lip shows
-                // under the key instead of a full-width dark bar.
-                val sideInset = if (effectiveShadowPx > 0) max(1, effectiveShadowPx) else 0
-                setLayerInset(0, sideInset, 0, sideInset, 0)
-                setLayerInset(1, 0, 0, 0, effectiveShadowPx)
-            }
-            // No RippleDrawable on keycaps: ripple runs a ~200ms enter/exit
-            // animation with repeated redraws on every tap, which reads as
-            // mushy/not-following-the-finger during fast bursts. Gboard-style
-            // keycaps use an instant pressed-state color swap only.
-            return layered
         }
     }
 }
