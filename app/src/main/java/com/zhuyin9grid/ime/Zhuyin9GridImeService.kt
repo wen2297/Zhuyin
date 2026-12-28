@@ -31,6 +31,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -102,6 +103,18 @@ class Zhuyin9GridImeService : InputMethodService() {
     // whose generation is already stale is skipped without computing.
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val queryDispatcher = Dispatchers.Default.limitedParallelism(1)
+
+    // Idle next-key prefetch runs on its own background-priority thread so
+    // speculative work never queues ahead of a real keystroke query on
+    // queryDispatcher, and never competes at foreground priority.
+    private val prefetchDispatcher = java.util.concurrent.Executors
+        .newSingleThreadExecutor { r ->
+            Thread(r, "zhuyin-prefetch").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }
+        }.asCoroutineDispatcher()
+    private var prefetchJob: Job? = null
     private var associationGeneration: Long = 0L
     private var lastKeystrokeNs: Long = 0L
     private var lastEnterIconRes: Int = -1
@@ -3087,6 +3100,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         // Typing cancels any pending next-word association work.
         associationGeneration++
         associationJob?.cancel()
+        prefetchJob?.cancel()
 
         // Update side keys immediately for zero visual latency
         updateDynamicSideKeys()
@@ -3186,6 +3200,14 @@ class Zhuyin9GridImeService : InputMethodService() {
             if (gen != queryGeneration) return@launch
             isQueryPending = false
             applyQueryResult(result)
+            scheduleNextKeyPrefetch(
+                gen = gen,
+                snapshotTokens = snapshotTokens,
+                snapshotPrev = snapshotPrev,
+                snapshotPrev2 = snapshotPrev2,
+                snapshotAutoSeg = snapshotAutoSeg,
+                snapshotFullKb = snapshotFullKb
+            )
             if (deferFuzzy && result.candidates.none {
                     it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
                 }
@@ -3196,6 +3218,70 @@ class Zhuyin9GridImeService : InputMethodService() {
                 delay(FUZZY_FILL_IN_DELAY_MS)
                 if (gen == queryGeneration && inputTokens == snapshotTokens) {
                     scheduleCandidatesRefresh(forceFullQuery = true)
+                }
+            }
+        }
+    }
+
+    /**
+     * Idle next-key prefetch: the user types 4-5 characters in a burst,
+     * pauses to look, then continues. During that pause, precompute the
+     * query result for every possible next nine-grid key into the engine
+     * query cache, so the next keystroke is a cache hit instead of a
+     * decode. Guards: only after [PREFETCH_IDLE_MS] with no new keystroke
+     * (generation unchanged), nine-grid only (41-key has 37+ next symbols),
+     * background-priority thread, generation re-checked between keys, and
+     * the burst fast-path parameters (fuzzy off) so the cache key matches
+     * the rapid-typing query that actually needs the latency. Speculative
+     * results are identical to computing on demand; ranking is untouched.
+     */
+    private fun scheduleNextKeyPrefetch(
+        gen: Long,
+        snapshotTokens: List<InputToken>,
+        snapshotPrev: String?,
+        snapshotPrev2: String?,
+        snapshotAutoSeg: Boolean,
+        snapshotFullKb: Boolean
+    ) {
+        if (snapshotFullKb || snapshotTokens.size < 2) return
+        if (snapshotTokens.any { it !is InputToken.Digit }) return
+        prefetchJob?.cancel()
+        prefetchJob = serviceScope.launch {
+            delay(PREFETCH_IDLE_MS)
+            if (gen != queryGeneration) return@launch
+            withContext(prefetchDispatcher) {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_BACKGROUND
+                )
+                for (code in '0'..'9') {
+                    if (gen != queryGeneration) return@withContext
+                    engine.query(
+                        tokens = snapshotTokens + InputToken.Digit(code),
+                        toneFilter = ZhuyinTone.ANY,
+                        lockedReading = null,
+                        maxResults = CANDIDATE_POOL_SIZE,
+                        previousCommittedWord = snapshotPrev,
+                        autoSegment = snapshotAutoSeg,
+                        enableFuzzyCorrection = false,
+                        useFullKeyboard = false,
+                        previousPreviousCommittedWord = snapshotPrev2,
+                        shouldContinue = { gen == queryGeneration }
+                    )
+                }
+                // 'A' is the 11th branch key in some layouts.
+                if (gen == queryGeneration) {
+                    engine.query(
+                        tokens = snapshotTokens + InputToken.Digit('A'),
+                        toneFilter = ZhuyinTone.ANY,
+                        lockedReading = null,
+                        maxResults = CANDIDATE_POOL_SIZE,
+                        previousCommittedWord = snapshotPrev,
+                        autoSegment = snapshotAutoSeg,
+                        enableFuzzyCorrection = false,
+                        useFullKeyboard = false,
+                        previousPreviousCommittedWord = snapshotPrev2,
+                        shouldContinue = { gen == queryGeneration }
+                    )
                 }
             }
         }
@@ -3756,6 +3842,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val MAX_COMPOSING_TOKENS = 40
         private const val TRANSLATE_CONTEXT_CHAR_LIMIT = 200
         private const val CANDIDATE_POOL_SIZE = 22
+        private const val PREFETCH_IDLE_MS = 150L
         private const val READING_POOL_SIZE = 32
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L

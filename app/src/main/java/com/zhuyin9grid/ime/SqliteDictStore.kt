@@ -685,13 +685,35 @@ class SqliteDictStore(context: Context) : DictLookup {
     @Volatile
     private var wordIndexEnsured = false
 
+    /** Grid/initials columns whose covering index build was already kicked off. */
+    private val coveringIndexEnsuredFor =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
     /**
-     * One-time (word, freq) index for association reranking lookups.
-     * Created on a background thread; CREATE INDEX IF NOT EXISTS is a
-     * no-op scan once present. Without it queryWordFreq would table-scan.
+     * One-time (word, freq) index for association reranking lookups, plus
+     * covering indexes for the per-keystroke query columns. Created on a
+     * background thread; CREATE INDEX IF NOT EXISTS is a no-op scan once
+     * present. Without it queryWordFreq would table-scan.
+     *
+     * Covering indexes (code, freq DESC, word, reading): every typing
+     * query selects word/reading/freq by code, so the plain (code, freq)
+     * index forced a table lookup per returned row. Desktop measurement
+     * on the bundled DB (160k entries, non-device): exact p95 0.36->0.11ms,
+     * prefix-completion p50 0.36->0.16ms, span batch p50 0.11->0.07ms.
+     * Cost is ~7MB DB growth per indexed column, so only the active grid
+     * column, base_reading (41-key) and the active initials column get
+     * one, and stale grid covering indexes from previous layouts are
+     * dropped. Builds run on a separate connection without [rwLock]:
+     * WAL readers keep serving typing queries from the old index while
+     * the new one builds.
      */
     private fun ensureWordIndexAsync() {
-        if (wordIndexEnsured && initialsReadingIndexReady) return
+        val gridColumn = activeGridColumn
+        val initialsColumn = activeInitialsColumn
+        val needWord = !wordIndexEnsured || !initialsReadingIndexReady
+        val needCovering = listOfNotNull(gridColumn, "base_reading", initialsColumn)
+            .any { it !in coveringIndexEnsuredFor }
+        if (!needWord && !needCovering) return
         wordIndexEnsured = true
         Thread({
             android.os.Process.setThreadPriority(
@@ -717,7 +739,62 @@ class SqliteDictStore(context: Context) : DictLookup {
             }.onFailure {
                 android.util.Log.e(TAG, "word index create failed: ${it.message}", it)
             }
+            ensureCoveringIndexes(gridColumn, initialsColumn)
         }, "zhuyin-word-index").apply { isDaemon = true }.start()
+    }
+
+    private fun ensureCoveringIndexes(gridColumn: String, initialsColumn: String?) {
+        val targets = listOfNotNull(gridColumn, "base_reading", initialsColumn)
+            .filter { coveringIndexEnsuredFor.add(it) }
+        if (targets.isEmpty()) return
+        val startedNs = System.nanoTime()
+        runCatching {
+            val dbFile = appContext.getDatabasePath(DB_NAME)
+            if (!dbFile.exists()) return
+            val conn = SQLiteDatabase.openDatabase(
+                dbFile.path, null, SQLiteDatabase.OPEN_READWRITE
+            )
+            try {
+                conn.execSQL("PRAGMA busy_timeout = 5000")
+                for (column in targets) {
+                    // Column names are internal sanitized identifiers
+                    // (grid_code / grid_code_<layout> / initials_<layout> /
+                    // base_reading), never user input.
+                    if (!columnExistsLocked(conn, column)) continue
+                    conn.execSQL(
+                        "CREATE INDEX IF NOT EXISTS idx_cov_$column " +
+                            "ON entries($column, freq DESC, word, reading)"
+                    )
+                }
+                // Bound DB growth: drop grid covering indexes for layouts
+                // that are no longer active (rebuilt if switched back).
+                conn.rawQuery(
+                    "SELECT name FROM sqlite_master WHERE type = 'index' " +
+                        "AND name LIKE 'idx_cov_grid_code%'",
+                    null
+                ).use { cursor ->
+                    val stale = ArrayList<String>()
+                    while (cursor.moveToNext()) {
+                        val name = cursor.getString(0) ?: continue
+                        if (name != "idx_cov_$gridColumn") stale.add(name)
+                    }
+                    for (name in stale) {
+                        conn.execSQL("DROP INDEX IF EXISTS $name")
+                        coveringIndexEnsuredFor.remove(name.removePrefix("idx_cov_"))
+                    }
+                }
+            } finally {
+                conn.close()
+            }
+            android.util.Log.d(
+                "ZhuyinStartup",
+                "coveringIndexes $targets ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+            )
+        }.onFailure {
+            // Old indexes keep serving; retry on next ensure call.
+            coveringIndexEnsuredFor.removeAll(targets.toSet())
+            android.util.Log.e(TAG, "covering index create failed: ${it.message}", it)
+        }
     }
 
     private fun ensureDerivedTablesLockedChunked(): Boolean {
@@ -1053,6 +1130,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                     database, targetColumn, INITIALS_READING_COLUMN, charToKeyMap
                 )
                 rwLock.write { activeInitialsColumn = targetColumn }
+                ensureWordIndexAsync()
                 true
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "Failed to prepare initials column: ${t.message}", t)
@@ -1259,6 +1337,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                     activeGridColumn = targetColumn
                     synchronized(gridQueryCache) { gridQueryCache.clear() }
                 }
+                ensureWordIndexAsync()
                 true
             } catch (t: Throwable) {
                 lastError = "${t.javaClass.simpleName}: ${t.message ?: "索引建立失敗"}"
