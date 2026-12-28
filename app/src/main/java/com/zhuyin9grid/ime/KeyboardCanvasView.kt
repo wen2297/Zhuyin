@@ -73,6 +73,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private var offscreenBitmap: Bitmap? = null
     private var offscreenCanvas: Canvas? = null
     private var bitmapDirty: Boolean = true
+    private val iconCache = HashMap<Long, android.graphics.drawable.Drawable>()
 
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
@@ -123,6 +124,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     fun setThemePalette(newPalette: KeyboardThemePalette) {
         if (palette == newPalette) return
         palette = newPalette
+        iconCache.clear()
         bitmapDirty = true
         invalidate()
     }
@@ -178,6 +180,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     override fun onDetachedFromWindow() {
         clearPressedStates()
+        iconCache.clear()
         releaseBitmap()
         super.onDetachedFromWindow()
     }
@@ -273,21 +276,27 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
         // Centered vector icon or text label
         if (key.iconRes != 0) {
-            val drawable = androidx.core.content.ContextCompat.getDrawable(context, key.iconRes)?.mutate()
-            if (drawable != null) {
-                val iconTint = when (key.role) {
-                    KeyRole.ACCENT -> palette.keyAccentIconTint
-                    KeyRole.SELECTED -> palette.keySelectedText
-                    KeyRole.FUNCTION -> palette.keyFuncIconTint
-                    KeyRole.PRIMARY -> palette.keyPrimaryText
+            val iconTint = when (key.role) {
+                KeyRole.ACCENT -> palette.keyAccentIconTint
+                KeyRole.SELECTED -> palette.keySelectedText
+                KeyRole.FUNCTION -> palette.keyFuncIconTint
+                KeyRole.PRIMARY -> palette.keyPrimaryText
+            }
+            val cacheKey = (key.iconRes.toLong() shl 32) or (iconTint.toLong() and 0xffffffffL)
+            val drawable = iconCache[cacheKey] ?: androidx.core.content.ContextCompat
+                .getDrawable(context, key.iconRes)
+                ?.mutate()
+                ?.also {
+                    it.setTint(iconTint)
+                    iconCache[cacheKey] = it
                 }
+            if (drawable != null) {
                 val iconSize = (22f * density).toInt()
                     .coerceAtMost(((r.height() * 0.56f).toInt()).coerceAtLeast(1))
                 val cx = r.centerX().toInt()
                 val cy = (r.centerY() + topOffset).toInt()
                 val half = iconSize / 2
                 drawable.setBounds(cx - half, cy - half, cx + half, cy + half)
-                drawable.setTint(iconTint)
                 drawable.draw(canvas)
                 return
             }
@@ -401,7 +410,6 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                var needsRedraw = false
                 for (i in 0 until event.pointerCount) {
                     val pointerId = event.getPointerId(i)
                     val state = activePointers[pointerId] ?: continue
@@ -443,14 +451,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             if (newDir != null) {
                                 state.longPressRunnable?.let { removeCallbacks(it) }
                             }
-                            needsRedraw = true
+                            invalidateKey(state.key.rect)
                         }
                     }
 
                     state.lastX = x
                     state.lastY = y
                 }
-                if (needsRedraw) invalidate()
                 return true
             }
 
@@ -470,7 +477,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                         listener?.onKeyTap(state.key)
                     }
                 }
-                invalidate()
+                invalidateKey(state.key.rect)
                 return true
             }
 

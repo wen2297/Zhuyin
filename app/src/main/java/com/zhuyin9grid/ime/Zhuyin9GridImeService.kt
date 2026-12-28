@@ -96,6 +96,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var layoutRebuildJob: Job? = null
     private var queryJob: Job? = null
+    private var fuzzyFollowUpJob: Job? = null
     private var associationJob: Job? = null
 
     // All engine queries run on ONE thread: rapid typing must never stack
@@ -299,6 +300,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     // text/typeface/visibility when the value actually changed.
     private val lastCandidateTexts = arrayOfNulls<String>(CANDIDATE_POOL_SIZE)
     private val lastCandidateBold = BooleanArray(CANDIDATE_POOL_SIZE)
+    private val lastReadingTexts = ArrayList<String?>(READING_POOL_SIZE)
+    private val lastReadingStates = ArrayList<Int>(READING_POOL_SIZE)
+    private var lastReadingThemeBg: Int = 0
     private var lastExpandedGridSignature: String? = null
 
     private var activeLayoutPreset: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
@@ -999,6 +1003,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(dictionaryLoadFallback)
         prefetchJob?.cancel()
+        fuzzyFollowUpJob?.cancel()
         queryScheduler.cancelPending()
         associationJob?.cancel()
         voiceController?.destroy()
@@ -1173,6 +1178,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         val readingsBox = containerComposingReadings ?: return
         readingsBox.removeAllViews()
         readingChipPool.clear()
+        lastReadingTexts.clear()
+        lastReadingStates.clear()
+        lastReadingThemeBg = 0
 
         val resetChip = TextView(ctx).apply {
             text = getString(R.string.key_any_tone)
@@ -1216,6 +1224,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
             }
             readingChipPool.add(chip)
+            lastReadingTexts.add(null)
+            lastReadingStates.add(-1)
             readingsBox.addView(chip)
         }
     }
@@ -1947,25 +1957,27 @@ class Zhuyin9GridImeService : InputMethodService() {
         bindToneOrPunctKey(keyLeft2, "？", "ˋ", ZhuyinTone.FOURTH)
         bindToneOrPunctKey(keyRight3, "！", "˙", ZhuyinTone.NEUTRAL)
 
-        // Optional five-tone bar visuals
-        val fiveToneCorner = dpFloat(8)
-        val fiveToneButtons = listOf(
-            btnTone1 to ZhuyinTone.FIRST,
-            btnTone2 to ZhuyinTone.SECOND,
-            btnTone3 to ZhuyinTone.THIRD,
-            btnTone4 to ZhuyinTone.FOURTH,
-            btnTone5 to ZhuyinTone.NEUTRAL
-        )
-        for ((btn, tone) in fiveToneButtons) {
-            if (btn == null) continue
-            val selected = composing && trailingTone == tone
-            btn.background = if (selected) {
-                palette.buildSelectedKeyDrawable(fiveToneCorner, shadowPx)
-            } else {
-                palette.buildFunctionKeyDrawable(fiveToneCorner, shadowPx)
+        // Optional five-tone bar visuals (skip allocations when hidden)
+        if (force || rowFiveTones?.visibility == View.VISIBLE) {
+            val fiveToneCorner = dpFloat(8)
+            val fiveToneButtons = arrayOf(
+                btnTone1 to ZhuyinTone.FIRST,
+                btnTone2 to ZhuyinTone.SECOND,
+                btnTone3 to ZhuyinTone.THIRD,
+                btnTone4 to ZhuyinTone.FOURTH,
+                btnTone5 to ZhuyinTone.NEUTRAL
+            )
+            for ((btn, tone) in fiveToneButtons) {
+                if (btn == null) continue
+                val selected = composing && trailingTone == tone
+                btn.background = if (selected) {
+                    palette.buildSelectedKeyDrawable(fiveToneCorner, shadowPx)
+                } else {
+                    palette.buildFunctionKeyDrawable(fiveToneCorner, shadowPx)
+                }
+                btn.setTextColor(if (selected) palette.keySelectedText else palette.keyFuncText)
+                btn.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
             }
-            btn.setTextColor(if (selected) palette.keySelectedText else palette.keyFuncText)
-            btn.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
         }
 
         // Row 2 Right: Composing -> ic_refresh (Clear), Idle+undoable -> 復原, Idle -> 、
@@ -1987,7 +1999,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             keyRight2?.contentDescription = getString(R.string.cd_clear_or_punct)
         }
 
-        // Space key hint on both Row 4 variants
+        // Space key hint (update only the active row variant unless forced)
         val spaceText: String
         val spaceTextColor: Int
         val spaceSelected: Boolean
@@ -2010,8 +2022,9 @@ class Zhuyin9GridImeService : InputMethodService() {
                 spaceSelected = false
             }
         }
-        val spaceViews = listOfNotNull(keySpaceTen, keySpaceEleven)
-        for (sp in spaceViews) {
+        val activeSpace = if (activeLayoutPreset.isElevenKeyLayout) keySpaceEleven else keySpaceTen
+        val targets = if (force) listOfNotNull(keySpaceTen, keySpaceEleven) else listOfNotNull(activeSpace)
+        for (sp in targets) {
             sp.text = spaceText
             sp.setTextColor(spaceTextColor)
             sp.background = if (spaceSelected) {
@@ -2034,11 +2047,14 @@ class Zhuyin9GridImeService : InputMethodService() {
         var flickTriggered = false
         var flickSymbol: Char? = null
         var longPressTriggered = false
-        // Per-key pointer + long-press state: a second finger landing on
-        // another key before the first lifts (normal at typing speed) must
-        // not cancel or swallow this key. Previously only ACTION_DOWN/UP
-        // were handled, so ACTION_POINTER_DOWN/UP keys never registered.
+        // Per-key pointer + long-press + tentative-token state:
+        // Registers the digit IMMEDIATELY on ACTION_DOWN / ACTION_POINTER_DOWN
+        // (matching Gboard's zero-latency feel instead of waiting 60-110ms for lift).
+        // If the gesture turns into a flick or long-press, the exact token is
+        // replaced or removed by reference identity (===), keeping overlapping
+        // multi-touch taps strictly in finger-down order.
         var activePointerId = -1
+        var tentativeToken: InputToken.Digit? = null
         var longPressRunnable: Runnable? = null
 
         fun cancelOwnLongPress() {
@@ -2061,11 +2077,19 @@ class Zhuyin9GridImeService : InputMethodService() {
                     flickSymbol = null
                     longPressTriggered = false
 
+                    val tok = InputToken.Digit(keyCode)
+                    tentativeToken = if (onTentativeKeyDown(tok)) tok else null
+
                     val runnable = Runnable {
                         longPressRunnable = null
                         longPressTriggered = true
                         v.isPressed = false
                         dismissFlickPreviewPopup()
+                        val pending = tentativeToken
+                        tentativeToken = null
+                        if (pending != null) {
+                            removeTentativeToken(pending)
+                        }
                         performLongPressHaptic(v)
                         showSymbolPickerPopup(v, keyCode, preset)
                     }
@@ -2113,11 +2137,13 @@ class Zhuyin9GridImeService : InputMethodService() {
                     v.isPressed = false
                     dismissFlickPreviewPopup()
 
+                    val pending = tentativeToken
+                    tentativeToken = null
                     if (!longPressTriggered) {
                         val chosen = flickSymbol
                         if (flickTriggered && chosen != null) {
-                            onExactSymbolChosen(chosen)
-                        } else {
+                            replaceTentativeToken(pending, chosen)
+                        } else if (pending == null) {
                             onKeyCodeTapped(keyCode)
                         }
                     }
@@ -2128,15 +2154,22 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    // Gesture aborted by the system/parent: still register a
-                    // plain tap instead of silently dropping the keystroke.
                     val wasActive = activePointerId != -1
                     activePointerId = -1
                     cancelOwnLongPress()
                     v.isPressed = false
                     dismissFlickPreviewPopup()
-                    if (wasActive && !longPressTriggered && !flickTriggered) {
-                        onKeyCodeTapped(keyCode)
+                    val pending = tentativeToken
+                    tentativeToken = null
+                    if (wasActive && !longPressTriggered && pending == null) {
+                        val chosen = flickSymbol
+                        if (flickTriggered && chosen != null) {
+                            onExactSymbolChosen(chosen)
+                        } else {
+                            onKeyCodeTapped(keyCode)
+                        }
+                    } else if (wasActive && !longPressTriggered && flickTriggered && flickSymbol != null) {
+                        replaceTentativeToken(pending, flickSymbol!!)
                     }
                     flickTriggered = false
                     flickSymbol = null
@@ -2145,6 +2178,47 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
 
                 else -> false
+            }
+        }
+    }
+
+    private fun onTentativeKeyDown(token: InputToken.Digit): Boolean {
+        voiceController?.cancel()
+        if (inputTokens.size >= MAX_COMPOSING_TOKENS) return false
+        lastCommitUndo = null
+        lastClearedTokens = emptyList()
+        isCandidatesExpanded = false
+        inputTokens.add(token)
+        lockedReading = null
+        scheduleCandidatesRefresh()
+        return true
+    }
+
+    private fun replaceTentativeToken(token: InputToken.Digit?, symbol: Char) {
+        if (token != null) {
+            val idx = inputTokens.indexOfLast { it === token }
+            if (idx >= 0) {
+                lastCommitUndo = null
+                lastClearedTokens = emptyList()
+                isCandidatesExpanded = false
+                inputTokens[idx] = InputToken.ExactSymbol(symbol)
+                lockedReading = null
+                scheduleCandidatesRefresh()
+                return
+            }
+        }
+        onExactSymbolChosen(symbol)
+    }
+
+    private fun removeTentativeToken(token: InputToken.Digit) {
+        val idx = inputTokens.indexOfLast { it === token }
+        if (idx >= 0) {
+            inputTokens.removeAt(idx)
+            lockedReading = null
+            if (inputTokens.isEmpty()) {
+                clearComposingState(updateConnection = true)
+            } else {
+                scheduleCandidatesRefresh()
             }
         }
     }
@@ -3322,21 +3396,19 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
-        // Typing cancels any pending next-word association work.
+        // Typing cancels any pending next-word association or fuzzy follow-up work.
         associationGeneration++
         associationJob?.cancel()
         prefetchJob?.cancel()
+        fuzzyFollowUpJob?.cancel()
 
         // Update side keys immediately for zero visual latency
         updateDynamicSideKeys()
 
-        // Immediate composing feedback on key-down: show the composing
-        // strip/candidate bar and the raw zhuyin in the editor NOW, before
-        // the debounce + decode. Previously nothing visible changed until
-        // the query result landed (debounce + decode + render), which is
-        // exactly the "not following my finger" feel during bursts --
-        // Gboard updates the composing text synchronously per keystroke
-        // and lets candidates catch up.
+        // Immediate composing feedback on key-down: update the editor composing
+        // text synchronously (Gboard-style). Only render a temporary single-chip
+        // strip when transitioning from idle so mid-word typing never wipes all
+        // reading chips and triggers a redundant double measure/layout pass.
         if (!forceFullQuery) {
             val rawDisplay = buildRawTokenDisplay()
             if (rawDisplay.isNotEmpty() && rawDisplay != lastComposingTextSent) {
@@ -3345,10 +3417,13 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
             val ctx = themedContext
             if (ctx != null && currentMode == KeyboardMode.ZHUYIN) {
+                val stripWasHidden = barComposingStrip?.visibility != View.VISIBLE
                 setVisibilityIfChanged(barComposingStrip, View.VISIBLE)
                 setVisibilityIfChanged(barTopIdle, View.GONE)
                 setVisibilityIfChanged(barTopComposing, View.VISIBLE)
-                renderComposingPreviewStrip(ctx, currentPalette(), listOf(rawDisplay))
+                if (stripWasHidden || lastQueryResult.readings.isEmpty()) {
+                    renderComposingPreviewStrip(ctx, currentPalette(), listOf(rawDisplay))
+                }
             }
         }
 
@@ -3390,10 +3465,10 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun executeConflatedQuery(req: QueryRequest, onComplete: () -> Unit) {
         queryJob = serviceScope.launch {
+            var scheduleFuzzyFollowUp = false
             try {
                 if (req.gen != queryGeneration) return@launch
                 val startedNs = System.nanoTime()
-                val stageMs = StringBuilder()
                 val result = withContext(queryDispatcher) {
                     if (req.gen != queryGeneration) {
                         return@withContext QueryResult(emptyList(), emptyList(), false)
@@ -3413,19 +3488,17 @@ class Zhuyin9GridImeService : InputMethodService() {
                             serviceScope.launch {
                                 if (req.gen == queryGeneration) applyQueryResult(partial)
                             }
-                        },
-                        onStageTiming = { stage, ms ->
-                            if (stageMs.isNotEmpty()) stageMs.append(' ')
-                            stageMs.append(stage).append('=').append(ms)
                         }
                     )
                     mergeCustomPhraseCandidates(base, req.snapshotTokens)
                 }
-                android.util.Log.d(
-                    "ZhuyinLatency",
-                    "query tokens=${req.snapshotTokens.size} debounce=0 " +
-                        "ms=${(System.nanoTime() - startedNs) / 1_000_000} $stageMs"
-                )
+                val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
+                if (elapsedMs >= 16L) {
+                    android.util.Log.d(
+                        "ZhuyinLatency",
+                        "slow query tokens=${req.snapshotTokens.size} ms=$elapsedMs"
+                    )
+                }
                 if (req.gen != queryGeneration) return@launch
                 isQueryPending = false
                 applyQueryResult(result)
@@ -3438,17 +3511,22 @@ class Zhuyin9GridImeService : InputMethodService() {
                     snapshotAutoSeg = req.snapshotAutoSeg,
                     snapshotFullKb = req.snapshotFullKb
                 )
-                if (req.deferFuzzy && result.candidates.none {
-                        it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
-                    }
-                ) {
+                scheduleFuzzyFollowUp = req.deferFuzzy && result.candidates.none {
+                    it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
+                }
+            } finally {
+                // Release queryScheduler immediately BEFORE any delayed fuzzy
+                // retry so subsequent keystrokes never wait 200ms behind a sleep.
+                onComplete()
+            }
+            if (scheduleFuzzyFollowUp && req.gen == queryGeneration) {
+                fuzzyFollowUpJob?.cancel()
+                fuzzyFollowUpJob = serviceScope.launch {
                     delay(FUZZY_FILL_IN_DELAY_MS)
                     if (req.gen == queryGeneration && inputTokens == req.snapshotTokens) {
                         scheduleCandidatesRefresh(forceFullQuery = true)
                     }
                 }
-            } finally {
-                onComplete()
             }
         }
     }
@@ -3907,7 +3985,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             emptyCandidateHintView,
             if (candidates.isEmpty()) View.VISIBLE else View.GONE
         )
-        renderCandidatePool(candidates.map { it.entry.word }, boldFirst = true)
+        renderCandidatePoolFromCandidates(candidates, boldFirst = true)
 
         if (isCandidatesExpanded) {
             renderExpandedCandidateGrid(ctx, palette)
@@ -3927,25 +4005,44 @@ class Zhuyin9GridImeService : InputMethodService() {
         for (i in 0 until candidateTextPool.size) {
             val tv = candidateTextPool[i]
             if (i < count) {
-                val word = words[i]
-                if (lastCandidateTexts[i] != word) {
-                    lastCandidateTexts[i] = word
-                    tv.text = word
-                }
-                val bold = boldFirst && i == 0
-                if (lastCandidateBold[i] != bold) {
-                    lastCandidateBold[i] = bold
-                    tv.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
-                }
-                setVisibilityIfChanged(tv, View.VISIBLE)
-                if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.VISIBLE)
+                bindCandidatePoolSlot(i, tv, words[i], boldFirst && i == 0)
             } else {
-                if (lastCandidateTexts[i] != null) lastCandidateTexts[i] = null
-                setVisibilityIfChanged(tv, View.GONE)
-                if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.GONE)
+                clearCandidatePoolSlot(i, tv)
             }
         }
         scrollCandidates?.let { if (it.scrollX != 0) it.scrollTo(0, 0) }
+    }
+
+    private fun renderCandidatePoolFromCandidates(candidates: List<Candidate>, boldFirst: Boolean) {
+        val count = candidates.size.coerceAtMost(candidateTextPool.size)
+        for (i in 0 until candidateTextPool.size) {
+            val tv = candidateTextPool[i]
+            if (i < count) {
+                bindCandidatePoolSlot(i, tv, candidates[i].entry.word, boldFirst && i == 0)
+            } else {
+                clearCandidatePoolSlot(i, tv)
+            }
+        }
+        scrollCandidates?.let { if (it.scrollX != 0) it.scrollTo(0, 0) }
+    }
+
+    private fun bindCandidatePoolSlot(i: Int, tv: TextView, word: String, bold: Boolean) {
+        if (lastCandidateTexts[i] != word) {
+            lastCandidateTexts[i] = word
+            tv.text = word
+        }
+        if (lastCandidateBold[i] != bold) {
+            lastCandidateBold[i] = bold
+            tv.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
+        }
+        setVisibilityIfChanged(tv, View.VISIBLE)
+        if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.VISIBLE)
+    }
+
+    private fun clearCandidatePoolSlot(i: Int, tv: TextView) {
+        if (lastCandidateTexts[i] != null) lastCandidateTexts[i] = null
+        setVisibilityIfChanged(tv, View.GONE)
+        if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.GONE)
     }
 
     private fun renderComposingPreviewStrip(
@@ -3983,11 +4080,17 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
             }
             readingChipPool.add(chip)
+            lastReadingTexts.add(null)
+            lastReadingStates.add(-1)
             readingsBox.addView(chip)
         }
 
         val count = readings.size
         val lockedBgCorner = dpFloat(10)
+        val themeChanged = lastReadingThemeBg != palette.keyboardBg
+        if (themeChanged) {
+            lastReadingThemeBg = palette.keyboardBg
+        }
 
         for (i in 0 until readingChipPool.size) {
             val chip = readingChipPool[i]
@@ -3995,11 +4098,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                 val reading = readings[i]
                 val isLocked = reading == lockedReading
                 val isActive = isLocked || (lockedReading == null && i == 0)
-                // Diffed: unchanged chips skip text/typeface/color and the
-                // locked-chip drawable allocation entirely.
-                val stateTag = "$reading|${if (isLocked) 2 else if (isActive) 1 else 0}|${palette.keyboardBg}"
-                if (chip.tag != stateTag) {
-                    chip.tag = stateTag
+                val stateCode = if (isLocked) 2 else if (isActive) 1 else 0
+                // Zero-allocation diff: unchanged chips skip text/typeface/color
+                // and locked-chip drawable allocation entirely.
+                if (themeChanged || lastReadingTexts[i] != reading || lastReadingStates[i] != stateCode) {
+                    lastReadingTexts[i] = reading
+                    lastReadingStates[i] = stateCode
                     chip.setTag(R.id.container_composing_readings, reading)
                     chip.text = reading
                     chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
