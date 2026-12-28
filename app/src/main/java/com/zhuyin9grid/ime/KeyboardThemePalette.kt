@@ -490,12 +490,11 @@ data class KeyboardThemePalette(
                 setLayerInset(0, sideInset, 0, sideInset, 0)
                 setLayerInset(1, 0, 0, 0, effectiveShadowPx)
             }
-            val mask = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = radius
-                setColor(Color.WHITE)
-            }
-            return RippleDrawable(ColorStateList.valueOf(ripple), layered, mask)
+            // No RippleDrawable on keycaps: ripple runs a ~200ms enter/exit
+            // animation with repeated redraws on every tap, which reads as
+            // mushy/not-following-the-finger during fast bursts. Gboard-style
+            // keycaps use an instant pressed-state color swap only.
+            return layered
         }
     }
 }

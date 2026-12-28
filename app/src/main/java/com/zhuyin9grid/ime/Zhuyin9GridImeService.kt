@@ -117,6 +117,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val dictionaryLoadFallback = Runnable { startDictionaryLoad() }
     private var queryGeneration: Long = 0L
     private var isQueryPending: Boolean = false
+    private var lastComposingTextSent: String? = null
 
     private var themedContext: Context? = null
     private var activePalette: KeyboardThemePalette? = null
@@ -3077,7 +3078,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         updateVoiceButtonVisual()
     }
 
-    private fun scheduleCandidatesRefresh() {
+    private fun scheduleCandidatesRefresh(forceFullQuery: Boolean = false) {
         if (inputTokens.isEmpty()) {
             clearComposingState(updateConnection = true)
             return
@@ -3089,6 +3090,28 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         // Update side keys immediately for zero visual latency
         updateDynamicSideKeys()
+
+        // Immediate composing feedback on key-down: show the composing
+        // strip/candidate bar and the raw zhuyin in the editor NOW, before
+        // the debounce + decode. Previously nothing visible changed until
+        // the query result landed (debounce + decode + render), which is
+        // exactly the "not following my finger" feel during bursts --
+        // Gboard updates the composing text synchronously per keystroke
+        // and lets candidates catch up.
+        if (!forceFullQuery) {
+            val rawDisplay = buildRawTokenDisplay()
+            if (rawDisplay.isNotEmpty() && rawDisplay != lastComposingTextSent) {
+                lastComposingTextSent = rawDisplay
+                currentInputConnection?.setComposingText(rawDisplay, 1)
+            }
+            val ctx = themedContext
+            if (ctx != null && currentMode == KeyboardMode.ZHUYIN) {
+                setVisibilityIfChanged(barComposingStrip, View.VISIBLE)
+                setVisibilityIfChanged(barTopIdle, View.GONE)
+                setVisibilityIfChanged(barTopComposing, View.VISIBLE)
+                renderComposingPreviewStrip(ctx, currentPalette(), listOf(rawDisplay))
+            }
+        }
 
         val snapshotTokens = inputTokens.toList()
         val snapshotLocked = lockedReading
@@ -3107,11 +3130,18 @@ class Zhuyin9GridImeService : InputMethodService() {
         // stay immediate: a tone anchor completes a syllable, and
         // Space/Enter go through ensureQueryUpToDate with no debounce.
         val nowNs = System.nanoTime()
-        val rapidTyping = lastKeystrokeNs != 0L &&
+        val rapidTyping = !forceFullQuery && lastKeystrokeNs != 0L &&
             (nowNs - lastKeystrokeNs) / 1_000_000 < RAPID_TYPING_WINDOW_MS
         lastKeystrokeNs = nowNs
         val syllableComplete = snapshotTokens.lastOrNull() is InputToken.ToneAnchor
         val debounceMs = if (rapidTyping && !syllableComplete) QUERY_DEBOUNCE_MS else 0L
+        // Fast path during bursts: adjacent-key fuzzy correction runs
+        // recursive variant queries and is the most expensive stage when
+        // nothing matches exactly. Skip it on the burst pass (exact /
+        // Viterbi / partial / prefix / initials / order still run), then
+        // re-run the full query once the user pauses, so correction
+        // candidates still appear before selection.
+        val deferFuzzy = rapidTyping && snapshotFuzzy && !syllableComplete
 
         queryJob = serviceScope.launch {
             if (debounceMs > 0) delay(debounceMs)
@@ -3130,7 +3160,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     maxResults = CANDIDATE_POOL_SIZE,
                     previousCommittedWord = snapshotPrev,
                     autoSegment = snapshotAutoSeg,
-                    enableFuzzyCorrection = snapshotFuzzy,
+                    enableFuzzyCorrection = snapshotFuzzy && !deferFuzzy,
                     useFullKeyboard = snapshotFullKb,
                     previousPreviousCommittedWord = snapshotPrev2,
                     shouldContinue = { gen == queryGeneration },
@@ -3156,6 +3186,18 @@ class Zhuyin9GridImeService : InputMethodService() {
             if (gen != queryGeneration) return@launch
             isQueryPending = false
             applyQueryResult(result)
+            if (deferFuzzy && result.candidates.none {
+                    it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
+                }
+            ) {
+                // Burst pass skipped fuzzy correction and nothing matched
+                // exactly: if the user pauses here, fill in correction
+                // candidates with one full re-query.
+                delay(FUZZY_FILL_IN_DELAY_MS)
+                if (gen == queryGeneration && inputTokens == snapshotTokens) {
+                    scheduleCandidatesRefresh(forceFullQuery = true)
+                }
+            }
         }
     }
 
@@ -3267,7 +3309,10 @@ class Zhuyin9GridImeService : InputMethodService() {
             result.readings.isNotEmpty() -> result.readings.first()
             else -> buildRawTokenDisplay()
         }
-        currentInputConnection?.setComposingText(composingPreview, 1)
+        if (composingPreview != lastComposingTextSent) {
+            lastComposingTextSent = composingPreview
+            currentInputConnection?.setComposingText(composingPreview, 1)
+        }
 
         updateDynamicSideKeys()
         renderTopBarsAndCandidates()
@@ -3275,16 +3320,26 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun commitCandidate(candidate: Candidate) {
         currentInputConnection?.commitText(candidate.entry.word, 1)
+        lastComposingTextSent = null
         val committedTail = candidate.segments.lastOrNull()?.word ?: candidate.entry.word
         if (learningAllowed) {
             val selectedRank = lastQueryResult.candidates.indexOf(candidate)
                 .coerceAtLeast(0)
-            engine.recordCandidateSelection(
-                candidate = candidate,
-                previousCommittedWord = lastCommittedWord,
-                previousPreviousCommittedWord = secondLastCommittedWord,
-                selectedRank = selectedRank
-            )
+            // Learning writes off the main thread: increments take the
+            // store lock (which the debounced JSON save also holds while
+            // building), so doing them synchronously in the tap handler
+            // can hitch selection. Personal scores may lag one query --
+            // invisible -- while the tap stays instant.
+            val learnPrev = lastCommittedWord
+            val learnPrev2 = secondLastCommittedWord
+            serviceScope.launch(Dispatchers.Default) {
+                engine.recordCandidateSelection(
+                    candidate = candidate,
+                    previousCommittedWord = learnPrev,
+                    previousPreviousCommittedWord = learnPrev2,
+                    selectedRank = selectedRank
+                )
+            }
             // Shift trigram context by the segment chain just committed.
             val words = candidate.segments.map { it.word }
             secondLastCommittedWord = when {
@@ -3316,11 +3371,13 @@ class Zhuyin9GridImeService : InputMethodService() {
             val prev = lastCommittedWord
             val prev2 = secondLastCommittedWord
             if (!prev.isNullOrEmpty()) {
-                userDictStore.incrementBigramCount(prev, word)
-                if (!prev2.isNullOrEmpty()) {
-                    userDictStore.incrementTrigramCount(prev2, prev, word)
+                serviceScope.launch(Dispatchers.Default) {
+                    userDictStore.incrementBigramCount(prev, word)
+                    if (!prev2.isNullOrEmpty()) {
+                        userDictStore.incrementTrigramCount(prev2, prev, word)
+                    }
+                    engine.invalidateCache()
                 }
-                engine.invalidateCache()
             }
             secondLastCommittedWord = prev
             lastCommittedWord = word
@@ -3396,6 +3453,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         isCandidatesExpanded = false
         lastQueryResult = QueryResult(emptyList(), emptyList(), false)
         nextWordAssociations = keepAssociations
+        lastComposingTextSent = null
         if (updateConnection) {
             currentInputConnection?.setComposingText("", 1)
             currentInputConnection?.finishComposingText()
@@ -3511,11 +3569,16 @@ class Zhuyin9GridImeService : InputMethodService() {
         scrollCandidates?.let { if (it.scrollX != 0) it.scrollTo(0, 0) }
     }
 
-    private fun renderComposingPreviewStrip(ctx: Context, palette: KeyboardThemePalette) {
+    private fun renderComposingPreviewStrip(
+        ctx: Context,
+        palette: KeyboardThemePalette,
+        overrideReadings: List<String>? = null
+    ) {
         val hasFilter = lockedReading != null || trailingToneAnchor() != ZhuyinTone.ANY
         setVisibilityIfChanged(resetFilterChipView, if (hasFilter) View.VISIBLE else View.GONE)
 
-        val readings = lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
+        val readings = overrideReadings
+            ?: lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
         // Dynamically grow pool if needed so NO valid reading is ever truncated
         val readingsBox = containerComposingReadings
         while (readingChipPool.size < readings.size && readingsBox != null) {
@@ -3703,6 +3766,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         // one-frame-ish idle pause. Tone/space/enter stay immediate.
         private const val RAPID_TYPING_WINDOW_MS = 120L
         private const val QUERY_DEBOUNCE_MS = 24L
+        private const val FUZZY_FILL_IN_DELAY_MS = 200L
 
     }
 }
