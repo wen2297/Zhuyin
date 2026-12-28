@@ -494,6 +494,9 @@ class ZhuyinEngine(
         }
 
         val layout = currentLayout
+        // Fuzzy correction never runs with a locked reading, so the flag
+        // must not split the cache key there.
+        val effectiveFuzzy = enableFuzzyCorrection && lockedReading == null
         val cacheKey = buildQueryCacheKey(
             layout = layout,
             tokens = tokens,
@@ -502,12 +505,41 @@ class ZhuyinEngine(
             maxResults = maxResults,
             previousCommittedWord = previousCommittedWord,
             autoSegment = autoSegment,
-            enableFuzzyCorrection = enableFuzzyCorrection,
+            enableFuzzyCorrection = effectiveFuzzy,
             useFullKeyboard = useFullKeyboard,
             previousPreviousCommittedWord = previousPreviousCommittedWord
         )
         synchronized(cacheLock) {
             queryCache[cacheKey]?.let { return it }
+            // Fuzzy on/off equivalence (9-grid): the correction stage only
+            // runs when the base result is empty, so a non-empty fuzzy-off
+            // result is bit-identical to the fuzzy-on result, and a
+            // fuzzy-on result that needed no correction equals fuzzy-off.
+            // This is what makes idle next-key prefetch (fuzzy off, burst
+            // parameters) actually hit after a pause, when the real query
+            // runs with fuzzy on -- previously the cache keys differed and
+            // every prefetched result was recomputed.
+            val exactModeApprox = useFullKeyboard ||
+                (tokens.any { it is InputToken.ExactSymbol } &&
+                    tokens.none { it is InputToken.Digit })
+            if (!exactModeApprox && lockedReading == null) {
+                val altKey = buildQueryCacheKey(
+                    layout = layout,
+                    tokens = tokens,
+                    toneFilter = toneFilter,
+                    lockedReading = lockedReading,
+                    maxResults = maxResults,
+                    previousCommittedWord = previousCommittedWord,
+                    autoSegment = autoSegment,
+                    enableFuzzyCorrection = !effectiveFuzzy,
+                    useFullKeyboard = useFullKeyboard,
+                    previousPreviousCommittedWord = previousPreviousCommittedWord
+                )
+                val alt = queryCache[altKey]
+                if (alt != null && alt.candidates.isNotEmpty() && !alt.isFuzzyCorrected) {
+                    return alt
+                }
+            }
         }
 
         // autoSegment only gates partial-prefix candidates below; ParsedInput
@@ -633,10 +665,11 @@ class ZhuyinEngine(
         if (parsed.phoneticLength >= 2) {
             val maxPrefix = minOf(parsed.phoneticLength - 1, 8)
             // One batch round-trip for all prefixes instead of up to 8
-            // separate SQL queries per keystroke (exact mode keeps the
-            // per-prefix path; its readings are longer and rarer).
+            // separate SQL queries per keystroke, both modes.
             val prefixBatch: Map<String, List<DictHit>> = if (isExactMode) {
-                emptyMap()
+                dictLookup.queryByBaseReadings(
+                    (1..maxPrefix).map { parsed.phoneticString.substring(0, it) }, 12
+                )
             } else {
                 dictLookup.queryByGridCodes(
                     (1..maxPrefix).map { parsed.digitString.substring(0, it) }, 12
@@ -646,7 +679,7 @@ class ZhuyinEngine(
                 if (!autoSegment && !parsed.hardBreaks[prefixEnd]) continue
                 if (parsed.crossesManualBreak(0, prefixEnd)) continue
                 val subHits = if (isExactMode) {
-                    dictLookup.queryByBaseReading(parsed.phoneticString.substring(0, prefixEnd), 12)
+                    prefixBatch[parsed.phoneticString.substring(0, prefixEnd)] ?: emptyList()
                 } else {
                     prefixBatch[parsed.digitString.substring(0, prefixEnd)] ?: emptyList()
                 }
@@ -999,8 +1032,9 @@ class ZhuyinEngine(
         if (variants.isEmpty()) return
 
         val hitsByCode: Map<String, List<DictHit>> = if (isExactMode) {
-            variants.map { it.code }.distinct()
-                .associateWith { dictLookup.queryByBaseReading(it, ORDER_TOLERANT_QUERY_LIMIT) }
+            dictLookup.queryByBaseReadings(
+                variants.map { it.code }, ORDER_TOLERANT_QUERY_LIMIT
+            )
         } else {
             dictLookup.queryByGridCodes(
                 variants.map { it.code }, ORDER_TOLERANT_QUERY_LIMIT

@@ -64,6 +64,13 @@ interface DictLookup {
 
     fun queryByBaseReading(baseReading: String, limit: Int = 40): List<DictHit>
 
+    /** Batch variant for 41-key Viterbi span prefetch / partial prefixes. */
+    fun queryByBaseReadings(
+        readings: Collection<String>,
+        limit: Int = 12
+    ): Map<String, List<DictHit>> =
+        readings.associateWith { queryByBaseReading(it, limit) }
+
     /**
      * Reading-prefix completions for exact-symbol (41-key / flick) input:
      * entries whose toneless reading is longer than [prefix] and starts
@@ -392,6 +399,31 @@ class SqliteDictStore(context: Context) : DictLookup {
     override fun queryByGridCodes(
         codes: Collection<String>,
         limit: Int
+    ): Map<String, List<DictHit>> =
+        queryByCodesBatch(activeGridColumn, activeGridColumn, codes, limit)
+
+    override fun queryByBaseReadings(
+        readings: Collection<String>,
+        limit: Int
+    ): Map<String, List<DictHit>> =
+        // Cache prefix matches queryByBaseReadingLocked's "base|..." keys
+        // so single and batch lookups share entries.
+        queryByCodesBatch("base_reading", "base", readings, limit)
+
+    /**
+     * One UNION ALL of per-code index lookups, each with its own LIMIT.
+     * The previous single IN (...) query had no LIMIT: short span codes
+     * match hundreds of rows, so SQLite sorted thousands of rows through
+     * a temp B-tree and the cursor walked all of them just to keep
+     * `limit` per code -- that was the per-keystroke latency. Each branch
+     * here walks the (code, freq DESC) covering index and stops at
+     * `limit` rows. [column] is an internal sanitized identifier only.
+     */
+    private fun queryByCodesBatch(
+        column: String,
+        cachePrefix: String,
+        codes: Collection<String>,
+        limit: Int
     ): Map<String, List<DictHit>> = rwLock.read {
         val distinct = codes.filter { it.isNotEmpty() }.distinct()
         if (distinct.isEmpty() || limit <= 0) return@read emptyMap()
@@ -401,21 +433,14 @@ class SqliteDictStore(context: Context) : DictLookup {
         val missing = ArrayList<String>()
         synchronized(gridQueryCache) {
             for (code in distinct) {
-                val cached = gridQueryCache["$activeGridColumn|$code|$limit"]
+                val cached = gridQueryCache["$cachePrefix|$code|$limit"]
                 if (cached != null) out[code] = cached else missing.add(code)
             }
         }
         if (missing.isNotEmpty()) {
             runCatching {
-                // One UNION ALL of per-code index lookups, each with its own
-                // LIMIT. The previous single IN (...) query had no LIMIT:
-                // short span codes match hundreds of rows, so SQLite sorted
-                // thousands of rows through a temp B-tree and the cursor
-                // walked all of them just to keep `limit` per code -- that
-                // was the per-keystroke latency. Each branch here walks the
-                // (code, freq DESC) index and stops at `limit` rows.
                 val branch = "SELECT * FROM (SELECT ? AS qcode, word, reading, freq FROM entries " +
-                    "WHERE $activeGridColumn = ? ORDER BY freq DESC LIMIT ?)"
+                    "WHERE $column = ? ORDER BY freq DESC LIMIT ?)"
                 val sql = missing.joinToString(" UNION ALL ") { branch }
                 val args = ArrayList<String>(missing.size * 3)
                 for (code in missing) {
@@ -434,7 +459,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                 synchronized(gridQueryCache) {
                     for (code in missing) {
                         val hits = grouped[code] ?: emptyList()
-                        gridQueryCache["$activeGridColumn|$code|$limit"] = hits
+                        gridQueryCache["$cachePrefix|$code|$limit"] = hits
                         out[code] = hits
                     }
                 }

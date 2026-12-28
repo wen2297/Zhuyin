@@ -884,4 +884,35 @@ class ZhuyinEngineTest {
         }
         assertEquals("今天", last?.candidates?.firstOrNull()?.entry?.word)
     }
+
+    @Test
+    fun fuzzyOffPrefetchResultServesFuzzyOnQueryFromCache() {
+        // Idle prefetch computes with fuzzy off; after the pause the real
+        // 9-grid query runs with fuzzy on. The correction stage only runs
+        // on an empty base result, so a non-empty prefetched result must
+        // be served from cache instead of recomputing the whole query.
+        var exactQueries = 0
+        val counting = object : DictLookup by FakeDictLookup(sampleHits()) {
+            override fun queryByGridCode(code: String, limit: Int): List<DictHit> {
+                exactQueries++
+                return FakeDictLookup(sampleHits()).queryByGridCode(code, limit)
+            }
+        }
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            dictLookup = counting
+        )
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val tokens = preset.encodeZhuyin("ㄋㄧˇㄏㄠˇ").map { InputToken.Digit(it) }
+        val prefetched = engine.query(tokens, enableFuzzyCorrection = false)
+        assertTrue(prefetched.candidates.isNotEmpty())
+        val afterPrefetch = exactQueries
+        val real = engine.query(tokens, enableFuzzyCorrection = true)
+        assertEquals(
+            prefetched.candidates.map { it.entry.word },
+            real.candidates.map { it.entry.word }
+        )
+        assertEquals("fuzzy-on query must hit the prefetched cache entry",
+            afterPrefetch, exactQueries)
+    }
 }

@@ -232,8 +232,10 @@ class ViterbiDecoder(
                 )
             }
         }
+        // 41-key spans batch too: per-span queryByBaseReading was up to
+        // ~78 cursor round-trips on a long exact-symbol burst.
         val prefetched: Map<String, List<DictHit>> = if (exactMode) {
-            spanCodes.distinct().associateWith { lookup.queryByBaseReading(it, EDGE_QUERY_LIMIT) }
+            lookup.queryByBaseReadings(spanCodes, EDGE_QUERY_LIMIT)
         } else {
             lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
         }

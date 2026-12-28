@@ -3203,6 +3203,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             scheduleNextKeyPrefetch(
                 gen = gen,
                 snapshotTokens = snapshotTokens,
+                snapshotLocked = snapshotLocked,
                 snapshotPrev = snapshotPrev,
                 snapshotPrev2 = snapshotPrev2,
                 snapshotAutoSeg = snapshotAutoSeg,
@@ -3226,25 +3227,57 @@ class Zhuyin9GridImeService : InputMethodService() {
     /**
      * Idle next-key prefetch: the user types 4-5 characters in a burst,
      * pauses to look, then continues. During that pause, precompute the
-     * query result for every possible next nine-grid key into the engine
-     * query cache, so the next keystroke is a cache hit instead of a
-     * decode. Guards: only after [PREFETCH_IDLE_MS] with no new keystroke
-     * (generation unchanged), nine-grid only (41-key has 37+ next symbols),
-     * background-priority thread, generation re-checked between keys, and
-     * the burst fast-path parameters (fuzzy off) so the cache key matches
-     * the rapid-typing query that actually needs the latency. Speculative
-     * results are identical to computing on demand; ranking is untouched.
+     * query result for every plausible next key into the engine query
+     * cache, so the next keystroke is a cache hit instead of a decode.
+     * Guards: only after [PREFETCH_IDLE_MS] with no new keystroke
+     * (generation unchanged), background-priority thread, generation
+     * re-checked between keys, burst fast-path parameters (fuzzy off;
+     * the engine cache treats fuzzy on/off as equivalent when the base
+     * result is non-empty, so the pause-then-type query still hits).
+     * Speculative results are identical to computing on demand; ranking
+     * is untouched.
+     *
+     * Nine-grid: 11 digit keys + 4 tone anchors. 41-key: next symbols
+     * pruned by the valid-syllable table -- continuations of the current
+     * syllable fragment plus tone anchors, capped; after a tone anchor
+     * the next symbol is unconstrained (37 options) and prefetch skips.
      */
     private fun scheduleNextKeyPrefetch(
         gen: Long,
         snapshotTokens: List<InputToken>,
+        snapshotLocked: String?,
         snapshotPrev: String?,
         snapshotPrev2: String?,
         snapshotAutoSeg: Boolean,
         snapshotFullKb: Boolean
     ) {
-        if (snapshotFullKb || snapshotTokens.size < 2) return
-        if (snapshotTokens.any { it !is InputToken.Digit }) return
+        if (snapshotTokens.size < 2) return
+        val nextTokens: List<InputToken> = if (snapshotFullKb) {
+            // Current syllable fragment: exact symbols since the last
+            // tone anchor / manual break.
+            val fragment = StringBuilder()
+            for (token in snapshotTokens) {
+                when (token) {
+                    is InputToken.ExactSymbol -> fragment.append(token.symbol)
+                    is InputToken.ToneAnchor, InputToken.SyllableBreak ->
+                        fragment.setLength(0)
+                    is InputToken.Digit -> return
+                }
+            }
+            if (fragment.isEmpty()) return
+            val frag = fragment.toString()
+            val continuations = ZhuyinLayout.ALL_37_SYMBOLS.filter { symbol ->
+                ValidSyllables.isValidPrefix(frag + symbol)
+            }
+            if (continuations.size > PREFETCH_MAX_NEXT) return
+            continuations.map { InputToken.ExactSymbol(it) } +
+                PREFETCH_TONES.map { InputToken.ToneAnchor(it) }
+        } else {
+            if (snapshotTokens.any { it is InputToken.ExactSymbol }) return
+            ('0'..'9').map { InputToken.Digit(it) } +
+                InputToken.Digit('A') +
+                PREFETCH_TONES.map { InputToken.ToneAnchor(it) }
+        }
         prefetchJob?.cancel()
         prefetchJob = serviceScope.launch {
             delay(PREFETCH_IDLE_MS)
@@ -3253,32 +3286,17 @@ class Zhuyin9GridImeService : InputMethodService() {
                 android.os.Process.setThreadPriority(
                     android.os.Process.THREAD_PRIORITY_BACKGROUND
                 )
-                for (code in '0'..'9') {
+                for (next in nextTokens) {
                     if (gen != queryGeneration) return@withContext
                     engine.query(
-                        tokens = snapshotTokens + InputToken.Digit(code),
+                        tokens = snapshotTokens + next,
                         toneFilter = ZhuyinTone.ANY,
-                        lockedReading = null,
+                        lockedReading = snapshotLocked,
                         maxResults = CANDIDATE_POOL_SIZE,
                         previousCommittedWord = snapshotPrev,
                         autoSegment = snapshotAutoSeg,
                         enableFuzzyCorrection = false,
-                        useFullKeyboard = false,
-                        previousPreviousCommittedWord = snapshotPrev2,
-                        shouldContinue = { gen == queryGeneration }
-                    )
-                }
-                // 'A' is the 11th branch key in some layouts.
-                if (gen == queryGeneration) {
-                    engine.query(
-                        tokens = snapshotTokens + InputToken.Digit('A'),
-                        toneFilter = ZhuyinTone.ANY,
-                        lockedReading = null,
-                        maxResults = CANDIDATE_POOL_SIZE,
-                        previousCommittedWord = snapshotPrev,
-                        autoSegment = snapshotAutoSeg,
-                        enableFuzzyCorrection = false,
-                        useFullKeyboard = false,
+                        useFullKeyboard = snapshotFullKb,
                         previousPreviousCommittedWord = snapshotPrev2,
                         shouldContinue = { gen == queryGeneration }
                     )
@@ -3843,6 +3861,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val TRANSLATE_CONTEXT_CHAR_LIMIT = 200
         private const val CANDIDATE_POOL_SIZE = 22
         private const val PREFETCH_IDLE_MS = 150L
+        private const val PREFETCH_MAX_NEXT = 16
+        private val PREFETCH_TONES = listOf(
+            ZhuyinTone.SECOND, ZhuyinTone.THIRD, ZhuyinTone.FOURTH, ZhuyinTone.NEUTRAL
+        )
         private const val READING_POOL_SIZE = 32
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
