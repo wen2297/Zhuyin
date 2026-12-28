@@ -98,9 +98,7 @@ data class KeyboardThemePalette(
             fill = keyPrimaryBg,
             pressed = keyPrimaryPressed,
             shadow = keyPrimaryShadow,
-            ripple = rippleColor,
-            cornerPx = cornerPx,
-            shadowPx = shadowPx
+            cornerPx = cornerPx
         )
 
     fun buildFunctionKeyDrawable(cornerPx: Float, shadowPx: Int): Drawable =
@@ -108,9 +106,7 @@ data class KeyboardThemePalette(
             fill = keyFuncBg,
             pressed = keyFuncPressed,
             shadow = keyFuncShadow,
-            ripple = rippleColor,
-            cornerPx = cornerPx,
-            shadowPx = shadowPx
+            cornerPx = cornerPx
         )
 
     fun buildSelectedKeyDrawable(cornerPx: Float, shadowPx: Int): Drawable =
@@ -118,9 +114,7 @@ data class KeyboardThemePalette(
             fill = keySelectedBg,
             pressed = keyAccentBg,
             shadow = keyFuncShadow,
-            ripple = rippleColor,
-            cornerPx = cornerPx,
-            shadowPx = shadowPx
+            cornerPx = cornerPx
         )
 
     fun buildAccentKeyDrawable(cornerPx: Float, shadowPx: Int): Drawable =
@@ -128,9 +122,7 @@ data class KeyboardThemePalette(
             fill = keyAccentBg,
             pressed = keyAccentPressed,
             shadow = keyAccentShadow,
-            ripple = ColorUtils.setAlphaComponent(keyAccentText, 0x30),
-            cornerPx = cornerPx,
-            shadowPx = shadowPx
+            cornerPx = cornerPx
         )
 
     fun buildToolbarButtonDrawable(active: Boolean, cornerPx: Float): Drawable {
@@ -437,9 +429,7 @@ data class KeyboardThemePalette(
             fill: Int,
             pressed: Int,
             shadow: Int,
-            ripple: Int,
-            cornerPx: Float,
-            shadowPx: Int
+            cornerPx: Float
         ): Drawable {
             // Modern keycap silhouette: grow the caller's corner (10dp in the
             // service) to roughly 13-14dp, and make the drop shadow thinner

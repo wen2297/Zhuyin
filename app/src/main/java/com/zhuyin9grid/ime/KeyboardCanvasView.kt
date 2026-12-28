@@ -40,13 +40,16 @@ class KeyboardCanvasView @JvmOverloads constructor(
         val role: KeyRole,
         val textSizeSp: Float,
         val isSpacebar: Boolean = false,
-        val flickSymbols: String? = null
+        val flickSymbols: String? = null,
+        val iconRes: Int = 0,
+        val isRepeatable: Boolean = false
     ) {
         fun toBounds(): KeyBounds = KeyBounds(id, rect.left, rect.top, rect.right, rect.bottom)
     }
 
     interface Listener {
         fun onKeyTap(key: CanvasKey)
+        fun onKeyRepeat(key: CanvasKey) {}
         fun onKeyFlick(key: CanvasKey, direction: ZhuyinLayout.FlickDirection, symbol: Char)
         fun onKeyLongPress(key: CanvasKey)
         fun onCursorScrub(steps: Int) // negative = left, positive = right
@@ -65,6 +68,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private var keys: List<CanvasKey> = emptyList()
     private var keyBounds: List<KeyBounds> = emptyList()
     private var keyById: Map<String, CanvasKey> = emptyMap()
+    private var layoutProvider: ((width: Int, height: Int) -> List<CanvasKey>)? = null
 
     private var offscreenBitmap: Bitmap? = null
     private var offscreenCanvas: Canvas? = null
@@ -104,7 +108,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
         var scrubAccumPx: Float = 0f,
         var flickDirection: ZhuyinLayout.FlickDirection? = null,
         var longPressFired: Boolean = false,
-        var longPressRunnable: Runnable? = null
+        var repeatStarted: Boolean = false,
+        var longPressRunnable: Runnable? = null,
+        var repeatRunnable: Runnable? = null
     )
 
     private val activePointers = LinkedHashMap<Int, PointerState>()
@@ -130,9 +136,24 @@ class KeyboardCanvasView @JvmOverloads constructor(
         invalidate()
     }
 
+    fun setLayoutProvider(provider: (width: Int, height: Int) -> List<CanvasKey>) {
+        layoutProvider = provider
+        if (width > 0 && height > 0) {
+            setKeys(provider(width, height))
+        }
+    }
+
+    fun rebuildLayout() {
+        val provider = layoutProvider ?: return
+        if (width > 0 && height > 0) {
+            setKeys(provider(width, height))
+        }
+    }
+
     fun clearPressedStates() {
         for (state in activePointers.values) {
             state.longPressRunnable?.let { removeCallbacks(it) }
+            state.repeatRunnable?.let { removeCallbacks(it) }
         }
         if (activePointers.isNotEmpty()) {
             activePointers.clear()
@@ -144,6 +165,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
         super.onSizeChanged(w, h, oldw, oldh)
         if (w != oldw || h != oldh) {
             releaseBitmap()
+            layoutProvider?.let { provider ->
+                if (w > 0 && h > 0) {
+                    keys = provider(w, h)
+                    keyBounds = keys.map { it.toBounds() }
+                    keyById = keys.associateBy { it.id }
+                }
+            }
             bitmapDirty = true
         }
     }
@@ -243,7 +271,27 @@ class KeyboardCanvasView @JvmOverloads constructor(
             borderPaint
         )
 
-        // Centered label
+        // Centered vector icon or text label
+        if (key.iconRes != 0) {
+            val drawable = androidx.core.content.ContextCompat.getDrawable(context, key.iconRes)?.mutate()
+            if (drawable != null) {
+                val iconTint = when (key.role) {
+                    KeyRole.ACCENT -> palette.keyAccentIconTint
+                    KeyRole.SELECTED -> palette.keySelectedText
+                    KeyRole.FUNCTION -> palette.keyFuncIconTint
+                    KeyRole.PRIMARY -> palette.keyPrimaryText
+                }
+                val iconSize = (22f * density).toInt()
+                    .coerceAtMost(((r.height() * 0.56f).toInt()).coerceAtLeast(1))
+                val cx = r.centerX().toInt()
+                val cy = (r.centerY() + topOffset).toInt()
+                val half = iconSize / 2
+                drawable.setBounds(cx - half, cy - half, cx + half, cy + half)
+                drawable.setTint(iconTint)
+                drawable.draw(canvas)
+                return
+            }
+        }
         textPaint.color = textColor
         textPaint.textSize = spToPx(key.textSizeSp)
         val fm = textPaint.fontMetrics
@@ -325,7 +373,18 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     lastX = x,
                     lastY = y
                 )
-                if (!key.isSpacebar) {
+                if (key.isRepeatable) {
+                    val repeatTick = object : Runnable {
+                        override fun run() {
+                            val active = activePointers[pointerId] ?: return
+                            active.repeatStarted = true
+                            listener?.onKeyRepeat(active.key)
+                            postDelayed(this, REPEAT_INTERVAL_MS)
+                        }
+                    }
+                    state.repeatRunnable = repeatTick
+                    postDelayed(repeatTick, REPEAT_INITIAL_DELAY_MS)
+                } else if (!key.isSpacebar) {
                     val lpRunnable = Runnable {
                         val active = activePointers[pointerId] ?: return@Runnable
                         if (!active.isScrubbing && active.flickDirection == null && !active.longPressFired) {
@@ -399,9 +458,10 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 val pointerId = event.getPointerId(actionIndex)
                 val state = activePointers.remove(pointerId) ?: return true
                 state.longPressRunnable?.let { removeCallbacks(it) }
+                state.repeatRunnable?.let { removeCallbacks(it) }
                 if (state.isScrubbing) {
                     listener?.onSpaceScrubStateChanged(false)
-                } else if (!state.longPressFired) {
+                } else if (!state.longPressFired && !state.repeatStarted) {
                     val dir = state.flickDirection
                     val syms = state.key.flickSymbols
                     if (dir != null && syms != null && dir.symbolIndex in syms.indices) {
@@ -437,5 +497,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     companion object {
         private const val LONG_PRESS_DELAY_MS = 380L
+        private const val REPEAT_INITIAL_DELAY_MS = 420L
+        private const val REPEAT_INTERVAL_MS = 70L
     }
 }

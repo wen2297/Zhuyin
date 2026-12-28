@@ -245,4 +245,45 @@ class UserDictionaryStoreTest {
         assertEquals(1, store.getUnigramCount("常選", "ㄔㄤˊㄒㄩㄢˇ"))
         assertEquals(1, store.getBigramCount("很", "常選"))
     }
+
+    @Test
+    fun weightedDecrementAndTrigramRollbackRemoveZeroedEntriesCleanly() {
+        val file = File(tempFolder.newFolder("lexicon_wrollback"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+
+        store.incrementUnigramCount("今天", "ㄐㄧㄣㄊㄧㄢ", weight = 2)
+        store.incrementUnigramCount("天氣", "ㄊㄧㄢㄑㄧˋ", weight = 2)
+        store.incrementBigramCount("我", "今天", weight = 2)
+        store.incrementBigramCount("今天", "天氣", weight = 2)
+        store.incrementTrigramCount("我", "今天", "天氣", weight = 2)
+
+        // Roll back the exact weight-2 chain
+        store.decrementTrigramCount("我", "今天", "天氣", weight = 2)
+        store.decrementBigramCount("今天", "天氣", weight = 2)
+        store.decrementBigramCount("我", "今天", weight = 2)
+        store.decrementUnigramCount("天氣", "ㄊㄧㄢㄑㄧˋ", weight = 2)
+        store.decrementUnigramCount("今天", "ㄐㄧㄣㄊㄧㄢ", weight = 2)
+
+        assertEquals(0, store.getUnigramCount("今天", "ㄐㄧㄣㄊㄧㄢ"))
+        assertEquals(0, store.getUnigramCount("天氣", "ㄊㄧㄢㄑㄧˋ"))
+        assertEquals(0, store.getBigramCount("我", "今天"))
+        assertEquals(0, store.getBigramCount("今天", "天氣"))
+        assertEquals(0, store.getTrigramCount("我", "今天", "天氣"))
+        assertEquals(0, store.totalLearnedWordCount())
+        assertEquals(0, store.totalBigramCount())
+        assertEquals(0, store.totalTrigramCount())
+
+        // Partial decrement: weight 3 -> rollback weight 2 -> leaves 1
+        store.incrementUnigramCount("高雄", "ㄍㄠㄒㄩㄥˊ", weight = 3)
+        store.incrementBigramCount("去", "高雄", weight = 3)
+        store.incrementTrigramCount("明天", "去", "高雄", weight = 3)
+
+        assertTrue(store.decrementUnigramCount("高雄", "ㄍㄠㄒㄩㄥˊ", weight = 2))
+        assertTrue(store.decrementBigramCount("去", "高雄", weight = 2))
+        assertTrue(store.decrementTrigramCount("明天", "去", "高雄", weight = 2))
+
+        assertEquals(1, store.getUnigramCount("高雄", "ㄍㄠㄒㄩㄥˊ"))
+        assertEquals(1, store.getBigramCount("去", "高雄"))
+        assertEquals(1, store.getTrigramCount("明天", "去", "高雄"))
+    }
 }

@@ -263,7 +263,7 @@ class SqliteDictStore(context: Context) : DictLookup {
             return
         }
         if (!derivedBuildRunning.compareAndSet(false, true)) return
-        Thread({
+        BG_EXECUTOR.execute {
             try {
                 android.os.Process.setThreadPriority(
                     android.os.Process.THREAD_PRIORITY_BACKGROUND
@@ -273,7 +273,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                 derivedBuildRunning.set(false)
                 drainDerivedCallbacks()
             }
-        }, "zhuyin-derived-build").apply { isDaemon = true }.start()
+        }
     }
 
     private fun drainDerivedCallbacks() {
@@ -780,7 +780,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                 )?.use { if (it.moveToFirst()) initialsReadingIndexReady = true }
             }
         }
-        Thread({
+        BG_EXECUTOR.execute {
             android.os.Process.setThreadPriority(
                 android.os.Process.THREAD_PRIORITY_BACKGROUND
             )
@@ -815,7 +815,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                 android.util.Log.e(TAG, "word index create failed: ${it.message}", it)
             }
             ensureCoveringIndexes(gridColumn, initialsColumn)
-        }, "zhuyin-word-index").apply { isDaemon = true }.start()
+        }
     }
 
     private fun ensureCoveringIndexes(gridColumn: String, initialsColumn: String?) {
@@ -915,14 +915,14 @@ class SqliteDictStore(context: Context) : DictLookup {
     fun loadBigramIndexAsync() {
         if (bigramIndex != null) return
         if (!bigramIndexLoading.compareAndSet(false, true)) return
-        Thread({
+        BIGRAM_EXECUTOR.execute {
             try {
                 android.os.Process.setThreadPriority(
                     android.os.Process.THREAD_PRIORITY_BACKGROUND
                 )
                 val startedNs = System.nanoTime()
                 val dbFile = appContext.getDatabasePath(DB_NAME)
-                if (!dbFile.exists()) return@Thread
+                if (!dbFile.exists()) return@execute
                 val builder = CorpusBigramIndex.Builder()
                 val readonly = SQLiteDatabase.openDatabase(
                     dbFile.path, null, SQLiteDatabase.OPEN_READONLY
@@ -960,7 +960,7 @@ class SqliteDictStore(context: Context) : DictLookup {
             } finally {
                 bigramIndexLoading.set(false)
             }
-        }, "zhuyin-bigram-index").apply { isDaemon = true }.start()
+        }
     }
 
     private fun buildBigramsChunked(database: SQLiteDatabase) {
@@ -1530,6 +1530,12 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val SUPPLEMENTARY_ASSET = "supplementary_lexicon.tsv"
         private const val INITIALS_READING_COLUMN = "initials_reading"
         private val TONE_MARKS = setOf('ˊ', 'ˇ', 'ˋ', '˙', 'ˉ')
+        private val BG_EXECUTOR = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "zhuyin-sqlite-bg").apply { isDaemon = true }
+        }
+        private val BIGRAM_EXECUTOR = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "zhuyin-bigram-index").apply { isDaemon = true }
+        }
 
         /**
          * Builds a safe SQL identifier for a layout's grid-code column.

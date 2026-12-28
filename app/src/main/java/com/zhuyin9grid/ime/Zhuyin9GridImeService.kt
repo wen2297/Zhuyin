@@ -104,25 +104,33 @@ class Zhuyin9GridImeService : InputMethodService() {
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private val queryDispatcher = Dispatchers.Default.limitedParallelism(1)
 
+    // Serializes all personal learning writes and undo rollbacks in strict FIFO
+    // order so an immediate undo-commit Backspace can never outrun its learn.
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val learningDispatcher = Dispatchers.Default.limitedParallelism(1)
+
     // Idle next-key prefetch runs on its own background-priority thread so
     // speculative work never queues ahead of a real keystroke query on
     // queryDispatcher, and never competes at foreground priority.
-    private val prefetchDispatcher = java.util.concurrent.Executors
+    private val prefetchExecutor = java.util.concurrent.Executors
         .newSingleThreadExecutor { r ->
             Thread(r, "zhuyin-prefetch").apply {
                 isDaemon = true
                 priority = Thread.MIN_PRIORITY
             }
-        }.asCoroutineDispatcher()
+        }
+    private val prefetchDispatcher = prefetchExecutor.asCoroutineDispatcher()
     private var prefetchJob: Job? = null
 
     private data class LastCommitUndo(
         val committedText: String,
         val previousRawTokens: List<InputToken>,
         val previousLockedReading: String?,
-        val learnedWord: String?,
-        val learnedZhuyin: String?,
-        val learnedPrevWord: String?
+        val learnedSegments: List<DictEntry>,
+        val learnedPrevWord: String?,
+        val learnedPrev2Word: String?,
+        val learnedWeight: Int,
+        val isAssociation: Boolean = false
     )
 
     private data class QueryRequest(
@@ -138,9 +146,10 @@ class Zhuyin9GridImeService : InputMethodService() {
     )
 
     private val cachedTextBeforeCursor = StringBuilder(MAX_CACHED_CONTEXT_CHARS)
-    private var pendingInternalCursorChange: Boolean = false
+    private var pendingInternalCursorEvents: Int = 0
     private var lastCommitUndo: LastCommitUndo? = null
     private val predictedNextKeyIds = HashSet<String>()
+    private var canvasFullZhuyin: KeyboardCanvasView? = null
     private val queryScheduler = ConflatedQueryScheduler<QueryRequest> { req, onComplete ->
         executeConflatedQuery(req, onComplete)
     }
@@ -360,6 +369,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                     }
                 }
 
+                ImePreferences.KEY_ADAPTIVE_HITBOX -> {
+                    mainHandler.post {
+                        canvasFullZhuyin?.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
+                    }
+                }
+
                 ImePreferences.KEY_USE_FULL_KEYBOARD -> {
                     mainHandler.post {
                         applyFullKeyboardToggleLive()
@@ -382,6 +397,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ImePreferences.KEY_EXTRA_BOTTOM_PADDING_DP,
                 ImePreferences.KEY_HAPTIC_ENABLED -> {
                     mainHandler.post {
+                        canvasFullZhuyin?.hapticEnabled = prefs.hapticEnabled
                         lastAppliedHeightSignature = null
                         applyKeyboardHeight()
                         applyBottomInsetPadding()
@@ -826,6 +842,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         syncPreferencesLive()
         clearComposingState(updateConnection = false)
+        pendingInternalCursorEvents = 0
         lastCommitUndo = null
         syncCachedTextBeforeCursor()
         adaptToEditorInfo(info)
@@ -844,8 +861,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         super.onUpdateSelection(
             oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd
         )
-        if (pendingInternalCursorChange) {
-            pendingInternalCursorChange = false
+        if (pendingInternalCursorEvents > 0) {
+            pendingInternalCursorEvents--
             return
         }
         // Only perform IPC sync when the cursor jumped externally (not caused by our own edits)
@@ -853,6 +870,15 @@ class Zhuyin9GridImeService : InputMethodService() {
             lastCommitUndo = null
             syncCachedTextBeforeCursor()
         }
+    }
+
+    private fun commitPlainText(text: CharSequence) {
+        if (text.isEmpty()) return
+        lastCommitUndo = null
+        val ic = currentInputConnection ?: return
+        pendingInternalCursorEvents++
+        ic.commitText(text, 1)
+        appendCachedTextBefore(text)
     }
 
     private fun syncCachedTextBeforeCursor() {
@@ -951,6 +977,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         lastEnterIconRes = iconRes
         lastEnterIconTint = palette.keyAccentIconTint
+        canvasFullZhuyin?.rebuildLayout()
         val cd = getString(cdRes)
         for (btn in enterIconButtons) {
             btn.setImageResource(iconRes)
@@ -964,12 +991,15 @@ class Zhuyin9GridImeService : InputMethodService() {
         resetAllKeyInteractions()
         dismissTranslatePreview()
         isCandidatesExpanded = false
+        pendingInternalCursorEvents = 0
         lastCommitUndo = null
         clearComposingState(updateConnection = false)
     }
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(dictionaryLoadFallback)
+        prefetchJob?.cancel()
+        queryScheduler.cancelPending()
         associationJob?.cancel()
         voiceController?.destroy()
         voiceController = null
@@ -978,6 +1008,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         resetAllKeyInteractions()
         translateHelper.release()
         serviceScope.cancel()
+        runCatching { prefetchDispatcher.close() }
+        runCatching { prefetchExecutor.shutdownNow() }
         super.onDestroy()
     }
 
@@ -1018,6 +1050,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         panelZhuyin = view.findViewById(R.id.panel_zhuyin)
         panelFullZhuyin = view.findViewById(R.id.panel_full_zhuyin)
+        canvasFullZhuyin = view.findViewById(R.id.canvas_full_zhuyin)
         panelEmoji = view.findViewById(R.id.panel_emoji)
         panelSymbols = view.findViewById(R.id.panel_symbols)
         panelAbc = view.findViewById(R.id.panel_abc)
@@ -1525,13 +1558,18 @@ class Zhuyin9GridImeService : InputMethodService() {
         val original = pendingTranslateOriginal ?: return
         val ic = currentInputConnection ?: return
 
+        lastCommitUndo = null
+        pendingInternalCursorEvents++
         if (pendingTranslateWasSelection) {
             ic.commitText(translated, 1)
+            syncCachedTextBeforeCursor()
         } else {
             ic.beginBatchEdit()
             ic.deleteSurroundingText(original.length, 0)
             ic.commitText(translated, 1)
             ic.endBatchEdit()
+            trimCachedTextBefore(original.length)
+            appendCachedTextBefore(translated)
         }
         dismissTranslatePreview()
     }
@@ -1582,7 +1620,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     onToneKeyTapped(ZhuyinTone.SECOND)
                 } else {
                     clearCommittedContext()
-                    currentInputConnection?.commitText("，", 1)
+                    commitPlainText("，")
                 }
             }
         }
@@ -1592,7 +1630,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     onToneKeyTapped(ZhuyinTone.THIRD)
                 } else {
                     clearCommittedContext()
-                    currentInputConnection?.commitText("。", 1)
+                    commitPlainText("。")
                 }
             }
         }
@@ -1602,7 +1640,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     onToneKeyTapped(ZhuyinTone.FOURTH)
                 } else {
                     clearCommittedContext()
-                    currentInputConnection?.commitText("？", 1)
+                    commitPlainText("？")
                 }
             }
         }
@@ -1616,7 +1654,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     onRetypeOrUndoTapped()
                 } else {
                     clearCommittedContext()
-                    currentInputConnection?.commitText("、", 1)
+                    commitPlainText("、")
                 }
             }
         }
@@ -1627,7 +1665,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     onToneKeyTapped(ZhuyinTone.NEUTRAL)
                 } else {
                     clearCommittedContext()
-                    currentInputConnection?.commitText("！", 1)
+                    commitPlainText("！")
                 }
             }
         }
@@ -1792,7 +1830,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         attachCrispDownHaptic(this)
                         setOnClickListener {
                             clearCommittedContext()
-                            currentInputConnection?.commitText(item, 1)
+                            commitPlainText(item)
                             if (isEmoji) {
                                 prefs.recordRecentEmoji(item)
                                 emojiGridNeedsRebuild = true
@@ -2184,6 +2222,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         cancelActiveLongPress()
         clearPressedView()
         stopContinuousDelete()
+        canvasFullZhuyin?.clearPressedStates()
         if (symbolPopup != null || flickPreviewPopup != null) {
             dismissAllPopups()
         }
@@ -2283,7 +2322,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     marginEndDp = if (index < symbols.lastIndex) 4 else 0
                 )
                 btn.setOnClickListener {
-                    currentInputConnection?.commitText(sym, 1)
+                    commitPlainText(sym)
                 }
                 row.addView(btn)
             }
@@ -2308,7 +2347,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         for (sym in row4Mid) {
             val btn = createThemedTextKey(ctx, sym, 1f, false, 4)
             btn.setOnClickListener {
-                currentInputConnection?.commitText(sym, 1)
+                commitPlainText(sym)
             }
             row4.addView(btn)
         }
@@ -2332,7 +2371,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val btnAbc = createThemedTextKey(ctx, getString(R.string.key_mode_abc), 1.1f, true, 5)
         btnAbc.setOnClickListener { switchMode(KeyboardMode.ABC) }
         val btnSpace = createThemedTextKey(ctx, getString(R.string.key_space), 2.5f, false, 5)
-        btnSpace.setOnClickListener { currentInputConnection?.commitText(" ", 1) }
+        btnSpace.setOnClickListener { commitPlainText(" ") }
         val btnEnter = createThemedIconKey(
             ctx = ctx,
             iconRes = R.drawable.ic_enter,
@@ -2422,11 +2461,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         val btnNum = createThemedTextKey(ctx, getString(R.string.key_mode_num_q), 1.0f, true, 5)
         btnNum.setOnClickListener { switchMode(KeyboardMode.SYMBOLS) }
         val btnComma = createThemedTextKey(ctx, ",", 0.75f, false, 5)
-        btnComma.setOnClickListener { currentInputConnection?.commitText(",", 1) }
+        btnComma.setOnClickListener { commitPlainText(",") }
         val btnSpace = createThemedTextKey(ctx, getString(R.string.key_space), 2.3f, false, 5)
-        btnSpace.setOnClickListener { currentInputConnection?.commitText(" ", 1) }
+        btnSpace.setOnClickListener { commitPlainText(" ") }
         val btnDot = createThemedTextKey(ctx, ".", 0.75f, false, 5)
-        btnDot.setOnClickListener { currentInputConnection?.commitText(".", 1) }
+        btnDot.setOnClickListener { commitPlainText(".") }
         val btnEnter = createThemedIconKey(
             ctx = ctx,
             iconRes = R.drawable.ic_enter,
@@ -2459,7 +2498,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         btn.setOnClickListener { v ->
             val base = v.tag as String
             val out = if (shiftState == ShiftState.OFF) base else base.uppercase()
-            currentInputConnection?.commitText(out, 1)
+            commitPlainText(out)
             if (shiftState == ShiftState.SINGLE_UPPER) {
                 shiftState = ShiftState.OFF
                 updateAbcKeyCase()
@@ -2607,37 +2646,33 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun buildFullZhuyinPanel(ctx: Context) {
-        val panel = panelFullZhuyin ?: return
-        panel.removeAllViews()
+        val canvas = canvasFullZhuyin ?: return
         fullZhuyinRows.clear()
-        enterIconButtons.removeAll { it.parent is View && (it.parent as View).tag == TAG_FULL_ZHUYIN_ROW }
+        canvas.setThemePalette(currentPalette())
+        canvas.hapticEnabled = prefs.hapticEnabled
+        canvas.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
+        canvas.predictedNextKeyIds = predictedNextKeyIds.toSet()
 
-        val topRowsData = listOf(
-            FullZhuyinLayout.ROW_1,
-            FullZhuyinLayout.ROW_2,
-            FullZhuyinLayout.ROW_3,
-            FullZhuyinLayout.ROW_4
-        )
-        for (rowSymbols in topRowsData) {
-            val row = createHorizontalRow(ctx, marginBottomDp = 4).apply {
-                tag = TAG_FULL_ZHUYIN_ROW
-            }
-            rowSymbols.forEachIndexed { idx, label ->
-                val ch = label[0]
-                val tone = FullZhuyinLayout.TONE_CHAR_TO_ENUM[ch]
-                val isTone = tone != null
-                val btn = createThemedTextKey(
-                    ctx = ctx,
-                    text = label,
-                    weight = 1f,
-                    isFunction = isTone,
-                    marginEndDp = if (idx < rowSymbols.lastIndex) 3 else 0
-                ).apply {
-                    textSize = 15.5f
-                    setPadding(0, dp(2), 0, dp(2))
-                    // Fire on ACTION_DOWN (incl. overlapping fingers) so
-                    // rapid typing never loses a symbol.
-                    attachFastTapKey(this) {
+        canvas.listener = object : KeyboardCanvasView.Listener {
+            override fun onKeyTap(key: KeyboardCanvasView.CanvasKey) {
+                when (key.id) {
+                    CANVAS_ID_123 -> {
+                        commitComposingTopIfNeeded()
+                        switchMode(KeyboardMode.SYMBOLS)
+                    }
+                    CANVAS_ID_PUNCT -> {
+                        commitComposingTopIfNeeded { commitPlainText("，") }
+                    }
+                    CANVAS_ID_LANG -> {
+                        commitComposingTopIfNeeded()
+                        switchMode(KeyboardMode.ABC)
+                    }
+                    CANVAS_ID_SPACE -> onZhuyinSpaceTapped()
+                    CANVAS_ID_BACK -> handleBackspaceStep()
+                    CANVAS_ID_ENTER -> onEnterKeyTapped()
+                    else -> {
+                        val ch = key.id.firstOrNull() ?: return
+                        val tone = FullZhuyinLayout.TONE_CHAR_TO_ENUM[ch]
                         if (tone != null) {
                             onToneKeyTapped(tone)
                         } else if (ZhuyinLayout.isZhuyinSymbol(ch)) {
@@ -2645,92 +2680,144 @@ class Zhuyin9GridImeService : InputMethodService() {
                         }
                     }
                 }
-                row.addView(btn)
             }
-            fullZhuyinRows.add(row)
-            panel.addView(row)
+
+            override fun onKeyRepeat(key: KeyboardCanvasView.CanvasKey) {
+                if (key.id == CANVAS_ID_BACK) {
+                    handleBackspaceStep()
+                }
+            }
+
+            override fun onKeyFlick(
+                key: KeyboardCanvasView.CanvasKey,
+                direction: ZhuyinLayout.FlickDirection,
+                symbol: Char
+            ) {
+                onExactSymbolChosen(symbol)
+            }
+
+            override fun onKeyLongPress(key: KeyboardCanvasView.CanvasKey) {
+                if (key.id == CANVAS_ID_PUNCT) {
+                    commitComposingTopIfNeeded { commitPlainText("。") }
+                }
+            }
+
+            override fun onCursorScrub(steps: Int) {
+                performCursorScrub(steps)
+            }
+
+            override fun onSpaceScrubStateChanged(active: Boolean) {
+                // Visual press state is handled directly inside KeyboardCanvasView
+            }
+        }
+
+        canvas.setLayoutProvider { widthPx, heightPx ->
+            computeFullZhuyinCanvasKeys(widthPx, heightPx)
+        }
+        canvas.rebuildLayout()
+        fullZhuyinRows.add(canvas)
+        updateEnterKeyIcons()
+    }
+
+    private fun computeFullZhuyinCanvasKeys(
+        widthPx: Int,
+        heightPx: Int
+    ): List<KeyboardCanvasView.CanvasKey> {
+        if (widthPx <= 0 || heightPx <= 0) return emptyList()
+        val gapX = dpFloat(3)
+        val gapY = dpFloat(4)
+        val rowH = ((heightPx - gapY * 4f) / 5f).coerceAtLeast(1f)
+        val result = ArrayList<KeyboardCanvasView.CanvasKey>(47)
+
+        val topRows = listOf(
+            FullZhuyinLayout.ROW_1,
+            FullZhuyinLayout.ROW_2,
+            FullZhuyinLayout.ROW_3,
+            FullZhuyinLayout.ROW_4
+        )
+        for (r in topRows.indices) {
+            val rowLabels = topRows[r]
+            val top = r * (rowH + gapY)
+            val bottom = top + rowH
+            val totalGap = gapX * (rowLabels.size - 1)
+            val keyW = (widthPx - totalGap) / rowLabels.size.toFloat()
+            for (c in rowLabels.indices) {
+                val label = rowLabels[c]
+                val left = c * (keyW + gapX)
+                val isTone = FullZhuyinLayout.TONE_CHAR_TO_ENUM.containsKey(label[0])
+                result.add(
+                    KeyboardCanvasView.CanvasKey(
+                        id = label,
+                        label = label,
+                        rect = android.graphics.RectF(left, top, left + keyW, bottom),
+                        role = if (isTone) {
+                            KeyboardCanvasView.KeyRole.FUNCTION
+                        } else {
+                            KeyboardCanvasView.KeyRole.PRIMARY
+                        },
+                        textSizeSp = 15.5f
+                    )
+                )
+            }
         }
 
         // Row 5 (Bottom): ?123 | 。， | 中/英 | 注音 (一聲/空白) | ㄦ | ⌫ | ↵
-        val bottomRow = createHorizontalRow(ctx, marginBottomDp = 0).apply {
-            tag = TAG_FULL_ZHUYIN_ROW
-        }
-        val btn123 = createThemedTextKey(ctx, getString(R.string.key_mode_num_q), 1.2f, true, 4).apply {
-            textSize = 13.5f
-            setOnClickListener {
-                commitComposingTopIfNeeded()
-                switchMode(KeyboardMode.SYMBOLS)
-            }
-        }
-        val btnPunct = createThemedTextKey(ctx, "。，", 0.95f, true, 4).apply {
-            textSize = 13.5f
-            setOnClickListener {
-                commitComposingTopIfNeeded {
-                    currentInputConnection?.commitText("，", 1)
-                }
-            }
-            setOnLongClickListener {
-                commitComposingTopIfNeeded {
-                    currentInputConnection?.commitText("。", 1)
-                }
-                true
-            }
-        }
-        val btnLang = createThemedTextKey(ctx, getString(R.string.key_mode_zh_en), 1.0f, true, 4).apply {
-            textSize = 13f
-            setOnClickListener {
-                commitComposingTopIfNeeded()
-                switchMode(KeyboardMode.ABC)
-            }
-        }
-        val btnSpace = createThemedTextKey(ctx, getString(R.string.key_full_zhuyin_space), 2.85f, false, 4).apply {
-            textSize = 13.5f
-            attachFastTapKey(this) { onZhuyinSpaceTapped() }
-        }
-        val btnEr = createThemedTextKey(ctx, FullZhuyinLayout.BOTTOM_ER, 0.95f, false, 4).apply {
-            textSize = 15.5f
-            attachFastTapKey(this) { onExactSymbolChosen(FullZhuyinLayout.BOTTOM_ER[0]) }
-        }
-        val btnBack = createThemedIconKey(
-            ctx = ctx,
-            iconRes = R.drawable.ic_backspace,
-            cd = getString(R.string.cd_backspace),
-            weight = 1.15f,
-            isAccent = false,
-            marginEndDp = 4
-        )
-        attachRepeatableBackspace(btnBack)
-        val btnEnter = createThemedIconKey(
-            ctx = ctx,
-            iconRes = R.drawable.ic_enter,
-            cd = getString(R.string.cd_action_enter),
-            weight = 1.3f,
-            isAccent = true,
-            marginEndDp = 0
-        ).apply {
-            tag = TAG_ENTER_KEY
-            attachFastTapKey(this) { onEnterKeyTapped() }
-        }
-        enterIconButtons.add(btnEnter)
+        val bTop = 4 * (rowH + gapY)
+        val bBottom = (bTop + rowH).coerceAtMost(heightPx.toFloat())
+        val bottomGap = dpFloat(4)
+        val weights = floatArrayOf(1.2f, 0.95f, 1.0f, 2.85f, 0.95f, 1.15f, 1.3f)
+        val weightSum = weights.sum()
+        val availW = (widthPx - bottomGap * (weights.size - 1)).coerceAtLeast(1f)
+        val enterIcon = currentEnterIconRes()
 
-        bottomRow.addView(btn123)
-        bottomRow.addView(btnPunct)
-        bottomRow.addView(btnLang)
-        bottomRow.addView(btnSpace)
-        bottomRow.addView(btnEr)
-        bottomRow.addView(btnBack)
-        bottomRow.addView(btnEnter)
-        fullZhuyinRows.add(bottomRow)
-        panel.addView(bottomRow)
-        updateEnterKeyIcons()
+        val bottomSpecs = listOf(
+            Triple(CANVAS_ID_123, getString(R.string.key_mode_num_q), KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_PUNCT, "。，", KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_LANG, getString(R.string.key_mode_zh_en), KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_SPACE, getString(R.string.key_full_zhuyin_space), KeyboardCanvasView.KeyRole.PRIMARY),
+            Triple(FullZhuyinLayout.BOTTOM_ER, FullZhuyinLayout.BOTTOM_ER, KeyboardCanvasView.KeyRole.PRIMARY),
+            Triple(CANVAS_ID_BACK, "", KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_ENTER, "", KeyboardCanvasView.KeyRole.ACCENT)
+        )
+        var cursorX = 0f
+        for (i in bottomSpecs.indices) {
+            val (id, label, role) = bottomSpecs[i]
+            val w = availW * (weights[i] / weightSum)
+            result.add(
+                KeyboardCanvasView.CanvasKey(
+                    id = id,
+                    label = label,
+                    rect = android.graphics.RectF(cursorX, bTop, cursorX + w, bBottom),
+                    role = role,
+                    textSizeSp = when (id) {
+                        FullZhuyinLayout.BOTTOM_ER -> 15.5f
+                        CANVAS_ID_LANG -> 13f
+                        else -> 13.5f
+                    },
+                    isSpacebar = (id == CANVAS_ID_SPACE),
+                    iconRes = when (id) {
+                        CANVAS_ID_BACK -> R.drawable.ic_backspace
+                        CANVAS_ID_ENTER -> enterIcon
+                        else -> 0
+                    },
+                    isRepeatable = (id == CANVAS_ID_BACK)
+                )
+            )
+            cursorX += w + bottomGap
+        }
+        return result
+    }
+
+    private fun currentEnterIconRes(): Int = when (currentActionId) {
+        EditorInfo.IME_ACTION_SEARCH -> R.drawable.ic_search
+        EditorInfo.IME_ACTION_SEND -> R.drawable.ic_send
+        EditorInfo.IME_ACTION_GO, EditorInfo.IME_ACTION_NEXT -> R.drawable.ic_arrow_forward
+        EditorInfo.IME_ACTION_DONE -> R.drawable.ic_done
+        else -> R.drawable.ic_enter
     }
 
     private fun applyKeyboardHeight() {
         val mode = prefs.keyboardHeightMode
-        // Reassigning layoutParams on ~25 rows (each triggers requestLayout)
-        // on every show was pure churn; skip when nothing relevant changed.
-        // Row counts are in the signature so a lazily built panel still gets
-        // sized, and builders invalidate the signature explicitly.
         val signature = "${mode.ordinal}|${fullZhuyinRows.size}|${symbolRows.size}|${abcRows.size}"
         if (signature == lastAppliedHeightSignature) return
         lastAppliedHeightSignature = signature
@@ -2758,13 +2845,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
 
         val totalZhuyinHeight = mainRowPx * 3 + bottomRowPx + gapPx * 3
-        val fullGapPx = dp(4)
-        val fullRowPx = ((totalZhuyinHeight - fullGapPx * 4) / 5).coerceAtLeast(dp(40))
-        fullZhuyinRows.forEachIndexed { idx, row ->
-            row.layoutParams = (row.layoutParams as LinearLayout.LayoutParams).apply {
-                height = fullRowPx
-                bottomMargin = if (idx < fullZhuyinRows.lastIndex) fullGapPx else 0
-            }
+        canvasFullZhuyin?.let { canvas ->
+            canvas.layoutParams = canvas.layoutParams.apply { height = totalZhuyinHeight }
+            canvas.rebuildLayout()
         }
 
         panelExpandedCandidates?.let { expanded ->
@@ -2819,6 +2902,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun onKeyCodeTapped(keyCode: Char) {
         voiceController?.cancel()
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
+        lastCommitUndo = null
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
         inputTokens.add(InputToken.Digit(keyCode))
@@ -2828,6 +2912,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun onExactSymbolChosen(symbol: Char) {
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
+        lastCommitUndo = null
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
         inputTokens.add(InputToken.ExactSymbol(symbol))
@@ -2838,12 +2923,13 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun onToneKeyTapped(tone: ZhuyinTone) {
         if (inputTokens.isEmpty()) {
             if (tone == ZhuyinTone.FIRST) {
-                currentInputConnection?.commitText(" ", 1)
+                commitPlainText(" ")
             } else {
-                tone.mark?.let { currentInputConnection?.commitText(it.toString(), 1) }
+                tone.mark?.let { commitPlainText(it.toString()) }
             }
             return
         }
+        lastCommitUndo = null
         lastClearedTokens = emptyList()
         val last = inputTokens.last()
         when (last) {
@@ -2902,7 +2988,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun onZhuyinSpaceTapped() {
         if (inputTokens.isEmpty()) {
-            currentInputConnection?.commitText(" ", 1)
+            commitPlainText(" ")
             return
         }
 
@@ -3034,7 +3120,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             lastCommitUndo = null
             val ic = currentInputConnection
             if (ic != null) {
-                pendingInternalCursorChange = true
+                pendingInternalCursorEvents++
                 ic.beginBatchEdit()
                 ic.deleteSurroundingText(undo.committedText.length, 0)
                 trimCachedTextBefore(undo.committedText.length)
@@ -3046,15 +3132,26 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ic.setComposingText(preview, 1)
                 ic.endBatchEdit()
             }
-            val learnedWord = undo.learnedWord
-            if (!learnedWord.isNullOrEmpty()) {
-                serviceScope.launch(Dispatchers.Default) {
-                    userDictStore.rollbackRecentLearn(
-                        word = learnedWord,
-                        prevWord = undo.learnedPrevWord,
-                        zhuyin = undo.learnedZhuyin
+            if (undo.isAssociation) {
+                val prev = undo.learnedPrevWord
+                val prev2 = undo.learnedPrev2Word
+                if (!prev.isNullOrEmpty()) {
+                    serviceScope.launch(learningDispatcher) {
+                        userDictStore.decrementBigramCount(prev, undo.committedText, undo.learnedWeight)
+                        if (!prev2.isNullOrEmpty()) {
+                            userDictStore.decrementTrigramCount(prev2, prev, undo.committedText, undo.learnedWeight)
+                        }
+                        engine.invalidateCache()
+                    }
+                }
+            } else if (undo.learnedSegments.isNotEmpty()) {
+                serviceScope.launch(learningDispatcher) {
+                    engine.rollbackCandidateSelection(
+                        segments = undo.learnedSegments,
+                        previousCommittedWord = undo.learnedPrevWord,
+                        previousPreviousCommittedWord = undo.learnedPrev2Word,
+                        weight = undo.learnedWeight
                     )
-                    engine.invalidateCache()
                 }
             }
             nextWordAssociations = emptyList()
@@ -3075,7 +3172,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         updateDynamicSideKeys()
         val ic = currentInputConnection ?: return
         val selected = ic.getSelectedText(0)
-        pendingInternalCursorChange = true
+        pendingInternalCursorEvents++
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
@@ -3203,7 +3300,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 currentInputConnection?.setComposingText(text, 1)
             },
             onFinal = { text ->
-                currentInputConnection?.commitText(text, 1)
+                commitPlainText(text)
                 updateVoiceButtonVisual()
             },
             onError = { message ->
@@ -3265,6 +3362,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val gen = ++queryGeneration
         isQueryPending = true
         queryJob?.cancel()
+        queryScheduler.cancelPending()
 
         val nowNs = System.nanoTime()
         val rapidTyping = !forceFullQuery && lastKeystrokeNs != 0L &&
@@ -3418,6 +3516,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 InputToken.SyllableBreak -> Unit
             }
         }
+        canvasFullZhuyin?.predictedNextKeyIds = predictedNextKeyIds.toSet()
         prefetchJob?.cancel()
         prefetchJob = serviceScope.launch {
             delay(PREFETCH_IDLE_MS)
@@ -3567,12 +3666,15 @@ class Zhuyin9GridImeService : InputMethodService() {
         val lockedBeforeCommit = lockedReading
         val committedWord = candidate.entry.word
         val learnPrev = if (learningAllowed) lastCommittedWord else null
+        val learnPrev2 = if (learningAllowed) secondLastCommittedWord else null
+        val selectedRank = lastQueryResult.candidates.indexOf(candidate).coerceAtLeast(0)
+        val learnWeight = if (selectedRank >= 1) 2 else 1
         val learnedSegment = candidate.segments.lastOrNull() ?: candidate.entry
 
         val ic = currentInputConnection
         val remaining = ZhuyinEngine.consumeCandidateTokens(inputTokens, candidate)
         if (ic != null) {
-            pendingInternalCursorChange = true
+            pendingInternalCursorEvents++
             ic.beginBatchEdit()
             ic.commitText(committedWord, 1)
             appendCachedTextBefore(committedWord)
@@ -3587,17 +3689,16 @@ class Zhuyin9GridImeService : InputMethodService() {
             committedText = committedWord,
             previousRawTokens = rawTokensBeforeCommit,
             previousLockedReading = lockedBeforeCommit,
-            learnedWord = if (learningAllowed) learnedSegment.word else null,
-            learnedZhuyin = if (learningAllowed) learnedSegment.zhuyin else null,
-            learnedPrevWord = learnPrev
+            learnedSegments = if (learningAllowed) candidate.segments.toList() else emptyList(),
+            learnedPrevWord = learnPrev,
+            learnedPrev2Word = learnPrev2,
+            learnedWeight = learnWeight,
+            isAssociation = false
         )
 
         val committedTail = learnedSegment.word
         if (learningAllowed) {
-            val selectedRank = lastQueryResult.candidates.indexOf(candidate)
-                .coerceAtLeast(0)
-            val learnPrev2 = secondLastCommittedWord
-            serviceScope.launch(Dispatchers.Default) {
+            serviceScope.launch(learningDispatcher) {
                 engine.recordCandidateSelection(
                     candidate = candidate,
                     previousCommittedWord = learnPrev,
@@ -3629,22 +3730,24 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun commitAssociationWord(word: String) {
+        val prev = if (learningAllowed) lastCommittedWord else null
+        val prev2 = if (learningAllowed) secondLastCommittedWord else null
         lastCommitUndo = LastCommitUndo(
             committedText = word,
             previousRawTokens = emptyList(),
             previousLockedReading = null,
-            learnedWord = if (learningAllowed) word else null,
-            learnedZhuyin = null,
-            learnedPrevWord = if (learningAllowed) lastCommittedWord else null
+            learnedSegments = emptyList(),
+            learnedPrevWord = prev,
+            learnedPrev2Word = prev2,
+            learnedWeight = 1,
+            isAssociation = true
         )
-        pendingInternalCursorChange = true
+        pendingInternalCursorEvents++
         currentInputConnection?.commitText(word, 1)
         appendCachedTextBefore(word)
         if (learningAllowed) {
-            val prev = lastCommittedWord
-            val prev2 = secondLastCommittedWord
             if (!prev.isNullOrEmpty()) {
-                serviceScope.launch(Dispatchers.Default) {
+                serviceScope.launch(learningDispatcher) {
                     userDictStore.incrementBigramCount(prev, word)
                     if (!prev2.isNullOrEmpty()) {
                         userDictStore.incrementTrigramCount(prev2, prev, word)
@@ -3717,6 +3820,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         keepAssociations: List<String> = emptyList()
     ) {
         queryJob?.cancel()
+        queryScheduler.cancelPending()
         associationJob?.cancel()
         associationGeneration++
         queryGeneration++
@@ -3725,6 +3829,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         lockedReading = null
         isCandidatesExpanded = false
         lastQueryResult = QueryResult(emptyList(), emptyList(), false)
+        predictedNextKeyIds.clear()
+        canvasFullZhuyin?.predictedNextKeyIds = emptySet()
         nextWordAssociations = keepAssociations
         lastComposingTextSent = null
         if (updateConnection) {
@@ -4013,7 +4119,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val keyCode = if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
         val count = kotlin.math.abs(steps).coerceAtMost(8)
         lastCommitUndo = null
-        pendingInternalCursorChange = true
+        pendingInternalCursorEvents += count
         repeat(count) {
             sendDownUpKeyEvents(keyCode)
         }
@@ -4090,8 +4196,13 @@ class Zhuyin9GridImeService : InputMethodService() {
     companion object {
         private const val MAX_CACHED_CONTEXT_CHARS = 30
         private const val SPACE_SCRUB_STEP_DP = 12f
+        private const val CANVAS_ID_123 = "__123__"
+        private const val CANVAS_ID_PUNCT = "__punct__"
+        private const val CANVAS_ID_LANG = "__lang__"
+        private const val CANVAS_ID_SPACE = "__space__"
+        private const val CANVAS_ID_BACK = "__back__"
+        private const val CANVAS_ID_ENTER = "__enter__"
         private const val TAG_ENTER_KEY = "enter_action_key"
-        private const val TAG_FULL_ZHUYIN_ROW = "full_zhuyin_row"
         private const val KEY_CORNER_DP = 10
         private const val ENTER_PILL_CORNER_DP = 22
         private const val KEY_SHADOW_DP = 1

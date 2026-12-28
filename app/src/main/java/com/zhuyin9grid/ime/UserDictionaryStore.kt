@@ -104,7 +104,7 @@ class UserDictionaryStore(
             // The IME service constructs this on the main thread in
             // onCreate; parsing the personal JSON there was a startup
             // hitch that grows with the lexicon.
-            Thread({
+            LOADER_EXECUTOR.execute {
                 runCatching {
                     synchronized(lock) {
                         if (initialLoadDone) return@synchronized
@@ -124,10 +124,7 @@ class UserDictionaryStore(
                 }.onFailure {
                     initialLoadDone = true
                 }
-            }, "user-lexicon-load").apply {
-                isDaemon = true
-                priority = Thread.MIN_PRIORITY + 1
-            }.start()
+            }
         }
     }
 
@@ -416,18 +413,95 @@ class UserDictionaryStore(
         return removed
     }
 
+    override fun decrementUnigramCount(word: String, zhuyin: String, weight: Int): Boolean {
+        if (word.isEmpty() || weight <= 0) return false
+        return synchronized(lock) {
+            val k = unigramKey(word, zhuyin)
+            val item = unigrams[k] ?: return@synchronized false
+            val nextCount = effectiveCount(item.count, item.lastUsedMs) - weight
+            if (nextCount <= 0) {
+                unigrams.remove(k)
+            } else {
+                unigrams[k] = item.copy(count = nextCount)
+            }
+            saveLocked()
+            true
+        }
+    }
+
+    override fun decrementBigramCount(prevWord: String, nextWord: String, weight: Int): Boolean {
+        if (prevWord.isEmpty() || nextWord.isEmpty() || weight <= 0) return false
+        return synchronized(lock) {
+            val k = bigramKey(prevWord, nextWord)
+            val item = bigrams[k] ?: return@synchronized false
+            val nextCount = effectiveCount(item.count, item.lastUsedMs) - weight
+            if (nextCount <= 0) {
+                bigrams.remove(k)
+                bigramKeysByPrev[prevWord]?.remove(k)
+                if (bigramKeysByPrev[prevWord]?.isEmpty() == true) {
+                    bigramKeysByPrev.remove(prevWord)
+                }
+            } else {
+                bigrams[k] = item.copy(count = nextCount)
+            }
+            val prevTotal = bigramTotalsByPrev[prevWord] ?: weight
+            val newTotal = prevTotal - weight
+            if (newTotal <= 0) {
+                bigramTotalsByPrev.remove(prevWord)
+            } else {
+                bigramTotalsByPrev[prevWord] = newTotal
+            }
+            saveLocked()
+            true
+        }
+    }
+
+    override fun decrementTrigramCount(
+        prev2Word: String,
+        prevWord: String,
+        nextWord: String,
+        weight: Int
+    ): Boolean {
+        if (prev2Word.isEmpty() || prevWord.isEmpty() || nextWord.isEmpty() || weight <= 0) return false
+        return synchronized(lock) {
+            val k = trigramKey(prev2Word, prevWord, nextWord)
+            val item = trigrams[k] ?: return@synchronized false
+            val nextCount = effectiveCount(item.count, item.lastUsedMs) - weight
+            val pairKey = trigramPairKey(prev2Word, prevWord)
+            if (nextCount <= 0) {
+                trigrams.remove(k)
+                trigramKeysByPair[pairKey]?.remove(k)
+                if (trigramKeysByPair[pairKey]?.isEmpty() == true) {
+                    trigramKeysByPair.remove(pairKey)
+                }
+            } else {
+                trigrams[k] = item.copy(count = nextCount)
+            }
+            val prevTotal = trigramTotalsByPair[pairKey] ?: weight
+            val newTotal = prevTotal - weight
+            if (newTotal <= 0) {
+                trigramTotalsByPair.remove(pairKey)
+            } else {
+                trigramTotalsByPair[pairKey] = newTotal
+            }
+            saveLocked()
+            true
+        }
+    }
+
     /**
      * Rolls back the most recent learning increment caused by a mis-selected candidate:
      * decrements the unigram count (by [zhuyin] if provided, else the most recently used
-     * entry for [word]) and the `(prevWord, word)` bigram count by 1, removing entries
+     * entry for [word]) and the `(prevWord, word)` bigram count by [weight], removing entries
      * whose count reaches zero.
      */
     fun rollbackRecentLearn(
         word: String,
         prevWord: String?,
-        zhuyin: String? = null
+        zhuyin: String? = null,
+        weight: Int = 1
     ): Boolean {
-        if (word.isEmpty()) return false
+        if (word.isEmpty() || weight <= 0) return false
         val changed = synchronized(lock) {
             var didChange = false
 
@@ -444,7 +518,7 @@ class UserDictionaryStore(
             if (targetUniKey != null) {
                 val item = unigrams[targetUniKey]
                 if (item != null) {
-                    val nextCount = effectiveCount(item.count, item.lastUsedMs) - 1
+                    val nextCount = effectiveCount(item.count, item.lastUsedMs) - weight
                     if (nextCount <= 0) {
                         unigrams.remove(targetUniKey)
                     } else {
@@ -459,7 +533,7 @@ class UserDictionaryStore(
                 val bKey = bigramKey(prevWord, word)
                 val bItem = bigrams[bKey]
                 if (bItem != null) {
-                    val nextCount = effectiveCount(bItem.count, bItem.lastUsedMs) - 1
+                    val nextCount = effectiveCount(bItem.count, bItem.lastUsedMs) - weight
                     if (nextCount <= 0) {
                         bigrams.remove(bKey)
                         bigramKeysByPrev[prevWord]?.remove(bKey)
@@ -469,11 +543,12 @@ class UserDictionaryStore(
                     } else {
                         bigrams[bKey] = bItem.copy(count = nextCount)
                     }
-                    val prevTotal = bigramTotalsByPrev[prevWord] ?: 1
-                    if (prevTotal <= 1) {
+                    val prevTotal = bigramTotalsByPrev[prevWord] ?: weight
+                    val newTotal = prevTotal - weight
+                    if (newTotal <= 0) {
                         bigramTotalsByPrev.remove(prevWord)
                     } else {
-                        bigramTotalsByPrev[prevWord] = prevTotal - 1
+                        bigramTotalsByPrev[prevWord] = newTotal
                     }
                     didChange = true
                 }
@@ -825,6 +900,12 @@ class UserDictionaryStore(
         private const val RECENCY_10_MIN_MS = 10L * 60 * 1000
         private const val RECENCY_1_HOUR_MS = 60L * 60 * 1000
         private const val RECENCY_1_DAY_MS = 24L * 60 * 60 * 1000
+        private val LOADER_EXECUTOR = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "user-lexicon-load").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY + 1
+            }
+        }
 
         private fun escapeJson(s: String): String {
             val sb = StringBuilder(s.length + 8)

@@ -199,6 +199,15 @@ interface UserFrequencyStore {
         limit: Int = 8
     ): List<Pair<String, Int>> = emptyList()
 
+    fun decrementUnigramCount(word: String, zhuyin: String, weight: Int = 1): Boolean = false
+    fun decrementBigramCount(prevWord: String, nextWord: String, weight: Int = 1): Boolean = false
+    fun decrementTrigramCount(
+        prev2Word: String,
+        prevWord: String,
+        nextWord: String,
+        weight: Int = 1
+    ): Boolean = false
+
     /**
      * Personal scores in log-count units. Defaults reproduce the original
      * fixed ln(1+count) behaviour exactly; the persistent store overrides
@@ -268,6 +277,35 @@ class InMemoryUserFrequencyStore : UserFrequencyStore {
         val next = (trigrams[key] ?: 0) + weight.coerceAtLeast(1)
         trigrams[key] = next
         return next
+    }
+
+    override fun decrementUnigramCount(word: String, zhuyin: String, weight: Int): Boolean {
+        val key = "$word|$zhuyin"
+        val cur = unigrams[key] ?: return false
+        val next = cur - weight.coerceAtLeast(1)
+        if (next <= 0) unigrams.remove(key) else unigrams[key] = next
+        return true
+    }
+
+    override fun decrementBigramCount(prevWord: String, nextWord: String, weight: Int): Boolean {
+        val key = "$prevWord>$nextWord"
+        val cur = bigrams[key] ?: return false
+        val next = cur - weight.coerceAtLeast(1)
+        if (next <= 0) bigrams.remove(key) else bigrams[key] = next
+        return true
+    }
+
+    override fun decrementTrigramCount(
+        prev2Word: String,
+        prevWord: String,
+        nextWord: String,
+        weight: Int
+    ): Boolean {
+        val key = "$prev2Word>$prevWord>$nextWord"
+        val cur = trigrams[key] ?: return false
+        val next = cur - weight.coerceAtLeast(1)
+        if (next <= 0) trigrams.remove(key) else trigrams[key] = next
+        return true
     }
 
     override fun getTrigramsAfter(
@@ -385,6 +423,33 @@ class ZhuyinEngine(
                 userFreqStore.incrementBigramCount(prev, segment.word, weight)
                 if (!prev2.isNullOrEmpty()) {
                     userFreqStore.incrementTrigramCount(prev2, prev, segment.word, weight)
+                }
+            }
+            prev2 = prev
+            prev = segment.word
+        }
+        invalidateCache()
+    }
+
+    /**
+     * Exact inverse of [recordCandidateSelection]: decrements every segment's
+     * unigram, bigram, and trigram counts by [weight] and invalidates caches.
+     */
+    fun rollbackCandidateSelection(
+        segments: List<DictEntry>,
+        previousCommittedWord: String? = null,
+        previousPreviousCommittedWord: String? = null,
+        weight: Int = 1
+    ) {
+        if (segments.isEmpty() || weight <= 0) return
+        var prev2 = previousPreviousCommittedWord
+        var prev = previousCommittedWord
+        for (segment in segments) {
+            userFreqStore.decrementUnigramCount(segment.word, segment.zhuyin, weight)
+            if (!prev.isNullOrEmpty()) {
+                userFreqStore.decrementBigramCount(prev, segment.word, weight)
+                if (!prev2.isNullOrEmpty()) {
+                    userFreqStore.decrementTrigramCount(prev2, prev, segment.word, weight)
                 }
             }
             prev2 = prev
@@ -642,7 +707,6 @@ class ZhuyinEngine(
         val bestByWordAndReading =
             LinkedHashMap<String, LinkedHashMap<String, Candidate>>(128)
         var bestCandidateCount = 0
-        var hasFirstToneMatches = false
 
         fun consider(
             entry: DictEntry,
@@ -651,7 +715,6 @@ class ZhuyinEngine(
             consumedRawCount: Int,
             segments: List<DictEntry> = listOf(entry)
         ) {
-            if (entry.lastTone == ZhuyinTone.FIRST) hasFirstToneMatches = true
             val byReading = bestByWordAndReading.getOrPut(entry.word) {
                 LinkedHashMap(2)
             }
