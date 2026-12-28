@@ -87,9 +87,11 @@
     <string name="key_undo_clear">復原</string>
     <string name="key_any_tone">不限</string>
     <string name="key_space">空白</string>
+    <string name="key_cursor_scrub">◂ 移動游標 ▸</string>
     <string name="key_full_zhuyin_space">注音</string>
     <string name="key_first_tone">一聲</string>
     <string name="key_confirm_top">確認</string>
+    <string name="cd_confirm_candidate">確認候選字</string>
     <string name="action_search">搜尋</string>
     <string name="action_send">傳送</string>
     <string name="action_go">前往</string>

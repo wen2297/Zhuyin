@@ -12,11 +12,11 @@
     android:paddingEnd="6dp"
     android:paddingBottom="6dp">
 
-    <!-- 36dp Composing Preview & Reading Filter Strip (VISIBLE ONLY WHEN COMPOSING) -->
+    <!-- 34dp Composing Preview & Reading Filter Strip (VISIBLE ONLY WHEN COMPOSING) -->
     <HorizontalScrollView
         android:id="@+id/bar_composing_strip"
         android:layout_width="match_parent"
-        android:layout_height="36dp"
+        android:layout_height="34dp"
         android:clipToPadding="false"
         android:paddingStart="4dp"
         android:paddingEnd="4dp"
@@ -31,14 +31,14 @@
             android:orientation="horizontal" />
     </HorizontalScrollView>
 
-    <!-- Single 52dp Top Toolbar / Candidate Bar -->
+    <!-- Single 46dp Top Toolbar / Candidate Bar (Gboard-proportioned) -->
     <FrameLayout
         android:id="@+id/bar_top_strip"
         android:layout_width="match_parent"
-        android:layout_height="52dp"
+        android:layout_height="46dp"
         android:layout_marginBottom="4dp">
 
-        <!-- Idle Toolbar: Emoji | Translate | Lang Switch | Settings + Collapse (punctuation keys live in the left column) -->
+        <!-- Idle Toolbar: [Emoji | Translate | Voice | Lang] | [9↔41 | Settings | Hide] -->
         <LinearLayout
             android:id="@+id/bar_top_idle"
             android:layout_width="match_parent"
@@ -48,45 +48,45 @@
 
             <ImageView
                 android:id="@+id/btn_emoji_toggle"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_emoji_panel"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_emoji" />
 
             <ImageView
                 android:id="@+id/btn_translate_toggle"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_translate"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_translate" />
 
             <ImageView
                 android:id="@+id/btn_voice_toggle"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_voice_input"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_mic" />
 
             <ImageView
                 android:id="@+id/btn_top_lang"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_switch_lang"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_language" />
 
@@ -95,36 +95,44 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1" />
 
+            <View
+                android:id="@+id/divider_toolbar_group"
+                android:layout_width="1dp"
+                android:layout_height="20dp"
+                android:layout_marginStart="4dp"
+                android:layout_marginEnd="4dp"
+                android:alpha="0.7" />
+
             <ImageView
                 android:id="@+id/btn_keyboard_toggle"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_keyboard_toggle"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_keyboard_toggle" />
 
             <ImageView
                 android:id="@+id/btn_open_settings"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_settings"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_settings" />
 
             <ImageView
                 android:id="@+id/btn_hide_keyboard"
-                android:layout_width="48dp"
-                android:layout_height="48dp"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
                 android:clickable="true"
                 android:contentDescription="@string/cd_hide_keyboard"
                 android:focusable="true"
-                android:padding="12dp"
+                android:padding="10dp"
                 android:scaleType="centerInside"
                 android:src="@drawable/ic_keyboard_hide" />
         </LinearLayout>

@@ -214,24 +214,32 @@ class KeyboardCanvasView @JvmOverloads constructor(
         bitmapDirty = false
     }
 
-    private fun drawKeyCap(canvas: Canvas, key: CanvasKey, pressed: Boolean) {
+    private fun drawKeyCap(
+        canvas: Canvas,
+        key: CanvasKey,
+        pressed: Boolean,
+        labelOverride: String? = null,
+        highlightSelected: Boolean = false
+    ) {
         val r = key.rect
         val shadowColor = when (key.role) {
             KeyRole.PRIMARY -> palette.keyPrimaryShadow
             KeyRole.FUNCTION, KeyRole.SELECTED -> palette.keyFuncShadow
             KeyRole.ACCENT -> palette.keyAccentShadow
         }
-        val fillColor = when (key.role) {
-            KeyRole.PRIMARY -> if (pressed) palette.keyPrimaryPressed else palette.keyPrimaryBg
-            KeyRole.FUNCTION -> if (pressed) palette.keyFuncPressed else palette.keyFuncBg
-            KeyRole.SELECTED -> if (pressed) palette.keyAccentBg else palette.keySelectedBg
-            KeyRole.ACCENT -> if (pressed) palette.keyAccentPressed else palette.keyAccentBg
+        val fillColor = when {
+            highlightSelected -> palette.keySelectedBg
+            key.role == KeyRole.PRIMARY -> if (pressed) palette.keyPrimaryPressed else palette.keyPrimaryBg
+            key.role == KeyRole.FUNCTION -> if (pressed) palette.keyFuncPressed else palette.keyFuncBg
+            key.role == KeyRole.SELECTED -> if (pressed) palette.keyAccentBg else palette.keySelectedBg
+            else -> if (pressed) palette.keyAccentPressed else palette.keyAccentBg
         }
-        val textColor = when (key.role) {
-            KeyRole.PRIMARY -> palette.keyPrimaryText
-            KeyRole.FUNCTION -> palette.keyFuncText
-            KeyRole.SELECTED -> palette.keySelectedText
-            KeyRole.ACCENT -> palette.keyAccentText
+        val textColor = when {
+            highlightSelected -> palette.keySelectedText
+            key.role == KeyRole.PRIMARY -> palette.keyPrimaryText
+            key.role == KeyRole.FUNCTION -> palette.keyFuncText
+            key.role == KeyRole.SELECTED -> palette.keySelectedText
+            else -> palette.keyAccentText
         }
 
         // Subtle drop shadow
@@ -301,11 +309,12 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 return
             }
         }
+        val textToDraw = labelOverride ?: key.label
         textPaint.color = textColor
-        textPaint.textSize = spToPx(key.textSizeSp)
+        textPaint.textSize = spToPx(if (labelOverride != null) 12.5f else key.textSizeSp)
         val fm = textPaint.fontMetrics
         val baseline = r.centerY() + topOffset - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(key.label, r.centerX(), baseline, textPaint)
+        canvas.drawText(textToDraw, r.centerX(), baseline, textPaint)
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -319,7 +328,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
         // Overlay ONLY pressed keys and active flick previews for 120Hz zero-layout redraw
         for (state in activePointers.values) {
-            drawKeyCap(canvas, state.key, pressed = true)
+            drawKeyCap(
+                canvas = canvas,
+                key = state.key,
+                pressed = true,
+                labelOverride = if (state.isScrubbing) "◂ 移動游標 ▸" else null,
+                highlightSelected = state.isScrubbing
+            )
             val dir = state.flickDirection
             val syms = state.key.flickSymbols
             if (dir != null && syms != null && dir.symbolIndex in syms.indices) {
@@ -423,6 +438,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             state.isScrubbing = true
                             state.scrubAccumPx = 0f
                             listener?.onSpaceScrubStateChanged(true)
+                            invalidateKey(state.key.rect)
                         }
                         if (state.isScrubbing) {
                             state.scrubAccumPx += (x - state.lastX)
