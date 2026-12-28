@@ -310,11 +310,38 @@ class ZhuyinEngine(
 
     // buildEntryFromHit re-splits syllables (backtracking + validity checks)
     // for every hit of every stage; the same word+reading recurs across
-    // exact/Viterbi spans/partial/initials and across keystrokes.
-    private val entryCache = object : LinkedHashMap<String, DictEntry?>(1024, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, DictEntry?>?): Boolean =
-            size > 1024
-    }
+    // exact/Viterbi spans/partial/initials and across keystrokes. Keyed by
+    // the DictHit itself (data-class hash over cached string hashes, no
+    // key-string allocation per hit), one LRU per layout.
+    private val entryCaches: List<LinkedHashMap<DictHit, DictEntry?>> =
+        ZhuyinLayoutPreset.entries.map {
+            object : LinkedHashMap<DictHit, DictEntry?>(384, 0.75f, true) {
+                override fun removeEldestEntry(
+                    eldest: MutableMap.MutableEntry<DictHit, DictEntry?>?
+                ): Boolean = size > 384
+            }
+        }
+
+    // Corpus context map for the last committed word: queryBigramNext +
+    // toMap rebuilt the same ~62-entry map on every keystroke of a burst.
+    // Corpus data is static; benign race between query/prefetch threads
+    // only recomputes. Cleared with the query cache (derived rebuild).
+    @Volatile
+    private var ctxBigramCacheWord: String? = null
+
+    @Volatile
+    private var ctxBigramCache: Map<String, Double> = emptyMap()
+
+    // Next-word associations repeat for the same committed word pair
+    // (commit -> idle -> commit same word); the full computation scans
+    // the neural vocabulary. Personal learning invalidates via
+    // invalidateCache, which recordCandidateSelection always calls.
+    private val associationCache =
+        object : LinkedHashMap<String, List<String>>(128, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, List<String>>?
+            ): Boolean = size > 128
+        }
 
     val loadedEntryCount: Int
         get() = dictLookup.totalCount()
@@ -330,7 +357,10 @@ class ZhuyinEngine(
     fun invalidateCache() {
         synchronized(cacheLock) {
             queryCache.clear()
+            associationCache.clear()
         }
+        ctxBigramCacheWord = null
+        ctxBigramCache = emptyMap()
     }
 
     /**
@@ -379,6 +409,25 @@ class ZhuyinEngine(
         shouldContinue: () -> Boolean = { true }
     ): List<String> {
         if (previousWord.isEmpty() || !isLoaded) return emptyList()
+        val cacheKey = "$previousPreviousWord\t$previousWord\t$maxResults"
+        synchronized(cacheLock) { associationCache[cacheKey]?.let { return it } }
+        val computed = computeNextWordAssociations(
+            previousWord, maxResults, previousPreviousWord, shouldContinue
+        )
+        // Do not cache an aborted scan (empty from shouldContinue) or an
+        // empty result while derived data may still be building.
+        if (computed.isNotEmpty()) {
+            synchronized(cacheLock) { associationCache[cacheKey] = computed }
+        }
+        return computed
+    }
+
+    private fun computeNextWordAssociations(
+        previousWord: String,
+        maxResults: Int,
+        previousPreviousWord: String?,
+        shouldContinue: () -> Boolean
+    ): List<String> {
         val result = ArrayList<String>(maxResults)
         val seen = HashSet<String>(maxResults * 2)
         seen.add(previousWord)
@@ -577,11 +626,22 @@ class ZhuyinEngine(
         // (one indexed query) instead of a SQL point query per candidate.
         val ctxBigram: Map<String, Double> = if (previousCommittedWord.isNullOrEmpty()) {
             emptyMap()
+        } else if (ctxBigramCacheWord == previousCommittedWord) {
+            ctxBigramCache
         } else {
-            dictLookup.queryBigramNext(previousCommittedWord, 256).toMap()
+            dictLookup.queryBigramNext(previousCommittedWord, 256).toMap().also {
+                ctxBigramCacheWord = previousCommittedWord
+                ctxBigramCache = it
+            }
         }
+        val scoreCache = QueryScoreCache()
 
-        val bestByWordAndReading = LinkedHashMap<String, Candidate>(128)
+        // word -> reading -> best candidate. Nested maps avoid a
+        // "word\treading" key-string allocation for every considered hit
+        // (~250 per query, desktop ~0.07ms/query of pure GC pressure).
+        val bestByWordAndReading =
+            LinkedHashMap<String, LinkedHashMap<String, Candidate>>(128)
+        var bestCandidateCount = 0
         var hasFirstToneMatches = false
 
         fun consider(
@@ -592,8 +652,10 @@ class ZhuyinEngine(
             segments: List<DictEntry> = listOf(entry)
         ) {
             if (entry.lastTone == ZhuyinTone.FIRST) hasFirstToneMatches = true
-            val key = "${entry.word}\t${entry.zhuyin}"
-            val existing = bestByWordAndReading[key]
+            val byReading = bestByWordAndReading.getOrPut(entry.word) {
+                LinkedHashMap(2)
+            }
+            val existing = byReading[entry.zhuyin]
             if (existing == null ||
                 tier.priority < existing.tier.priority ||
                 (tier.priority == existing.tier.priority && consumedRawCount > existing.consumedTokenCount) ||
@@ -601,9 +663,14 @@ class ZhuyinEngine(
                     consumedRawCount == existing.consumedTokenCount &&
                     score > existing.score)
             ) {
-                bestByWordAndReading[key] = Candidate(entry, tier, score, consumedRawCount, segments)
+                if (existing == null) bestCandidateCount++
+                byReading[entry.zhuyin] =
+                    Candidate(entry, tier, score, consumedRawCount, segments)
             }
         }
+
+        fun allCandidates(): List<Candidate> =
+            bestByWordAndReading.values.flatMap { it.values }
 
         val fullRawCount = tokens.size
 
@@ -625,7 +692,7 @@ class ZhuyinEngine(
                     score = computeUnigramScore(
                         entry, previousCommittedWord, bonus = 10_000L,
                         previousPreviousCommittedWord, ctxBigram,
-                        hasUnigrams, hasBigrams, hasTrigrams
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache
                     ),
                     consumedRawCount = fullRawCount
                 )
@@ -694,7 +761,7 @@ class ZhuyinEngine(
                         score = computeUnigramScore(
                             entry, previousCommittedWord, bonus = 0L,
                             previousPreviousCommittedWord, ctxBigram,
-                            hasUnigrams, hasBigrams, hasTrigrams
+                            hasUnigrams, hasBigrams, hasTrigrams, scoreCache
                         ),
                         consumedRawCount = consumedRaw
                     )
@@ -712,7 +779,7 @@ class ZhuyinEngine(
             (System.nanoTime() - queryStartedNs) / 1_000_000 >= PARTIAL_RESULT_MIN_MS &&
             shouldContinue()
         ) {
-            onPartialResult(buildQueryResult(bestByWordAndReading, lockedReading, maxResults))
+            onPartialResult(buildQueryResult(allCandidates(), lockedReading, maxResults))
         }
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
@@ -744,19 +811,22 @@ class ZhuyinEngine(
                     // it must not lift a rare word over a common one.
                     var ctx = (ctxBigram[entry.word] ?: 0.0)
                         .coerceIn(0.0, CORPUS_PMI_CLAMP) +
-                        NEURAL_ASSOC_WEIGHT * dictLookup.neuralScore(
-                            previousCommittedWord, entry.word
-                        ).coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP)
+                        NEURAL_ASSOC_WEIGHT * scoreCache.neuralByWord.getOrPut(entry.word) {
+                            dictLookup.neuralScore(previousCommittedWord, entry.word)
+                        }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP)
                     if (hasBigrams) {
-                        ctx += userFreqStore.personalBigramScore(
-                            previousCommittedWord, entry.word
-                        ).coerceAtMost(PERSONAL_CTX_SCORE_CAP)
+                        ctx += scoreCache.personalBigramByWord.getOrPut(entry.word) {
+                            userFreqStore.personalBigramScore(
+                                previousCommittedWord, entry.word
+                            )
+                        }.coerceAtMost(PERSONAL_CTX_SCORE_CAP)
                     }
                     score += ctx.coerceAtMost(COMPLETION_CTX_CAP)
                 }
                 if (hasUnigrams) {
-                    score += userFreqStore.personalUnigramScore(entry.word, entry.zhuyin)
-                        .coerceAtMost(PERSONAL_CTX_SCORE_CAP)
+                    score += scoreCache.personalUniByEntry.getOrPut(entry) {
+                        userFreqStore.personalUnigramScore(entry.word, entry.zhuyin)
+                    }.coerceAtMost(PERSONAL_CTX_SCORE_CAP)
                 }
                 // Slight penalty per untyped key: among near-equal scores
                 // the completion needing fewer remaining keys wins.
@@ -784,7 +854,7 @@ class ZhuyinEngine(
         // Initials rank below every other tier, so when higher tiers already
         // fill the requested pool they can never be shown; skip the query.
         if (parsed.phoneticLength in 2..6 && !parsed.hasAnyBreak &&
-            bestByWordAndReading.size < maxResults &&
+            bestCandidateCount < maxResults &&
             (isExactMode || !parsed.hasExactSymbolConstraint)
         ) {
             // 9-grid: one key per syllable. Exact symbols: the typed
@@ -814,7 +884,7 @@ class ZhuyinEngine(
                     score = computeUnigramScore(
                         entry, previousCommittedWord, bonus = 0L,
                         previousPreviousCommittedWord, ctxBigram,
-                        hasUnigrams, hasBigrams, hasTrigrams
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache
                     ),
                     consumedRawCount = fullRawCount
                 )
@@ -840,6 +910,7 @@ class ZhuyinEngine(
                 hasUnigrams = hasUnigrams,
                 hasBigrams = hasBigrams,
                 hasTrigrams = hasTrigrams,
+                scoreCache = scoreCache,
                 fullRawCount = fullRawCount,
                 consider = { entry, tier, score, consumed ->
                     consider(entry, tier, score, consumed)
@@ -848,7 +919,7 @@ class ZhuyinEngine(
         }
         markStage("initials+order")
 
-        var result = buildQueryResult(bestByWordAndReading, lockedReading, maxResults)
+        var result = buildQueryResult(allCandidates(), lockedReading, maxResults)
         markStage("finalize")
 
         // Adjacent-key / structural correction （誤觸鄰鍵智慧糾錯）: run
@@ -904,11 +975,11 @@ class ZhuyinEngine(
      * the final result and the two-phase partial delivery.
      */
     private fun buildQueryResult(
-        bestByWordAndReading: Map<String, Candidate>,
+        candidates: Collection<Candidate>,
         lockedReading: String?,
         maxResults: Int
     ): QueryResult {
-        val sortedAll = bestByWordAndReading.values.sortedWith(CANDIDATE_COMPARATOR)
+        val sortedAll = candidates.sortedWith(CANDIDATE_COMPARATOR)
         val readings = buildGroupedReadings(sortedAll)
         val readingSet = readings.toHashSet()
         val finalCandidates = if (lockedReading != null && lockedReading in readingSet) {
@@ -975,6 +1046,7 @@ class ZhuyinEngine(
         hasUnigrams: Boolean,
         hasBigrams: Boolean,
         hasTrigrams: Boolean,
+        scoreCache: QueryScoreCache,
         fullRawCount: Int,
         consider: (DictEntry, MatchTier, Long, Int) -> Unit
     ) {
@@ -1055,7 +1127,7 @@ class ZhuyinEngine(
                     computeUnigramScore(
                         entry, previousCommittedWord, bonus = 0L,
                         previousPreviousCommittedWord, ctxBigram,
-                        hasUnigrams, hasBigrams, hasTrigrams
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache
                     ) - ORDER_TOLERANT_PENALTY,
                     fullRawCount
                 )
@@ -1189,12 +1261,12 @@ class ZhuyinEngine(
     }
 
     private fun buildEntryFromHit(hit: DictHit, layout: ZhuyinLayoutPreset): DictEntry? {
-        val cacheKey = "${layout.ordinal}|${hit.word}|${hit.reading}|${hit.freq}"
-        synchronized(entryCache) {
-            if (entryCache.containsKey(cacheKey)) return entryCache[cacheKey]
+        val cache = entryCaches[layout.ordinal]
+        synchronized(cache) {
+            if (cache.containsKey(hit)) return cache[hit]
         }
         val built = buildEntryFromHitUncached(hit, layout)
-        synchronized(entryCache) { entryCache[cacheKey] = built }
+        synchronized(cache) { cache[hit] = built }
         return built
     }
 
@@ -1351,6 +1423,22 @@ class ZhuyinEngine(
         return sb.toString()
     }
 
+    /**
+     * Per-query score memo: the same entry recurs across exact / partial /
+     * prefix / initials / order-tolerant stages, and each scoring paid
+     * synchronized personal-store lookups (key-string allocation + decay
+     * pow + ln) plus a 48-dim neural dot product. Context (previous
+     * words, ctxBigram) is fixed within one query, so memoizing by entry
+     * identity / word is bit-identical. Desktop measure: ~250 scorings
+     * per query cost ~0.19ms of neural+personal+key work before this.
+     */
+    private class QueryScoreCache {
+        val unigramBase = java.util.IdentityHashMap<DictEntry, Long>()
+        val neuralByWord = HashMap<String, Double>()
+        val personalUniByEntry = java.util.IdentityHashMap<DictEntry, Double>()
+        val personalBigramByWord = HashMap<String, Double>()
+    }
+
     private fun computeUnigramScore(
         entry: DictEntry,
         previousCommittedWord: String?,
@@ -1359,8 +1447,10 @@ class ZhuyinEngine(
         ctxBigram: Map<String, Double> = emptyMap(),
         hasUnigrams: Boolean = true,
         hasBigrams: Boolean = true,
-        hasTrigrams: Boolean = true
+        hasTrigrams: Boolean = true,
+        scoreCache: QueryScoreCache? = null
     ): Long {
+        scoreCache?.unigramBase?.get(entry)?.let { return it + bonus }
         // Log-scaled: one selection boosts ~55k (visible but not dominating
         // a 700k-frequency word), ten selections ~190k, then saturates.
         // Counts themselves decay with a 30-day half-life in the store, and
@@ -1398,18 +1488,23 @@ class ZhuyinEngine(
         // Bigram PMI is capped at 4.0, so this boost tops out near the
         // personal-bigram scale without swamping raw frequency.
         val corpusCtxBoost = if (!previousCommittedWord.isNullOrEmpty()) {
+            val neural = scoreCache?.neuralByWord?.getOrPut(entry.word) {
+                dictLookup.neuralScore(previousCommittedWord, entry.word)
+            } ?: dictLookup.neuralScore(previousCommittedWord, entry.word)
             val ctx = (ctxBigram[entry.word] ?: 0.0).coerceIn(0.0, CORPUS_PMI_CLAMP) +
-                NEURAL_ASSOC_WEIGHT * dictLookup.neuralScore(
-                    previousCommittedWord, entry.word
-                ).coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP)
+                NEURAL_ASSOC_WEIGHT * neural.coerceIn(
+                    -NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP
+                )
             (ctx * CORPUS_CTX_WEIGHT).toLong()
                 .coerceIn(-CORPUS_CTX_BOOST_CAP, CORPUS_CTX_BOOST_CAP)
         } else {
             0L
         }
         val phraseBonus = if (entry.syllables.size >= 2) 5_000L else 0L
-        return entry.baseFreq.toLong() + unigramBoost + bigramBoost +
-            trigramBoost + corpusCtxBoost + phraseBonus + bonus
+        val base = entry.baseFreq.toLong() + unigramBoost + bigramBoost +
+            trigramBoost + corpusCtxBoost + phraseBonus
+        scoreCache?.unigramBase?.put(entry, base)
+        return base + bonus
     }
 
     companion object {
