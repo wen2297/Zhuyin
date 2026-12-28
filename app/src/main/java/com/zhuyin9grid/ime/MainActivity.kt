@@ -261,6 +261,12 @@ class MainActivity : AppCompatActivity() {
             prefs.fuzzyCorrectionEnabled = isChecked
         }
 
+        val switchAdaptiveHitbox = findViewById<MaterialSwitch>(R.id.switch_adaptive_hitbox)
+        switchAdaptiveHitbox.isChecked = prefs.adaptiveHitboxEnabled
+        switchAdaptiveHitbox.setOnCheckedChangeListener { _, isChecked ->
+            prefs.adaptiveHitboxEnabled = isChecked
+        }
+
         val fullKbSwitch = findViewById<MaterialSwitch>(R.id.switch_full_keyboard)
         switchFullKeyboard = fullKbSwitch
         fullKbSwitch.isChecked = prefs.useFullKeyboard

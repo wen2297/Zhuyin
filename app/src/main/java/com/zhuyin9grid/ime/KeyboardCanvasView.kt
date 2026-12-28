@@ -1,0 +1,441 @@
+package com.zhuyin9grid.ime
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.util.AttributeSet
+import android.util.TypedValue
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewConfiguration
+
+/**
+ * High-refresh (120Hz) single-View Canvas keyboard with:
+ * - Offscreen static bitmap caching (`offscreenBitmap`) for zero layout passes on press/release.
+ * - Independent multi-touch pointer tracking (`ACTION_POINTER_DOWN` / `ACTION_POINTER_UP`).
+ * - Adaptive invisible hitboxes (4dp bias toward `predictedNextKeyIds`, visual caps unchanged).
+ * - Spacebar horizontal cursor scrubbing (every 12dp triggers DPAD left/right + CLOCK_TICK).
+ */
+class KeyboardCanvasView @JvmOverloads constructor(
+    context: Context,
+    attrs: AttributeSet? = null,
+    defStyleAttr: Int = 0
+) : View(context, attrs, defStyleAttr) {
+
+    enum class KeyRole {
+        PRIMARY,
+        FUNCTION,
+        ACCENT,
+        SELECTED
+    }
+
+    data class CanvasKey(
+        val id: String,
+        val label: String,
+        val rect: RectF,
+        val role: KeyRole,
+        val textSizeSp: Float,
+        val isSpacebar: Boolean = false,
+        val flickSymbols: String? = null
+    ) {
+        fun toBounds(): KeyBounds = KeyBounds(id, rect.left, rect.top, rect.right, rect.bottom)
+    }
+
+    interface Listener {
+        fun onKeyTap(key: CanvasKey)
+        fun onKeyFlick(key: CanvasKey, direction: ZhuyinLayout.FlickDirection, symbol: Char)
+        fun onKeyLongPress(key: CanvasKey)
+        fun onCursorScrub(steps: Int) // negative = left, positive = right
+        fun onSpaceScrubStateChanged(active: Boolean)
+    }
+
+    var listener: Listener? = null
+    var hapticEnabled: Boolean = true
+    var adaptiveHitboxEnabled: Boolean = true
+    var predictedNextKeyIds: Set<String> = emptySet()
+
+    private var palette: KeyboardThemePalette = KeyboardThemePalette.resolve(
+        context,
+        KeyboardThemePreset.DEFAULT
+    )
+    private var keys: List<CanvasKey> = emptyList()
+    private var keyBounds: List<KeyBounds> = emptyList()
+    private var keyById: Map<String, CanvasKey> = emptyMap()
+
+    private var offscreenBitmap: Bitmap? = null
+    private var offscreenCanvas: Canvas? = null
+    private var bitmapDirty: Boolean = true
+
+    private val density = resources.displayMetrics.density
+    private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+    private val flickThresholdPx = 26f * density
+    private val scrubStepPx = 12f * density
+    private val adaptiveMarginPx = 4f * density
+    private val keyCornerPx = 13.5f * density
+    private val shadowOffsetPx = 1.5f * density
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = (0.75f * density).coerceAtLeast(1f)
+    }
+    private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT
+    }
+    private val previewBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val previewTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT_BOLD
+    }
+
+    private data class PointerState(
+        val key: CanvasKey,
+        val downX: Float,
+        val downY: Float,
+        var lastX: Float,
+        var lastY: Float,
+        var isScrubbing: Boolean = false,
+        var scrubAccumPx: Float = 0f,
+        var flickDirection: ZhuyinLayout.FlickDirection? = null,
+        var longPressFired: Boolean = false,
+        var longPressRunnable: Runnable? = null
+    )
+
+    private val activePointers = LinkedHashMap<Int, PointerState>()
+
+    init {
+        isClickable = true
+        isFocusable = true
+    }
+
+    fun setThemePalette(newPalette: KeyboardThemePalette) {
+        if (palette == newPalette) return
+        palette = newPalette
+        bitmapDirty = true
+        invalidate()
+    }
+
+    fun setKeys(newKeys: List<CanvasKey>) {
+        if (keys == newKeys) return
+        keys = newKeys
+        keyBounds = newKeys.map { it.toBounds() }
+        keyById = newKeys.associateBy { it.id }
+        bitmapDirty = true
+        invalidate()
+    }
+
+    fun clearPressedStates() {
+        for (state in activePointers.values) {
+            state.longPressRunnable?.let { removeCallbacks(it) }
+        }
+        if (activePointers.isNotEmpty()) {
+            activePointers.clear()
+            invalidate()
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w != oldw || h != oldh) {
+            releaseBitmap()
+            bitmapDirty = true
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        clearPressedStates()
+        releaseBitmap()
+        super.onDetachedFromWindow()
+    }
+
+    private fun releaseBitmap() {
+        offscreenBitmap?.recycle()
+        offscreenBitmap = null
+        offscreenCanvas = null
+    }
+
+    private fun ensureOffscreenBitmap() {
+        val w = width
+        val h = height
+        if (w <= 0 || h <= 0) return
+
+        var bmp = offscreenBitmap
+        if (bmp == null || bmp.width != w || bmp.height != h) {
+            releaseBitmap()
+            bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            offscreenBitmap = bmp
+            offscreenCanvas = Canvas(bmp)
+            bitmapDirty = true
+        }
+        if (!bitmapDirty) return
+
+        val c = offscreenCanvas ?: return
+        c.drawColor(palette.keyboardBg)
+        for (key in keys) {
+            drawKeyCap(c, key, pressed = false)
+        }
+        bitmapDirty = false
+    }
+
+    private fun drawKeyCap(canvas: Canvas, key: CanvasKey, pressed: Boolean) {
+        val r = key.rect
+        val shadowColor = when (key.role) {
+            KeyRole.PRIMARY -> palette.keyPrimaryShadow
+            KeyRole.FUNCTION, KeyRole.SELECTED -> palette.keyFuncShadow
+            KeyRole.ACCENT -> palette.keyAccentShadow
+        }
+        val fillColor = when (key.role) {
+            KeyRole.PRIMARY -> if (pressed) palette.keyPrimaryPressed else palette.keyPrimaryBg
+            KeyRole.FUNCTION -> if (pressed) palette.keyFuncPressed else palette.keyFuncBg
+            KeyRole.SELECTED -> if (pressed) palette.keyAccentBg else palette.keySelectedBg
+            KeyRole.ACCENT -> if (pressed) palette.keyAccentPressed else palette.keyAccentBg
+        }
+        val textColor = when (key.role) {
+            KeyRole.PRIMARY -> palette.keyPrimaryText
+            KeyRole.FUNCTION -> palette.keyFuncText
+            KeyRole.SELECTED -> palette.keySelectedText
+            KeyRole.ACCENT -> palette.keyAccentText
+        }
+
+        // Subtle drop shadow
+        if (!pressed) {
+            shadowPaint.color = shadowColor
+            canvas.drawRoundRect(
+                r.left,
+                r.top + shadowOffsetPx,
+                r.right,
+                r.bottom + shadowOffsetPx,
+                keyCornerPx,
+                keyCornerPx,
+                shadowPaint
+            )
+        }
+
+        // Rounded fill
+        fillPaint.color = fillColor
+        val topOffset = if (pressed) shadowOffsetPx * 0.5f else 0f
+        canvas.drawRoundRect(
+            r.left,
+            r.top + topOffset,
+            r.right,
+            r.bottom + topOffset,
+            keyCornerPx,
+            keyCornerPx,
+            fillPaint
+        )
+
+        // Hairline border
+        borderPaint.color = palette.popupBorder
+        borderPaint.alpha = if (palette.isLight) 42 else 28
+        canvas.drawRoundRect(
+            r.left,
+            r.top + topOffset,
+            r.right,
+            r.bottom + topOffset,
+            keyCornerPx,
+            keyCornerPx,
+            borderPaint
+        )
+
+        // Centered label
+        textPaint.color = textColor
+        textPaint.textSize = spToPx(key.textSizeSp)
+        val fm = textPaint.fontMetrics
+        val baseline = r.centerY() + topOffset - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(key.label, r.centerX(), baseline, textPaint)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        ensureOffscreenBitmap()
+        val bmp = offscreenBitmap
+        if (bmp != null) {
+            canvas.drawBitmap(bmp, 0f, 0f, null)
+        } else {
+            canvas.drawColor(palette.keyboardBg)
+        }
+
+        // Overlay ONLY pressed keys and active flick previews for 120Hz zero-layout redraw
+        for (state in activePointers.values) {
+            drawKeyCap(canvas, state.key, pressed = true)
+            val dir = state.flickDirection
+            val syms = state.key.flickSymbols
+            if (dir != null && syms != null && dir.symbolIndex in syms.indices) {
+                val previewSym = syms[dir.symbolIndex].toString()
+                val bubbleW = 40f * density
+                val bubbleH = 38f * density
+                val cx = state.key.rect.centerX()
+                val bottom = (state.key.rect.top - 6f * density).coerceAtLeast(bubbleH)
+                val top = bottom - bubbleH
+                previewBgPaint.color = palette.popupBg
+                canvas.drawRoundRect(
+                    cx - bubbleW * 0.5f,
+                    top,
+                    cx + bubbleW * 0.5f,
+                    bottom,
+                    12f * density,
+                    12f * density,
+                    previewBgPaint
+                )
+                previewTextPaint.color = palette.keyPrimaryText
+                previewTextPaint.textSize = spToPx(20f)
+                val fm = previewTextPaint.fontMetrics
+                canvas.drawText(
+                    previewSym,
+                    cx,
+                    (top + bottom) * 0.5f - (fm.ascent + fm.descent) * 0.5f,
+                    previewTextPaint
+                )
+            }
+        }
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val actionIndex = event.actionIndex
+
+        when (action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                val pointerId = event.getPointerId(actionIndex)
+                val x = event.getX(actionIndex)
+                val y = event.getY(actionIndex)
+                val keyId = AdaptiveHitbox.findKeyIdAt(
+                    keys = keyBounds,
+                    x = x,
+                    y = y,
+                    predictedNextKeyIds = predictedNextKeyIds,
+                    biasMarginPx = adaptiveMarginPx,
+                    enabled = adaptiveHitboxEnabled
+                ) ?: return true
+                val key = keyById[keyId] ?: return true
+
+                if (hapticEnabled) {
+                    performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                }
+
+                val state = PointerState(
+                    key = key,
+                    downX = x,
+                    downY = y,
+                    lastX = x,
+                    lastY = y
+                )
+                if (!key.isSpacebar) {
+                    val lpRunnable = Runnable {
+                        val active = activePointers[pointerId] ?: return@Runnable
+                        if (!active.isScrubbing && active.flickDirection == null && !active.longPressFired) {
+                            active.longPressFired = true
+                            listener?.onKeyLongPress(active.key)
+                        }
+                    }
+                    state.longPressRunnable = lpRunnable
+                    postDelayed(lpRunnable, LONG_PRESS_DELAY_MS)
+                }
+                activePointers[pointerId] = state
+                invalidateKey(key.rect)
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                var needsRedraw = false
+                for (i in 0 until event.pointerCount) {
+                    val pointerId = event.getPointerId(i)
+                    val state = activePointers[pointerId] ?: continue
+                    val x = event.getX(i)
+                    val y = event.getY(i)
+                    val dxTotal = x - state.downX
+                    val dyTotal = y - state.downY
+
+                    if (state.key.isSpacebar) {
+                        if (!state.isScrubbing && kotlin.math.abs(dxTotal) > touchSlop) {
+                            state.isScrubbing = true
+                            state.scrubAccumPx = 0f
+                            listener?.onSpaceScrubStateChanged(true)
+                        }
+                        if (state.isScrubbing) {
+                            state.scrubAccumPx += (x - state.lastX)
+                            val steps = (state.scrubAccumPx / scrubStepPx).toInt()
+                            if (steps != 0) {
+                                state.scrubAccumPx -= steps * scrubStepPx
+                                if (hapticEnabled) {
+                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                }
+                                listener?.onCursorScrub(steps)
+                            }
+                        }
+                    } else if (!state.key.flickSymbols.isNullOrEmpty() && !state.longPressFired) {
+                        val distSq = dxTotal * dxTotal + dyTotal * dyTotal
+                        val newDir = if (distSq >= flickThresholdPx * flickThresholdPx) {
+                            if (kotlin.math.abs(dxTotal) >= kotlin.math.abs(dyTotal)) {
+                                if (dxTotal < 0) ZhuyinLayout.FlickDirection.LEFT else ZhuyinLayout.FlickDirection.RIGHT
+                            } else {
+                                if (dyTotal < 0) ZhuyinLayout.FlickDirection.UP else ZhuyinLayout.FlickDirection.DOWN
+                            }
+                        } else {
+                            null
+                        }
+                        if (newDir != state.flickDirection) {
+                            state.flickDirection = newDir
+                            if (newDir != null) {
+                                state.longPressRunnable?.let { removeCallbacks(it) }
+                            }
+                            needsRedraw = true
+                        }
+                    }
+
+                    state.lastX = x
+                    state.lastY = y
+                }
+                if (needsRedraw) invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val pointerId = event.getPointerId(actionIndex)
+                val state = activePointers.remove(pointerId) ?: return true
+                state.longPressRunnable?.let { removeCallbacks(it) }
+                if (state.isScrubbing) {
+                    listener?.onSpaceScrubStateChanged(false)
+                } else if (!state.longPressFired) {
+                    val dir = state.flickDirection
+                    val syms = state.key.flickSymbols
+                    if (dir != null && syms != null && dir.symbolIndex in syms.indices) {
+                        listener?.onKeyFlick(state.key, dir, syms[dir.symbolIndex])
+                    } else {
+                        listener?.onKeyTap(state.key)
+                    }
+                }
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                clearPressedStates()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun invalidateKey(rect: RectF) {
+        invalidate(
+            (rect.left - 4f * density).toInt(),
+            (rect.top - 48f * density).toInt().coerceAtLeast(0),
+            (rect.right + 4f * density).toInt(),
+            (rect.bottom + 6f * density).toInt()
+        )
+    }
+
+    private fun spToPx(sp: Float): Float =
+        TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, sp, resources.displayMetrics)
+
+    companion object {
+        private const val LONG_PRESS_DELAY_MS = 380L
+    }
+}

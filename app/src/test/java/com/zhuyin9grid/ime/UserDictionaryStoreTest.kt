@@ -220,4 +220,29 @@ class UserDictionaryStoreTest {
             reloaded.getBigramsAfter("嘉玉")
         )
     }
+
+    @Test
+    fun rollbackRecentLearnDecrementsAndRemovesZeroedEntries() {
+        val file = File(tempFolder.newFolder("lexicon_rollback"), UserDictionaryStore.FILE_NAME)
+        val store = UserDictionaryStore(file)
+
+        // Learn once then roll back -> both unigram and bigram removed completely
+        store.incrementUnigramCount("誤選詞", "ㄨˋㄒㄩㄢˇㄘˊ")
+        store.incrementBigramCount("我", "誤選詞")
+        assertEquals(1, store.getUnigramCount("誤選詞", "ㄨˋㄒㄩㄢˇㄘˊ"))
+        assertEquals(1, store.getBigramCount("我", "誤選詞"))
+
+        assertTrue(store.rollbackRecentLearn("誤選詞", prevWord = "我", zhuyin = "ㄨˋㄒㄩㄢˇㄘˊ"))
+        assertEquals(0, store.getUnigramCount("誤選詞", "ㄨˋㄒㄩㄢˇㄘˊ"))
+        assertEquals(0, store.getBigramCount("我", "誤選詞"))
+
+        // Learn twice then roll back once -> count decrements from 2 to 1
+        store.incrementUnigramCount("常選", "ㄔㄤˊㄒㄩㄢˇ")
+        store.incrementUnigramCount("常選", "ㄔㄤˊㄒㄩㄢˇ")
+        store.incrementBigramCount("很", "常選")
+        store.incrementBigramCount("很", "常選")
+        assertTrue(store.rollbackRecentLearn("常選", prevWord = "很", zhuyin = "ㄔㄤˊㄒㄩㄢˇ"))
+        assertEquals(1, store.getUnigramCount("常選", "ㄔㄤˊㄒㄩㄢˇ"))
+        assertEquals(1, store.getBigramCount("很", "常選"))
+    }
 }

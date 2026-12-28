@@ -65,6 +65,10 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FUZZY_CORRECTION, true)
         set(value) = prefs.edit().putBoolean(KEY_FUZZY_CORRECTION, value).apply()
 
+    var adaptiveHitboxEnabled: Boolean
+        get() = prefs.getBoolean(KEY_ADAPTIVE_HITBOX, true)
+        set(value) = prefs.edit().putBoolean(KEY_ADAPTIVE_HITBOX, value).apply()
+
     var autoSegment: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SEGMENT, value).apply()
@@ -150,6 +154,7 @@ class ImePreferences(context: Context) {
         const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
         const val KEY_USE_FULL_KEYBOARD = "use_full_keyboard"
         const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
+        const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"

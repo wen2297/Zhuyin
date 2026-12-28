@@ -416,6 +416,77 @@ class UserDictionaryStore(
         return removed
     }
 
+    /**
+     * Rolls back the most recent learning increment caused by a mis-selected candidate:
+     * decrements the unigram count (by [zhuyin] if provided, else the most recently used
+     * entry for [word]) and the `(prevWord, word)` bigram count by 1, removing entries
+     * whose count reaches zero.
+     */
+    fun rollbackRecentLearn(
+        word: String,
+        prevWord: String?,
+        zhuyin: String? = null
+    ): Boolean {
+        if (word.isEmpty()) return false
+        val changed = synchronized(lock) {
+            var didChange = false
+
+            // 1. Roll back unigram
+            val targetUniKey = if (!zhuyin.isNullOrEmpty()) {
+                val exact = unigramKey(word, zhuyin)
+                if (unigrams.containsKey(exact)) exact else null
+            } else {
+                unigrams.entries
+                    .filter { it.value.word == word }
+                    .maxByOrNull { it.value.lastUsedMs }
+                    ?.key
+            }
+            if (targetUniKey != null) {
+                val item = unigrams[targetUniKey]
+                if (item != null) {
+                    val nextCount = effectiveCount(item.count, item.lastUsedMs) - 1
+                    if (nextCount <= 0) {
+                        unigrams.remove(targetUniKey)
+                    } else {
+                        unigrams[targetUniKey] = item.copy(count = nextCount)
+                    }
+                    didChange = true
+                }
+            }
+
+            // 2. Roll back bigram if prevWord was recorded
+            if (!prevWord.isNullOrEmpty()) {
+                val bKey = bigramKey(prevWord, word)
+                val bItem = bigrams[bKey]
+                if (bItem != null) {
+                    val nextCount = effectiveCount(bItem.count, bItem.lastUsedMs) - 1
+                    if (nextCount <= 0) {
+                        bigrams.remove(bKey)
+                        bigramKeysByPrev[prevWord]?.remove(bKey)
+                        if (bigramKeysByPrev[prevWord]?.isEmpty() == true) {
+                            bigramKeysByPrev.remove(prevWord)
+                        }
+                    } else {
+                        bigrams[bKey] = bItem.copy(count = nextCount)
+                    }
+                    val prevTotal = bigramTotalsByPrev[prevWord] ?: 1
+                    if (prevTotal <= 1) {
+                        bigramTotalsByPrev.remove(prevWord)
+                    } else {
+                        bigramTotalsByPrev[prevWord] = prevTotal - 1
+                    }
+                    didChange = true
+                }
+            }
+
+            if (didChange) {
+                saveLocked()
+            }
+            didChange
+        }
+        return changed
+    }
+
     /** Deletes every learned unigram, personal n-gram and custom phrase. */
     fun clearAllLearning() {
         synchronized(lock) {
