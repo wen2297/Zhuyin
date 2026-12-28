@@ -41,6 +41,29 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.hypot
 
+/**
+ * Tracks active pointer ids on one key so overlapping fingers during rapid
+ * typing each register exactly once. Standard View click handling only
+ * reliably delivers the first pointer; ACTION_POINTER_DOWN/UP for a second
+ * finger landing before the first lifts were previously dropped, losing
+ * keystrokes when typing fast.
+ */
+internal class MultiTouchTapTracker {
+    private val activeIds = mutableSetOf<Int>()
+
+    /** Returns true when this down should fire the key action. */
+    fun onDown(pointerId: Int): Boolean = activeIds.add(pointerId)
+
+    /** Returns true when no pointers remain on the key. */
+    fun onUp(pointerId: Int): Boolean {
+        activeIds.remove(pointerId)
+        return activeIds.isEmpty()
+    }
+
+    fun reset() = activeIds.clear()
+    val isActive: Boolean get() = activeIds.isNotEmpty()
+}
+
 class Zhuyin9GridImeService : InputMethodService() {
 
     private enum class KeyboardMode {
@@ -967,8 +990,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         val emptyTv = TextView(ctx).apply {
             text = getString(R.string.no_candidates_hint)
             gravity = Gravity.CENTER_VERTICAL
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(12), 0, dp(12), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setPadding(dp(14), 0, dp(14), 0)
             visibility = View.GONE
         }
         emptyCandidateHintView = emptyTv
@@ -977,7 +1000,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         for (i in 0 until CANDIDATE_POOL_SIZE) {
             if (i > 0) {
                 val div = View(ctx).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(18)).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(22)).apply {
                         gravity = Gravity.CENTER_VERTICAL
                     }
                     visibility = View.GONE
@@ -991,8 +1014,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 isFocusable = true
                 maxLines = 1
                 includeFontPadding = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
-                setPadding(dp(15), 0, dp(15), 0)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
+                setPadding(dp(17), 0, dp(17), 0)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -1023,12 +1046,12 @@ class Zhuyin9GridImeService : InputMethodService() {
             isClickable = true
             isFocusable = true
             includeFontPadding = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setPadding(dp(8), dp(2), dp(8), dp(2))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(11), dp(4), dp(11), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(20)
-            ).apply { marginEnd = dp(6) }
+                dp(30)
+            ).apply { marginEnd = dp(8) }
             visibility = View.GONE
             attachCrispDownHaptic(this)
             setOnClickListener { onClearToneOrReadingFilter() }
@@ -1043,12 +1066,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                 isFocusable = true
                 includeFontPadding = false
                 maxLines = 1
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(dp(7), dp(1), dp(7), dp(1))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                setPadding(dp(11), dp(4), dp(11), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(20)
-                ).apply { marginEnd = dp(4) }
+                    dp(30)
+                ).apply { marginEnd = dp(6) }
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener { v ->
@@ -1448,14 +1471,12 @@ class Zhuyin9GridImeService : InputMethodService() {
         )
         for ((btn, tone) in toneBindings) {
             if (btn == null) continue
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener { onToneKeyTapped(tone) }
+            attachFastTapKey(btn) { onToneKeyTapped(tone) }
         }
 
         // Left column: Idle (， / 。 / ？) <-> Composing (ˊ / ˇ / ˋ)
         keyLeft0?.let { btn ->
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener {
+            attachFastTapKey(btn) {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.SECOND)
                 } else {
@@ -1465,8 +1486,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
         }
         keyLeft1?.let { btn ->
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener {
+            attachFastTapKey(btn) {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.THIRD)
                 } else {
@@ -1476,8 +1496,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
         }
         keyLeft2?.let { btn ->
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener {
+            attachFastTapKey(btn) {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.FOURTH)
                 } else {
@@ -1491,8 +1510,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         keyBackspace?.let { attachRepeatableBackspace(it) }
 
         keyRight2?.let { btn ->
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener {
+            attachFastTapKey(btn) {
                 if (inputTokens.isNotEmpty() || lastClearedTokens.isNotEmpty()) {
                     onRetypeOrUndoTapped()
                 } else {
@@ -1503,8 +1521,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
 
         keyRight3?.let { btn ->
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener {
+            attachFastTapKey(btn) {
                 if (inputTokens.isNotEmpty()) {
                     onToneKeyTapped(ZhuyinTone.NEUTRAL)
                 } else {
@@ -1527,20 +1544,16 @@ class Zhuyin9GridImeService : InputMethodService() {
         keyMode123Eleven?.let { attachCrispDownHaptic(it); it.setOnClickListener(openSymbols) }
 
         keyModeAbcTen?.let { btn ->
-            attachCrispDownHaptic(btn)
-            btn.setOnClickListener {
+            attachFastTapKey(btn) {
                 commitComposingTopIfNeeded()
                 switchMode(KeyboardMode.ABC)
             }
         }
 
-        val spaceAction = View.OnClickListener { onZhuyinSpaceTapped() }
-        keySpaceTen?.let { attachCrispDownHaptic(it); it.setOnClickListener(spaceAction) }
-        keySpaceEleven?.let { attachCrispDownHaptic(it); it.setOnClickListener(spaceAction) }
-
-        val enterAction = View.OnClickListener { onEnterKeyTapped() }
-        keyEnterTen?.let { attachCrispDownHaptic(it); it.setOnClickListener(enterAction) }
-        keyEnterEleven?.let { attachCrispDownHaptic(it); it.setOnClickListener(enterAction) }
+        keySpaceTen?.let { attachFastTapKey(it) { onZhuyinSpaceTapped() } }
+        keySpaceEleven?.let { attachFastTapKey(it) { onZhuyinSpaceTapped() } }
+        keyEnterTen?.let { attachFastTapKey(it) { onEnterKeyTapped() } }
+        keyEnterEleven?.let { attachFastTapKey(it) { onEnterKeyTapped() } }
     }
 
     private fun setupEmojiControls() {
@@ -1882,41 +1895,57 @@ class Zhuyin9GridImeService : InputMethodService() {
         var flickTriggered = false
         var flickSymbol: Char? = null
         var longPressTriggered = false
+        // Per-key pointer + long-press state: a second finger landing on
+        // another key before the first lifts (normal at typing speed) must
+        // not cancel or swallow this key. Previously only ACTION_DOWN/UP
+        // were handled, so ACTION_POINTER_DOWN/UP keys never registered.
+        var activePointerId = -1
+        var longPressRunnable: Runnable? = null
+
+        fun cancelOwnLongPress() {
+            longPressRunnable?.let { mainHandler.removeCallbacks(it) }
+            longPressRunnable = null
+        }
 
         keyView.setOnTouchListener { v, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    resetAllKeyInteractions()
-                    activePressedKeyView = v
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (activePointerId != -1) return@setOnTouchListener true
+                    val idx = event.actionIndex
+                    activePointerId = event.getPointerId(idx)
+                    if (symbolPopup != null || flickPreviewPopup != null) dismissAllPopups()
                     v.isPressed = true
                     performKeyTapHaptic(v)
-                    downX = event.x
-                    downY = event.y
+                    downX = event.getX(idx)
+                    downY = event.getY(idx)
                     flickTriggered = false
                     flickSymbol = null
                     longPressTriggered = false
 
                     val runnable = Runnable {
-                        activeLongPressRunnable = null
+                        longPressRunnable = null
                         longPressTriggered = true
-                        clearPressedView(v)
+                        v.isPressed = false
                         dismissFlickPreviewPopup()
                         performLongPressHaptic(v)
                         showSymbolPickerPopup(v, keyCode, preset)
                     }
+                    longPressRunnable = runnable
                     activeLongPressRunnable = runnable
                     mainHandler.postDelayed(runnable, LONG_PRESS_DELAY_MS)
                     true
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    if (longPressTriggered) return@setOnTouchListener true
-                    val dx = event.x - downX
-                    val dy = event.y - downY
+                    if (longPressTriggered || activePointerId == -1) return@setOnTouchListener true
+                    val idx = event.findPointerIndex(activePointerId)
+                    if (idx < 0) return@setOnTouchListener true
+                    val dx = event.getX(idx) - downX
+                    val dy = event.getY(idx) - downY
                     val distance = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
                     if (distance >= flickThresholdPx) {
-                        cancelActiveLongPress()
+                        cancelOwnLongPress()
                         val direction = if (abs(dx) >= abs(dy)) {
                             if (dx < 0f) ZhuyinLayout.FlickDirection.LEFT else ZhuyinLayout.FlickDirection.RIGHT
                         } else {
@@ -1936,9 +1965,13 @@ class Zhuyin9GridImeService : InputMethodService() {
                     true
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    cancelActiveLongPress()
-                    clearPressedView(v)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.getPointerId(event.actionIndex) != activePointerId) {
+                        return@setOnTouchListener true
+                    }
+                    activePointerId = -1
+                    cancelOwnLongPress()
+                    v.isPressed = false
                     dismissFlickPreviewPopup()
 
                     if (!longPressTriggered) {
@@ -1947,7 +1980,6 @@ class Zhuyin9GridImeService : InputMethodService() {
                             onExactSymbolChosen(chosen)
                         } else {
                             onKeyCodeTapped(keyCode)
-                            v.performClick()
                         }
                     }
                     flickTriggered = false
@@ -1957,15 +1989,61 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    cancelActiveLongPress()
-                    clearPressedView(v)
+                    // Gesture aborted by the system/parent: still register a
+                    // plain tap instead of silently dropping the keystroke.
+                    val wasActive = activePointerId != -1
+                    activePointerId = -1
+                    cancelOwnLongPress()
+                    v.isPressed = false
                     dismissFlickPreviewPopup()
+                    if (wasActive && !longPressTriggered && !flickTriggered) {
+                        onKeyCodeTapped(keyCode)
+                    }
                     flickTriggered = false
                     flickSymbol = null
                     longPressTriggered = false
                     true
                 }
 
+                else -> false
+            }
+        }
+    }
+
+    /**
+     * Fast tap key: fires on ACTION_DOWN / ACTION_POINTER_DOWN immediately
+     * (visual + haptic + input recorded, never waiting for release or
+     * query), and every overlapping finger registers exactly once.
+     * Used for 41-key symbols/tones, tone side keys, space and enter,
+     * where standard click handling loses rapid overlapping taps.
+     * Click listener is kept for accessibility performClick; the touch
+     * listener consumes events so it never double-fires.
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachFastTapKey(view: View, action: () -> Unit) {
+        val tracker = MultiTouchTapTracker()
+        view.setOnClickListener { action() }
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (tracker.onDown(event.getPointerId(event.actionIndex))) {
+                        v.isPressed = true
+                        performKeyTapHaptic(v)
+                        action()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    if (tracker.onUp(event.getPointerId(event.actionIndex))) {
+                        v.isPressed = false
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    tracker.reset()
+                    v.isPressed = false
+                    true
+                }
                 else -> false
             }
         }
@@ -2456,8 +2534,9 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ).apply {
                     textSize = 15.5f
                     setPadding(0, dp(2), 0, dp(2))
-                    // Locked to ACTION_DOWN target via standard click + crisp ACTION_DOWN haptic
-                    setOnClickListener {
+                    // Fire on ACTION_DOWN (incl. overlapping fingers) so
+                    // rapid typing never loses a symbol.
+                    attachFastTapKey(this) {
                         if (tone != null) {
                             onToneKeyTapped(tone)
                         } else if (ZhuyinLayout.isZhuyinSymbol(ch)) {
@@ -2505,11 +2584,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         val btnSpace = createThemedTextKey(ctx, getString(R.string.key_full_zhuyin_space), 2.85f, false, 4).apply {
             textSize = 13.5f
-            setOnClickListener { onZhuyinSpaceTapped() }
+            attachFastTapKey(this) { onZhuyinSpaceTapped() }
         }
         val btnEr = createThemedTextKey(ctx, FullZhuyinLayout.BOTTOM_ER, 0.95f, false, 4).apply {
             textSize = 15.5f
-            setOnClickListener { onExactSymbolChosen(FullZhuyinLayout.BOTTOM_ER[0]) }
+            attachFastTapKey(this) { onExactSymbolChosen(FullZhuyinLayout.BOTTOM_ER[0]) }
         }
         val btnBack = createThemedIconKey(
             ctx = ctx,
@@ -2529,7 +2608,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             marginEndDp = 0
         ).apply {
             tag = TAG_ENTER_KEY
-            setOnClickListener { onEnterKeyTapped() }
+            attachFastTapKey(this) { onEnterKeyTapped() }
         }
         enterIconButtons.add(btnEnter)
 
@@ -2780,27 +2859,32 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachRepeatableBackspace(view: View) {
+        var activePointerId = -1
         view.setOnTouchListener { v, event ->
             when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    resetAllKeyInteractions()
-                    activePressedKeyView = v
-                    v.isPressed = true
-                    performKeyTapHaptic(v)
-                    handleBackspaceStep()
-                    startContinuousDelete(v)
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (activePointerId == -1) {
+                        activePointerId = event.getPointerId(event.actionIndex)
+                        v.isPressed = true
+                        performKeyTapHaptic(v)
+                        handleBackspaceStep()
+                        startContinuousDelete(v)
+                    }
                     true
                 }
 
-                MotionEvent.ACTION_UP -> {
-                    clearPressedView(v)
-                    stopContinuousDelete()
-                    v.performClick()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    if (event.getPointerId(event.actionIndex) == activePointerId) {
+                        activePointerId = -1
+                        v.isPressed = false
+                        stopContinuousDelete()
+                    }
                     true
                 }
 
                 MotionEvent.ACTION_CANCEL -> {
-                    clearPressedView(v)
+                    activePointerId = -1
+                    v.isPressed = false
                     stopContinuousDelete()
                     true
                 }
@@ -3441,12 +3525,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                 isFocusable = true
                 includeFontPadding = false
                 maxLines = 1
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                setPadding(dp(7), dp(1), dp(7), dp(1))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
+                setPadding(dp(11), dp(4), dp(11), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(20)
-                ).apply { marginEnd = dp(4) }
+                    dp(30)
+                ).apply { marginEnd = dp(6) }
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener { v ->
@@ -3520,8 +3604,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(46)
-                ).apply { bottomMargin = dp(4) }
+                    dp(52)
+                ).apply { bottomMargin = dp(5) }
             }
             for (c in 0 until cols) {
                 val cand = list.getOrNull(idx + c)
@@ -3532,7 +3616,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         isClickable = true
                         isFocusable = true
                         maxLines = 1
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
                         setTextColor(palette.keyPrimaryText)
                         background = palette.buildPrimaryKeyDrawable(corner, shadow)
                         layoutParams = LinearLayout.LayoutParams(
