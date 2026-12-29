@@ -332,17 +332,33 @@ class KeyboardCanvasView @JvmOverloads constructor(
         textPaint.textSize = spToPx(if (labelOverride != null) 12.5f else key.textSizeSp)
         val fm = textPaint.fontMetrics
         val hasSub = labelOverride == null && !key.subLabel.isNullOrEmpty()
-        val mainX = if (hasSub) r.centerX() - 4f * density else r.centerX()
-        val mainY = if (hasSub) r.centerY() + 2f * density + topOffset else r.centerY() + topOffset
-        val baseline = mainY - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(textToDraw, mainX, baseline, textPaint)
-        if (hasSub) {
-            subTextPaint.color = palette.keyPrimarySubText
-            subTextPaint.textSize = spToPx((key.textSizeSp * 0.66f).coerceIn(11f, 14f))
+        if (isBig20Mode && hasSub) {
+            // 20-key two-symbol keys: primary centered in the upper half,
+            // secondary centered directly below it in the lower half.
+            val primaryCenterY = r.top + r.height() * 0.36f + topOffset
+            val primaryBaselineY = primaryCenterY - (fm.ascent + fm.descent) / 2f
+            canvas.drawText(textToDraw, r.centerX(), primaryBaselineY, textPaint)
+            subTextPaint.textAlign = Paint.Align.CENTER
+            subTextPaint.color = (textColor and 0x00FFFFFF) or (0xC7 shl 24)
+            subTextPaint.textSize = spToPx(key.textSizeSp * 0.62f)
             val sfm = subTextPaint.fontMetrics
-            val subX = r.right - 7f * density
-            val subY = r.top + 5f * density + topOffset - sfm.ascent
-            canvas.drawText(key.subLabel!!, subX, subY, subTextPaint)
+            val secondaryCenterY = r.top + r.height() * 0.76f + topOffset
+            val secondaryBaselineY = secondaryCenterY - (sfm.ascent + sfm.descent) / 2f
+            canvas.drawText(key.subLabel!!, r.centerX(), secondaryBaselineY, subTextPaint)
+        } else {
+            val mainX = if (hasSub) r.centerX() - 4f * density else r.centerX()
+            val mainY = if (hasSub) r.centerY() + 2f * density + topOffset else r.centerY() + topOffset
+            val baseline = mainY - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(textToDraw, mainX, baseline, textPaint)
+            if (hasSub) {
+                subTextPaint.textAlign = Paint.Align.RIGHT
+                subTextPaint.color = palette.keyPrimarySubText
+                subTextPaint.textSize = spToPx((key.textSizeSp * 0.66f).coerceIn(11f, 14f))
+                val sfm = subTextPaint.fontMetrics
+                val subX = r.right - 7f * density
+                val subY = r.top + 5f * density + topOffset - sfm.ascent
+                canvas.drawText(key.subLabel!!, subX, subY, subTextPaint)
+            }
         }
     }
 
