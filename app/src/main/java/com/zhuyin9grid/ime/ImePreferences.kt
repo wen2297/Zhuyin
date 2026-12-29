@@ -73,6 +73,10 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SEGMENT, value).apply()
 
+    var undoCommitOnBackspace: Boolean
+        get() = prefs.getBoolean(KEY_UNDO_COMMIT_BACKSPACE, false)
+        set(value) = prefs.edit().putBoolean(KEY_UNDO_COMMIT_BACKSPACE, value).apply()
+
     var hapticEnabled: Boolean
         get() = prefs.getBoolean(KEY_HAPTIC_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, value).apply()
@@ -156,6 +160,7 @@ class ImePreferences(context: Context) {
         const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"
         const val KEY_AUTO_SEGMENT = "auto_segment"
+        const val KEY_UNDO_COMMIT_BACKSPACE = "undo_commit_on_backspace"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"

@@ -4115,16 +4115,20 @@ class Zhuyin9GridImeService : InputMethodService() {
             ic.endBatchEdit()
         }
 
-        lastCommitUndo = LastCommitUndo(
-            committedText = committedWord,
-            previousRawTokens = rawTokensBeforeCommit,
-            previousLockedReading = lockedBeforeCommit,
-            learnedSegments = if (learningAllowed) candidate.segments.toList() else emptyList(),
-            learnedPrevWord = learnPrev,
-            learnedPrev2Word = learnPrev2,
-            learnedWeight = learnWeight,
-            isAssociation = false
-        )
+        lastCommitUndo = if (prefs.undoCommitOnBackspace) {
+            LastCommitUndo(
+                committedText = committedWord,
+                previousRawTokens = rawTokensBeforeCommit,
+                previousLockedReading = lockedBeforeCommit,
+                learnedSegments = if (learningAllowed) candidate.segments.toList() else emptyList(),
+                learnedPrevWord = learnPrev,
+                learnedPrev2Word = learnPrev2,
+                learnedWeight = learnWeight,
+                isAssociation = false
+            )
+        } else {
+            null
+        }
 
         val committedTail = learnedSegment.word
         if (learningAllowed) {
@@ -4162,16 +4166,20 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun commitAssociationWord(word: String) {
         val prev = if (learningAllowed) lastCommittedWord else null
         val prev2 = if (learningAllowed) secondLastCommittedWord else null
-        lastCommitUndo = LastCommitUndo(
-            committedText = word,
-            previousRawTokens = emptyList(),
-            previousLockedReading = null,
-            learnedSegments = emptyList(),
-            learnedPrevWord = prev,
-            learnedPrev2Word = prev2,
-            learnedWeight = 1,
-            isAssociation = true
-        )
+        lastCommitUndo = if (prefs.undoCommitOnBackspace) {
+            LastCommitUndo(
+                committedText = word,
+                previousRawTokens = emptyList(),
+                previousLockedReading = null,
+                learnedSegments = emptyList(),
+                learnedPrevWord = prev,
+                learnedPrev2Word = prev2,
+                learnedWeight = 1,
+                isAssociation = true
+            )
+        } else {
+            null
+        }
         pendingInternalCursorEvents++
         currentInputConnection?.commitText(word, 1)
         appendCachedTextBefore(word)

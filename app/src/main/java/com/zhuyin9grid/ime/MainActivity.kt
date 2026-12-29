@@ -255,6 +255,12 @@ class MainActivity : AppCompatActivity() {
             prefs.autoSegment = isChecked
         }
 
+        val switchUndoCommit = findViewById<MaterialSwitch>(R.id.switch_undo_commit_backspace)
+        switchUndoCommit.isChecked = prefs.undoCommitOnBackspace
+        switchUndoCommit.setOnCheckedChangeListener { _, isChecked ->
+            prefs.undoCommitOnBackspace = isChecked
+        }
+
         val switchFuzzyCorrection = findViewById<MaterialSwitch>(R.id.switch_fuzzy_correction)
         switchFuzzyCorrection.isChecked = prefs.fuzzyCorrectionEnabled
         switchFuzzyCorrection.setOnCheckedChangeListener { _, isChecked ->

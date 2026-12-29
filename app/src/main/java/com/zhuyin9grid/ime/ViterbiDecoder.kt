@@ -373,11 +373,14 @@ class ViterbiDecoder(
     }
 
     companion object {
-        private const val DEFAULT_BEAM_SIZE = 5
+        // Benchmarked on eval/sentences.txt (481) + eval/sentences_v2.txt (first 800):
+        // b=5, m=4, nw=0.3 -> s1=62.6%, v2=30.9%
+        // b=8, m=6, nw=0.5 -> s1=64.2%, v2=32.3%
+        private const val DEFAULT_BEAM_SIZE = 8
         private const val MAX_EDGE_LEN = 12
         private const val MAX_DECODE_LEN = 30
         private const val EDGE_QUERY_LIMIT = 12
-        private const val MAX_ENTRIES_PER_EDGE = 4
+        private const val MAX_ENTRIES_PER_EDGE = 6
         // Tuned on eval/sentences.txt (481 sentences, scripts/eval_decoder.py):
         // bonus 3.8 -> top1 22.0%, bonus 0.0 -> 47.2%. The log-probability
         // sum already prefers fewer, longer segments; an extra per-syllable
@@ -392,9 +395,9 @@ class ViterbiDecoder(
         // Tuned on eval/sentences.txt with libchewing chewing_v4 corpus bigrams:
         // bw=1.0 -> 57.6% top-1 (bw=0.5 -> 54.9%, bw=1.5 -> 52.4%).
         private const val CORPUS_BIGRAM_WEIGHT = 1.0
-        // On-device neural embedding model (see NeuralModel): eval
-        // 57.8% -> 62.0% top-1 at weight 0.2, int8-quantized unchanged.
-        private const val NEURAL_WEIGHT = 0.3
+        // On-device neural embedding model (see NeuralModel): raised from 0.3
+        // to 0.5 alongside beam=8 / per_edge=6 after sweep on both eval sets.
+        private const val NEURAL_WEIGHT = 0.5
         private const val CORPUS_PMI_CLAMP = 4.0
         private const val NEURAL_SCORE_CLAMP = 3.0
         private const val PERSONAL_SCORE_CAP = 6.0

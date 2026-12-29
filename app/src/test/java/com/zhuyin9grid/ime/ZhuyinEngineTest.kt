@@ -915,4 +915,53 @@ class ZhuyinEngineTest {
         assertEquals("fuzzy-on query must hit the prefetched cache entry",
             afterPrefetch, exactQueries)
     }
+
+    @Test
+    fun dominantWordRanksTopReadingFirstAndPromotesUsefulPrefixesOverRareHomophones() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val hits = listOf(
+            DictHit("現在", "ㄒㄧㄢˋㄗㄞˋ", 340_000),
+            DictHit("先在", "ㄒㄧㄢㄗㄞˋ", 934),
+            DictHit("先宰", "ㄒㄧㄢㄗㄞˇ", 166),
+            DictHit("先載", "ㄒㄧㄢㄗㄞˇ", 151),
+            DictHit("現在是", "ㄒㄧㄢˋㄗㄞˋㄕˋ", 4_137),
+            DictHit("先", "ㄒㄧㄢ", 24_145),
+            DictHit("線", "ㄒㄧㄢˋ", 17_509),
+            DictHit("縣", "ㄒㄧㄢˋ", 16_465),
+            DictHit("現", "ㄒㄧㄢˋ", 16_390),
+            DictHit("在", "ㄗㄞˋ", 153_390)
+        )
+        val lookupWithNegNeural = object : DictLookup by FakeDictLookup(hits, preset) {
+            override fun neuralScore(prevWord: String, nextWord: String): Double {
+                // Mimic real model_vocab: 先在 is in-vocab with negative dot product,
+                // while rare garbage 先宰/先載 are OOV (0.0).
+                return if (prevWord == "我" && nextWord == "先在") -4.05 else 0.0
+            }
+        }
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = lookupWithNegNeural
+        )
+        val tokens = preset.encodeZhuyin("ㄒㄧㄢㄗㄞ").map { InputToken.Digit(it) }
+        val res = engine.query(tokens, maxResults = 22, previousCommittedWord = "我")
+        val words = res.candidates.map { it.entry.word }
+
+        // 1. Multi-syllable top reading matches #1 candidate (NOT ㄒㄧㄢㄗㄞˇ!)
+        assertEquals("ㄒㄧㄢˋㄗㄞˋ", res.readings.firstOrNull())
+
+        // 2. #1 is 現在, followed by useful completion 現在是 and common prefix chars
+        assertEquals("現在", words.firstOrNull())
+        val idxComp = words.indexOf("現在是")
+        val idxXian = words.indexOf("先")
+        val idxZaiJunk = words.indexOf("先宰")
+        val idxZaiLoadJunk = words.indexOf("先載")
+        assertTrue("Expected 現在是 before rare junk in $words", idxComp in 1 until idxZaiJunk)
+        assertTrue("Expected 先 before rare junk in $words", idxXian in 1 until idxZaiJunk)
+
+        // 3. Negative neural score on in-vocab 先在 must NEVER drop it below OOV 先宰/先載
+        val idxXianZai = words.indexOf("先在")
+        assertTrue("Expected 先在 ($idxXianZai) before 先宰 ($idxZaiJunk) in $words", idxXianZai in 0 until idxZaiJunk)
+        assertTrue("Expected 先在 ($idxXianZai) before 先載 ($idxZaiLoadJunk) in $words", idxXianZai in 0 until idxZaiLoadJunk)
+    }
 }

@@ -1058,23 +1058,87 @@ class ZhuyinEngine(
                 if (dedupedWords.size >= maxResults) break
             }
         }
-        // Reserve visible slots for prefix completions: with many exact
-        // homophones the pool would otherwise fill before any predicted
-        // completion is seen, defeating incremental prediction.
-        if (lockedReading == null && maxResults >= 12) {
-            val shownWords = dedupedWords.mapTo(HashSet()) { it.entry.word }
-            val missingCompletions = finalCandidates
-                .filter { it.tier == MatchTier.PREFIX && it.entry.word !in shownWords }
-                .distinctBy { it.entry.word }
-                .take(RESERVED_COMPLETION_SLOTS)
-            if (missingCompletions.isNotEmpty()) {
-                val insertAt = dedupedWords.indexOfFirst {
-                    it.tier.priority > MatchTier.VITERBI_SENTENCE.priority
-                }.let { if (it < 0) dedupedWords.size else it }
-                    .coerceAtMost(10)
-                dedupedWords.addAll(insertAt, missingCompletions)
-                while (dedupedWords.size > maxResults) {
-                    dedupedWords.removeAt(dedupedWords.lastIndex)
+        // Smart Gboard / TouchPal 9-grid slot interleaving:
+        // When a dominant multi-syllable full-span word matches (e.g. 現在 340k),
+        // don't let ultra-rare homophone noise (先宰 166, 先載 151, 發癬 1) hog
+        // slots #2-#4 ahead of common completions (現在是) and high-frequency
+        // incremental-selection prefixes (先/現/線/縣/限). Rare matches stay
+        // accessible further right and via reading chips / expanded grid.
+        if (lockedReading == null && maxResults >= 8) {
+            val allDeduped = ArrayList<Candidate>(finalCandidates.size)
+            val allSeen = HashSet<String>(finalCandidates.size)
+            for (cand in finalCandidates) {
+                if (allSeen.add(cand.entry.word)) {
+                    allDeduped.add(cand)
+                }
+            }
+            val topCand = allDeduped.firstOrNull()
+            val topIsDominantMulti = topCand != null &&
+                (topCand.tier == MatchTier.EXACT || topCand.tier == MatchTier.VITERBI_SENTENCE) &&
+                topCand.entry.syllables.size >= 2 &&
+                topCand.entry.baseFreq >= DOMINANT_MULTI_FREQ_THRESHOLD
+
+            if (topIsDominantMulti && topCand != null) {
+                val topFreq = topCand.entry.baseFreq
+                val strongFloor = maxOf(COMMON_HOMOPHONE_MIN_FREQ, topFreq / DOMINANT_HOMOPHONE_RATIO)
+                val primary = ArrayList<Candidate>(8)
+                val demotedRare = ArrayList<Candidate>(8)
+                val completions = ArrayList<Candidate>(RESERVED_COMPLETION_SLOTS)
+                val partials = ArrayList<Candidate>(RESERVED_PARTIAL_SLOTS)
+                val rest = ArrayList<Candidate>(allDeduped.size)
+                val hasUnigrams = userFreqStore.hasUnigrams
+
+                for (i in allDeduped.indices) {
+                    val cand = allDeduped[i]
+                    when {
+                        i == 0 -> primary.add(cand)
+                        cand.tier == MatchTier.EXACT || cand.tier == MatchTier.VITERBI_SENTENCE -> {
+                            val isLearned = hasUnigrams &&
+                                userFreqStore.personalUnigramScore(cand.entry.word, cand.entry.zhuyin) > 0.0
+                            val isCommon = cand.entry.baseFreq >= strongFloor || isLearned
+                            if (isCommon) primary.add(cand) else demotedRare.add(cand)
+                        }
+                        cand.tier == MatchTier.PREFIX && completions.size < RESERVED_COMPLETION_SLOTS ->
+                            completions.add(cand)
+                        cand.tier == MatchTier.PARTIAL_PREFIX &&
+                            cand.entry.baseFreq >= PARTIAL_PROMOTE_MIN_FREQ &&
+                            partials.size < RESERVED_PARTIAL_SLOTS ->
+                            partials.add(cand)
+                        else -> rest.add(cand)
+                    }
+                }
+                // Show: #1 dominant word (+ genuinely common homophones) ->
+                //       top completions (現在是...) ->
+                //       top high-freq prefix chars (先/線/縣/現...) ->
+                //       rare homophones (先在/先宰/先載) -> everything else.
+                // Sort promoted partials by baseFreq DESC so high-freq chars lead.
+                partials.sortByDescending { it.entry.baseFreq }
+                val reordered = ArrayList<Candidate>(maxResults)
+                for (bucket in listOf(primary, completions, partials, demotedRare, rest)) {
+                    for (c in bucket) {
+                        reordered.add(c)
+                        if (reordered.size >= maxResults) break
+                    }
+                    if (reordered.size >= maxResults) break
+                }
+                dedupedWords.clear()
+                dedupedWords.addAll(reordered)
+            } else if (maxResults >= 12) {
+                // Non-dominant fallback: reserve visible slots for prefix completions.
+                val shownWords = dedupedWords.mapTo(HashSet()) { it.entry.word }
+                val missingCompletions = finalCandidates
+                    .filter { it.tier == MatchTier.PREFIX && it.entry.word !in shownWords }
+                    .distinctBy { it.entry.word }
+                    .take(RESERVED_COMPLETION_SLOTS)
+                if (missingCompletions.isNotEmpty()) {
+                    val insertAt = dedupedWords.indexOfFirst {
+                        it.tier.priority > MatchTier.VITERBI_SENTENCE.priority
+                    }.let { if (it < 0) dedupedWords.size else it }
+                        .coerceAtMost(10)
+                    dedupedWords.addAll(insertAt, missingCompletions)
+                    while (dedupedWords.size > maxResults) {
+                        dedupedWords.removeAt(dedupedWords.lastIndex)
+                    }
                 }
             }
         }
@@ -1434,7 +1498,14 @@ class ZhuyinEngine(
         )
         var multiAdded = 0
         for (group in sortedMultiGroups) {
-            for (info in group.values.sortedWith(::compareReadingTones)) {
+            // For multi-syllable words/phrases, order readings by likelihood
+            // (score/frequency DESC) so the #1 highlighted reading chip matches
+            // the #1 candidate (e.g. ㄒㄧㄢˋㄗㄞˋ 現在 before ㄒㄧㄢㄗㄞˇ 先宰).
+            val sortedMulti = group.values.sortedWith(
+                compareByDescending<ReadingInfo> { it.bestScore }
+                    .thenByDescending { it.bestFreq }
+            )
+            for (info in sortedMulti) {
                 ordered.add(info.zhuyin)
                 multiAdded++
                 if (multiAdded >= MAX_MULTI_SYLLABLE_READINGS) break
@@ -1554,12 +1625,19 @@ class ZhuyinEngine(
             val neural = scoreCache?.neuralByWord?.getOrPut(entry.word) {
                 dictLookup.neuralScore(previousCommittedWord, entry.word)
             } ?: dictLookup.neuralScore(previousCommittedWord, entry.word)
+            // Only apply POSITIVE neural boost here: rare OOV junk words (e.g.
+            // 先宰/先載) return 0.0, so negative neural scores on in-vocab words
+            // (e.g. 先在 = -4.05 -> -18,000!) would bury real words under junk.
+            // Also bound the linear boost relative to baseFreq so a freq=1 word
+            // cannot jump to 25,001 over common homophones.
             val ctx = (ctxBigram[entry.word] ?: 0.0).coerceIn(0.0, CORPUS_PMI_CLAMP) +
-                NEURAL_ASSOC_WEIGHT * neural.coerceIn(
-                    -NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP
-                )
+                NEURAL_ASSOC_WEIGHT * neural.coerceIn(0.0, NEURAL_SCORE_CLAMP)
+            val freqScaledCap = minOf(
+                CORPUS_CTX_BOOST_CAP,
+                maxOf(CORPUS_CTX_MIN_CAP, entry.baseFreq.toLong() * 3L)
+            )
             (ctx * CORPUS_CTX_WEIGHT).toLong()
-                .coerceIn(-CORPUS_CTX_BOOST_CAP, CORPUS_CTX_BOOST_CAP)
+                .coerceIn(0L, freqScaledCap)
         } else {
             0L
         }
@@ -1585,7 +1663,12 @@ class ZhuyinEngine(
         private const val CORPUS_CTX_WEIGHT = 20_000.0
         private const val COMPLETION_REMAINING_KEY_PENALTY = 0.15
         private const val MAX_COMPLETION_CANDIDATES = 24
-        private const val RESERVED_COMPLETION_SLOTS = 6
+        private const val RESERVED_COMPLETION_SLOTS = 3
+        private const val RESERVED_PARTIAL_SLOTS = 5
+        private const val DOMINANT_MULTI_FREQ_THRESHOLD = 10_000
+        private const val COMMON_HOMOPHONE_MIN_FREQ = 3_000
+        private const val DOMINANT_HOMOPHONE_RATIO = 25
+        private const val PARTIAL_PROMOTE_MIN_FREQ = 5_000
         private const val PREFIX_QUERY_LIMIT = 48
         private const val PARTIAL_RESULT_MIN_MS = 8L
         private const val MAX_ORDER_TOLERANT_LEN = 16
@@ -1597,6 +1680,7 @@ class ZhuyinEngine(
         private const val CORPUS_PMI_CLAMP = 4.0
         private const val NEURAL_SCORE_CLAMP = 3.0
         private const val CORPUS_CTX_BOOST_CAP = 25_000L
+        private const val CORPUS_CTX_MIN_CAP = 1_500L
         private const val USER_UNIGRAM_BOOST_CAP = 240_000L
         private const val USER_BIGRAM_BOOST_CAP = 200_000L
         private const val USER_TRIGRAM_BOOST_CAP = 260_000L
