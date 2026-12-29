@@ -174,6 +174,8 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var themedContext: Context? = null
     private var activePalette: KeyboardThemePalette? = null
     private var rootView: View? = null
+    private var keyboardBody: View? = null
+    private val tmpInsetsLoc = IntArray(2)
 
     private var barComposingStrip: HorizontalScrollView? = null
     private var containerComposingReadings: LinearLayout? = null
@@ -776,6 +778,27 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     override fun onComputeInsets(outInsets: Insets) {
         super.onComputeInsets(outInsets)
+        val body = keyboardBody
+        val win = window?.window
+        if (!isFullscreenMode && body != null && win != null && body.height > 0) {
+            body.getLocationInWindow(tmpInsetsLoc)
+            val bodyTop = tmpInsetsLoc[1].coerceAtLeast(0)
+            // Pin BOTH contentTopInsets and visibleTopInsets to keyboardBody's
+            // top edge forever (bar_composing_strip toggles INVISIBLE <-> VISIBLE,
+            // never GONE), eliminating all IME height jumps and host-app reflow.
+            outInsets.contentTopInsets = bodyTop
+            outInsets.visibleTopInsets = bodyTop
+            val strip = barComposingStrip
+            if (strip != null && strip.visibility == View.VISIBLE && strip.height > 0) {
+                strip.getLocationInWindow(tmpInsetsLoc)
+                val stripTop = tmpInsetsLoc[1].coerceAtLeast(0)
+                outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_REGION
+                outInsets.touchableRegion.set(0, stripTop, win.decorView.width, win.decorView.height)
+                return
+            }
+            outInsets.touchableInsets = Insets.TOUCHABLE_INSETS_CONTENT
+            return
+        }
         if (!isFullscreenMode) {
             outInsets.contentTopInsets = outInsets.visibleTopInsets
         }
@@ -784,12 +807,13 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     /**
      * Native Android 17 Edge-to-Edge IME window configuration:
-     * Root view background naturally extends beneath ⌄ and 🌐, and system icon contrast
-     * tracks the active light/dark keyboard theme.
+     * Window background stays transparent so the idle floating composing band
+     * reveals the host app cleanly; opaque keyboardBody extends beneath ⌄ and 🌐.
      */
     private fun configureImeWindow() {
         val win = window?.window ?: return
         val palette = currentPalette()
+        win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
         WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightNavigationBars = palette.isLight
     }
 
@@ -827,14 +851,14 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun applyBottomInsetPadding() {
-        val root = rootView ?: return
+        val body = keyboardBody ?: rootView ?: return
         val extraBottomPx = (prefs.extraBottomPaddingDp * resources.displayMetrics.density).toInt()
         val bottomPadding = dp(BASE_BOTTOM_PADDING_DP) + systemNavBarBottomInsetPx + extraBottomPx
-        if (root.paddingBottom != bottomPadding) {
-            root.setPadding(
-                root.paddingLeft,
-                root.paddingTop,
-                root.paddingRight,
+        if (body.paddingBottom != bottomPadding) {
+            body.setPadding(
+                body.paddingLeft,
+                body.paddingTop,
+                body.paddingRight,
                 bottomPadding
             )
         }
@@ -1028,6 +1052,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun bindViews(view: View) {
+        keyboardBody = view.findViewById(R.id.keyboard_body)
         barComposingStrip = view.findViewById(R.id.bar_composing_strip)
         containerComposingReadings = view.findViewById(R.id.container_composing_readings)
         barTopIdle = view.findViewById(R.id.bar_top_idle)
@@ -1254,8 +1279,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         val shadowPx = dp(KEY_SHADOW_DP)
         val iconBtnCorner = dpFloat(18)
 
-        rootView?.setBackgroundColor(palette.keyboardBg)
-        barComposingStrip?.setBackgroundColor(palette.composingStripBg)
+        rootView?.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        keyboardBody?.setBackgroundColor(palette.keyboardBg)
+        barComposingStrip?.background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(palette.composingStripBg)
+            val r = dpFloat(12)
+            cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+        }
         panelExpandedCandidates?.setBackgroundColor(palette.keyboardBg)
         panelEmoji?.setBackgroundColor(palette.keyboardBg)
 
@@ -3740,6 +3770,9 @@ class Zhuyin9GridImeService : InputMethodService() {
                 setVisibilityIfChanged(barComposingStrip, View.VISIBLE)
                 setVisibilityIfChanged(barTopIdle, View.GONE)
                 setVisibilityIfChanged(barTopComposing, View.VISIBLE)
+                if (stripWasHidden) {
+                    rootView?.invalidate()
+                }
                 if (stripWasHidden || lastQueryResult.readings.isEmpty()) {
                     renderComposingPreviewStrip(ctx, currentPalette(), listOf(rawDisplay))
                 }
@@ -4263,8 +4296,15 @@ class Zhuyin9GridImeService : InputMethodService() {
         val showAssociations = !isComposing && currentMode == KeyboardMode.ZHUYIN && nextWordAssociations.isNotEmpty()
         val showCandidateBar = isComposing || showAssociations
 
-        // Minimal 24dp composing preview strip (strictly hidden when idle)
-        setVisibilityIfChanged(barComposingStrip, if (isComposing) View.VISIBLE else View.GONE)
+        // Floating 34dp composing preview strip (INVISIBLE when idle, never GONE,
+        // so IME window height and host-app layout never jump vertically).
+        val stripVis = if (isComposing) View.VISIBLE else View.INVISIBLE
+        if (barComposingStrip?.visibility != stripVis) {
+            barComposingStrip?.visibility = stripVis
+            // Nudge InputMethodService to recompute touchableRegion immediately
+            // without triggering a measure/layout resize.
+            rootView?.invalidate()
+        }
         if (isComposing) {
             renderComposingPreviewStrip(ctx, palette)
         }
