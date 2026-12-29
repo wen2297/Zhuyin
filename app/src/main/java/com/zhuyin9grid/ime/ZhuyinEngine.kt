@@ -595,7 +595,17 @@ class ZhuyinEngine(
          */
         onPartialResult: ((QueryResult) -> Unit)? = null,
         /** Per-stage elapsed microseconds for latency diagnostics; null = no timing. */
-        onStageTiming: ((String, Long) -> Unit)? = null
+        onStageTiming: ((String, Long) -> Unit)? = null,
+        /**
+         * Fuzzy-correction sub-queries only keep EXACT / VITERBI_SENTENCE
+         * candidates, so running partial/prefix/initials/order stages for
+         * every variant was pure waste (device fuzzy p95 15.75ms vs
+         * p50 0.00ms: dozens of full recursive queries per correction).
+         * Lightweight mode runs exact + Viterbi only and neither reads
+         * nor writes the shared query cache, so variant results cannot
+         * evict real keystroke queries.
+         */
+        lightweightExactViterbiOnly: Boolean = false
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
@@ -617,7 +627,7 @@ class ZhuyinEngine(
             useFullKeyboard = useFullKeyboard,
             previousPreviousCommittedWord = previousPreviousCommittedWord
         )
-        synchronized(cacheLock) {
+        if (!lightweightExactViterbiOnly) synchronized(cacheLock) {
             queryCache[cacheKey]?.let { return it }
             // Fuzzy on/off equivalence (9-grid): the correction stage only
             // runs when the base result is empty, so a non-empty fuzzy-off
@@ -786,7 +796,7 @@ class ZhuyinEngine(
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 3. Partial-prefix exact matches for incremental selection (逐步選字)
-        if (parsed.phoneticLength >= 2) {
+        if (!lightweightExactViterbiOnly && parsed.phoneticLength >= 2) {
             val maxPrefix = minOf(parsed.phoneticLength - 1, 8)
             // One batch round-trip for all prefixes instead of up to 8
             // separate SQL queries per keystroke, both modes.
@@ -835,7 +845,7 @@ class ZhuyinEngine(
         // Two-phase delivery on slow queries only: basic candidates go out
         // now, prediction stages merge in afterwards. Fast queries skip
         // this entirely so the candidate bar renders once, not twice.
-        if (onPartialResult != null && lockedReading == null &&
+        if (!lightweightExactViterbiOnly && onPartialResult != null && lockedReading == null &&
             (System.nanoTime() - queryStartedNs) / 1_000_000 >= PARTIAL_RESULT_MIN_MS &&
             shouldContinue()
         ) {
@@ -853,7 +863,8 @@ class ZhuyinEngine(
         // consumes all typed tokens.
         // Exact-symbol input may complete from a single symbol （打 ㄨ 補
         // ㄨㄛˇ 我）; 9-grid needs at least two keys or the range is huge.
-        if ((if (isExactMode) parsed.phoneticLength >= 1 else parsed.phoneticLength >= 2) &&
+        if (!lightweightExactViterbiOnly &&
+            (if (isExactMode) parsed.phoneticLength >= 1 else parsed.phoneticLength >= 2) &&
             !parsed.crossesManualBreak(0, parsed.phoneticLength)
         ) {
             val completionHits = if (isExactMode) {
@@ -913,7 +924,7 @@ class ZhuyinEngine(
         // ranked below exact/viterbi/partial so full input always wins.
         // Initials rank below every other tier, so when higher tiers already
         // fill the requested pool they can never be shown; skip the query.
-        if (parsed.phoneticLength in 2..6 && !parsed.hasAnyBreak &&
+        if (!lightweightExactViterbiOnly && parsed.phoneticLength in 2..6 && !parsed.hasAnyBreak &&
             bestCandidateCount < maxResults &&
             (isExactMode || !parsed.hasExactSymbolConstraint)
         ) {
@@ -956,7 +967,8 @@ class ZhuyinEngine(
         // One batched exact lookup for all transposed variants, lowest
         // tier plus a score penalty, so correctly-ordered candidates
         // always win and rapid typing pays at most one extra indexed query.
-        if (lockedReading == null && parsed.phoneticLength in 2..MAX_ORDER_TOLERANT_LEN &&
+        if (!lightweightExactViterbiOnly && lockedReading == null &&
+            parsed.phoneticLength in 2..MAX_ORDER_TOLERANT_LEN &&
             shouldContinue()
         ) {
             addOrderTolerantCandidates(
@@ -990,7 +1002,7 @@ class ZhuyinEngine(
         // actually typed correctly, so they can never wash out a common
         // exact candidate. A wrong syllable therefore still yields
         // reasonable candidates instead of a blank/dead keyboard.
-        if (enableFuzzyCorrection && lockedReading == null &&
+        if (!lightweightExactViterbiOnly && enableFuzzyCorrection && lockedReading == null &&
             (isExactMode || result.candidates.isEmpty()) &&
             result.candidates.none {
                 it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
@@ -1025,7 +1037,7 @@ class ZhuyinEngine(
         }
 
         markStage("fuzzy")
-        synchronized(cacheLock) {
+        if (!lightweightExactViterbiOnly) synchronized(cacheLock) {
             queryCache[cacheKey] = result
         }
         return result
@@ -1372,11 +1384,32 @@ class ZhuyinEngine(
         }
 
         val aggregated = LinkedHashMap<String, Candidate>(64)
+        // Budgets bound the correction tail (device fuzzy p95 15.75ms /
+        // max 30.37ms while p50 was 0): adjacent-key substitutions run
+        // first, structural variants only with budget left. The soft
+        // time budget only stops early once a correction is already
+        // found, so correction never disappears entirely; the hard
+        // variant cap bounds the nothing-found worst case. The service
+        // re-runs the full query after a pause (fuzzy fill-in), which
+        // is where any budget-truncated remainder gets completed.
+        val fuzzyStartedNs = System.nanoTime()
+        var variantsRun = 0
+        val seenVariants = HashSet<String>()
+        val originalKey = tokens.joinToString("") { it.toString() }
+
+        fun budgetExhausted(): Boolean {
+            if (variantsRun >= MAX_FUZZY_VARIANTS) return true
+            if (aggregated.isEmpty()) return false
+            return (System.nanoTime() - fuzzyStartedNs) / 1_000_000 >= FUZZY_TIME_BUDGET_MS
+        }
 
         fun collectVariant(variantTokens: List<InputToken>, penalty: Long) {
             // Fuzzy correction runs many sub-queries; a stale keystroke
             // must stop paying for them immediately (rapid typing).
-            if (!shouldContinue()) return
+            if (!shouldContinue() || budgetExhausted()) return
+            val variantKey = variantTokens.joinToString("") { it.toString() }
+            if (variantKey == originalKey || !seenVariants.add(variantKey)) return
+            variantsRun++
             val subResult = query(
                 tokens = variantTokens,
                 toneFilter = toneFilter,
@@ -1387,7 +1420,8 @@ class ZhuyinEngine(
                 enableFuzzyCorrection = false,
                 useFullKeyboard = useFullKeyboard,
                 previousPreviousCommittedWord = previousPreviousCommittedWord,
-                shouldContinue = shouldContinue
+                shouldContinue = shouldContinue,
+                lightweightExactViterbiOnly = true
             )
             for (cand in subResult.candidates) {
                 if (cand.tier != MatchTier.EXACT && cand.tier != MatchTier.VITERBI_SENTENCE) continue
@@ -1721,6 +1755,8 @@ class ZhuyinEngine(
         private const val SQL_EXACT_QUERY_LIMIT = 120
         private const val MAX_MULTI_SYLLABLE_READINGS = 32
         private const val MAX_FUZZY_INPUT_LEN = 10
+        private const val MAX_FUZZY_VARIANTS = 72
+        private const val FUZZY_TIME_BUDGET_MS = 8L
         private const val FUZZY_ONE_KEY_PENALTY = 50_000L
         private const val FUZZY_STRUCTURAL_PENALTY = 80_000L
         private const val NEURAL_ASSOC_WEIGHT = 0.3

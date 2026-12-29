@@ -264,6 +264,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var btnEmojiBackspace: ImageView? = null
 
     private val main3x3Buttons = mutableListOf<TextView>()
+
+    // 9-grid Zhuyin key views + key codes, for glide (swipe) hit-testing.
+    private val swipeKeyViews = mutableListOf<Pair<View, Char>>()
     private val enterIconButtons = mutableListOf<ImageView>()
     private val fullZhuyinRows = mutableListOf<View>()
     private val symbolRows = mutableListOf<View>()
@@ -312,6 +315,18 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val lastReadingStates = ArrayList<Int>(READING_POOL_SIZE)
     private var lastReadingThemeBg: Int = 0
     private var lastExpandedGridSignature: String? = null
+
+    // Render-spike guards (device render max 34.13ms vs p50 1.30ms):
+    // candidate chip/toolbar drawables were rebuilt on every bold flip
+    // (slot 0 toggles per query) and the expanded grid rebuilt ~80
+    // TextViews + drawables per signature change. Cache the single-view
+    // drawables per theme and pool expanded-grid cells for reuse.
+    private var cachedChipDrawable: android.graphics.drawable.Drawable? = null
+    private var cachedToolbarDrawable: android.graphics.drawable.Drawable? = null
+    private var cachedLockedChipDrawable: android.graphics.drawable.Drawable? = null
+    private var cachedDrawableThemeBg: Int = 0
+    private val expandedCellPool = mutableListOf<TextView>()
+    private var lastStripScrollKey: String? = null
 
     private var activeLayoutPreset: ZhuyinLayoutPreset = ZhuyinLayoutPreset.DEFAULT
     private var activeThemePreset: KeyboardThemePreset = KeyboardThemePreset.DEFAULT
@@ -382,6 +397,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                         if (inputTokens.isNotEmpty()) {
                             scheduleCandidatesRefresh()
                         }
+                    }
+                }
+
+                ImePreferences.KEY_SWIPE_INPUT -> {
+                    mainHandler.post {
+                        canvasFullZhuyin?.swipeInputEnabled = prefs.swipeInputEnabled
                     }
                 }
 
@@ -2081,7 +2102,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         val isEleven = preset.isElevenKeyLayout
         val fontSize = activeKeyFontSize
 
+        swipeKeyViews.clear()
+
         fun styleZhuyinKey(btn: TextView, spec: KeySlotSpec) {
+            swipeKeyViews.add(btn to spec.keyCode)
             btn.maxLines = 1
             btn.isSingleLine = true
             btn.gravity = Gravity.CENTER
@@ -2270,6 +2294,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         var activePointerId = -1
         var tentativeToken: InputToken.Digit? = null
         var longPressRunnable: Runnable? = null
+        val swipeTracker = SwipeGestureTracker()
 
         fun cancelOwnLongPress() {
             longPressRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -2290,6 +2315,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     flickTriggered = false
                     flickSymbol = null
                     longPressTriggered = false
+                    swipeTracker.reset(keyCode.toString())
 
                     val tok = InputToken.Digit(keyCode)
                     tentativeToken = if (onTentativeKeyDown(tok)) tok else null
@@ -2320,6 +2346,31 @@ class Zhuyin9GridImeService : InputMethodService() {
                     val dx = event.getX(idx) - downX
                     val dy = event.getY(idx) - downY
                     val distance = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+
+                    // Glide typing: finger entered another Zhuyin key
+                    // deeply -> swipe takes over, flick/long-press disarm,
+                    // tentative digit is withdrawn and the whole path is
+                    // entered on finger-up. Grazes keep flick behaviour.
+                    if (prefs.swipeInputEnabled) {
+                        val under = swipeKeyAtRaw(event.rawX, event.rawY)
+                        val activated = swipeTracker.onMove(
+                            under?.second?.toString(),
+                            event.rawX,
+                            event.rawY,
+                            under?.first?.width?.toFloat() ?: 0f
+                        )
+                        if (activated) {
+                            cancelOwnLongPress()
+                            flickTriggered = false
+                            flickSymbol = null
+                            dismissFlickPreviewPopup()
+                            val pending = tentativeToken
+                            tentativeToken = null
+                            if (pending != null) removeTentativeToken(pending)
+                            performKeyTapHaptic(v)
+                        }
+                        if (swipeTracker.isActive) return@setOnTouchListener true
+                    }
 
                     if (distance >= flickThresholdPx) {
                         cancelOwnLongPress()
@@ -2353,7 +2404,10 @@ class Zhuyin9GridImeService : InputMethodService() {
 
                     val pending = tentativeToken
                     tentativeToken = null
-                    if (!longPressTriggered) {
+                    val swipeKeys = swipeTracker.finish()
+                    if (!longPressTriggered && swipeKeys.size >= 2) {
+                        onSwipeKeyCodes(swipeKeys)
+                    } else if (!longPressTriggered) {
                         val chosen = flickSymbol
                         if (flickTriggered && chosen != null) {
                             replaceTentativeToken(pending, chosen)
@@ -2375,7 +2429,10 @@ class Zhuyin9GridImeService : InputMethodService() {
                     dismissFlickPreviewPopup()
                     val pending = tentativeToken
                     tentativeToken = null
-                    if (wasActive && !longPressTriggered && pending == null) {
+                    if (swipeTracker.isActive) {
+                        // Cancelled glide: tentative already withdrawn,
+                        // enter nothing.
+                    } else if (wasActive && !longPressTriggered && pending == null) {
                         val chosen = flickSymbol
                         if (flickTriggered && chosen != null) {
                             onExactSymbolChosen(chosen)
@@ -2393,6 +2450,40 @@ class Zhuyin9GridImeService : InputMethodService() {
 
                 else -> false
             }
+        }
+    }
+
+    /** 9-grid glide hit-test in raw screen coordinates. */
+    private fun swipeKeyAtRaw(rawX: Float, rawY: Float): Pair<View, Char>? {
+        val loc = IntArray(2)
+        for ((view, code) in swipeKeyViews) {
+            if (view.visibility != View.VISIBLE || view.width <= 0) continue
+            view.getLocationOnScreen(loc)
+            if (rawX >= loc[0] && rawX < loc[0] + view.width &&
+                rawY >= loc[1] && rawY < loc[1] + view.height
+            ) {
+                return view to code
+            }
+        }
+        return null
+    }
+
+    /** Enter a finished 9-grid glide path as digit tokens in order. */
+    private fun onSwipeKeyCodes(keyIds: List<String>) {
+        voiceController?.cancel()
+        var added = false
+        for (id in keyIds) {
+            val code = id.firstOrNull() ?: continue
+            if (inputTokens.size >= MAX_COMPOSING_TOKENS) break
+            inputTokens.add(InputToken.Digit(code))
+            added = true
+        }
+        if (added) {
+            lastCommitUndo = null
+            lastClearedTokens = emptyList()
+            isCandidatesExpanded = false
+            lockedReading = null
+            scheduleCandidatesRefresh()
         }
     }
 
@@ -3071,6 +3162,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         canvas.setThemePalette(currentPalette())
         val initKbMode = prefs.inputKeyboardMode
         canvas.hapticEnabled = prefs.hapticEnabled
+        canvas.swipeInputEnabled = prefs.swipeInputEnabled
         canvas.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
         canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
         canvas.touchOffsetCalibrator = touchOffsetCalibrator
@@ -3133,6 +3225,28 @@ class Zhuyin9GridImeService : InputMethodService() {
                         performLongPressHaptic(canvas)
                         showSystemInputMethodPicker()
                     }
+                }
+            }
+
+            override fun onSwipeKeys(keyIds: List<String>) {
+                // Glide path decoded exactly like tapping the symbols in
+                // order; candidates/learning/guardrails are the normal
+                // query path. Path itself is never recorded.
+                voiceController?.cancel()
+                var added = false
+                for (id in keyIds) {
+                    val ch = id.firstOrNull() ?: continue
+                    if (!ZhuyinLayout.isZhuyinSymbol(ch)) continue
+                    if (inputTokens.size >= MAX_COMPOSING_TOKENS) break
+                    inputTokens.add(InputToken.ExactSymbol(ch))
+                    added = true
+                }
+                if (added) {
+                    lastCommitUndo = null
+                    lastClearedTokens = emptyList()
+                    isCandidatesExpanded = false
+                    lockedReading = null
+                    scheduleCandidatesRefresh()
                 }
             }
 
@@ -4539,16 +4653,45 @@ class Zhuyin9GridImeService : InputMethodService() {
             lastCandidateBold[i] = bold
             tv.setTypeface(null, if (bold) Typeface.BOLD else Typeface.NORMAL)
             val palette = currentPalette()
-            val corner = dpFloat(10)
-            tv.background = if (bold && i == 0) {
-                palette.buildChipDrawable(false, corner)
-            } else {
-                palette.buildToolbarButtonDrawable(false, corner)
-            }
+            tv.background = cachedCandidateDrawable(palette, selected = bold && i == 0)
             tv.setTextColor(if (bold && i == 0) palette.keySelectedText else palette.keyPrimaryText)
         }
         setVisibilityIfChanged(tv, View.VISIBLE)
         if (i > 0) setVisibilityIfChanged(candidateDividerPool[i - 1], View.VISIBLE)
+    }
+
+    private fun cachedCandidateDrawable(
+        palette: KeyboardThemePalette,
+        selected: Boolean
+    ): android.graphics.drawable.Drawable {
+        if (cachedDrawableThemeBg != palette.keyboardBg) {
+            cachedDrawableThemeBg = palette.keyboardBg
+            cachedChipDrawable = null
+            cachedToolbarDrawable = null
+            cachedLockedChipDrawable = null
+        }
+        val corner = dpFloat(10)
+        return if (selected) {
+            cachedChipDrawable ?: palette.buildChipDrawable(false, corner)
+                .also { cachedChipDrawable = it }
+        } else {
+            cachedToolbarDrawable ?: palette.buildToolbarButtonDrawable(false, corner)
+                .also { cachedToolbarDrawable = it }
+        }
+    }
+
+    private fun cachedLockedChipDrawable(
+        palette: KeyboardThemePalette
+    ): android.graphics.drawable.Drawable {
+        if (cachedDrawableThemeBg != palette.keyboardBg) {
+            cachedDrawableThemeBg = palette.keyboardBg
+            cachedChipDrawable = null
+            cachedToolbarDrawable = null
+            cachedLockedChipDrawable = null
+        }
+        return cachedLockedChipDrawable
+            ?: palette.buildChipDrawable(true, dpFloat(10))
+                .also { cachedLockedChipDrawable = it }
     }
 
     private fun clearCandidatePoolSlot(i: Int, tv: TextView) {
@@ -4627,7 +4770,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         }
                     )
                     chip.background = if (isLocked) {
-                        palette.buildChipDrawable(true, lockedBgCorner)
+                        cachedLockedChipDrawable(palette)
                     } else {
                         null
                     }
@@ -4640,8 +4783,12 @@ class Zhuyin9GridImeService : InputMethodService() {
         // Long composing (5+ syllables): anchor to the RIGHT end so the
         // trailing Bopomofo being edited/deleted is always visible; the
         // strip itself stays VISIBLE whenever composing is non-empty.
-        barComposingStrip?.let { strip ->
-            strip.post { strip.fullScroll(View.FOCUS_RIGHT) }
+        val scrollKey = readings.joinToString("|") + "#" + inputTokens.size
+        if (scrollKey != lastStripScrollKey) {
+            lastStripScrollKey = scrollKey
+            barComposingStrip?.let { strip ->
+                strip.post { strip.fullScroll(View.FOCUS_RIGHT) }
+            }
         }
     }
 
@@ -4657,6 +4804,14 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         if (signature == lastExpandedGridSignature && box.childCount > 0) return
         lastExpandedGridSignature = signature
+        // Recycle existing cells into the pool instead of dropping ~80
+        // TextViews (and their drawables) for GC on every rebuild.
+        for (r in 0 until box.childCount) {
+            val rowView = box.getChildAt(r) as? LinearLayout ?: continue
+            for (c in 0 until rowView.childCount) {
+                (rowView.getChildAt(c) as? TextView)?.let { expandedCellPool.add(it) }
+            }
+        }
         box.removeAllViews()
         val cols = 4
         val corner = dpFloat(KEY_CORNER_DP)
@@ -4673,7 +4828,9 @@ class Zhuyin9GridImeService : InputMethodService() {
             for (c in 0 until cols) {
                 val cand = list.getOrNull(idx + c)
                 if (cand != null) {
-                    val cell = TextView(ctx).apply {
+                    val cell = (if (expandedCellPool.isEmpty()) TextView(ctx)
+                        else expandedCellPool.removeAt(expandedCellPool.lastIndex)).apply {
+                        (parent as? ViewGroup)?.removeView(this)
                         text = cand.entry.word
                         gravity = Gravity.CENTER
                         isClickable = true

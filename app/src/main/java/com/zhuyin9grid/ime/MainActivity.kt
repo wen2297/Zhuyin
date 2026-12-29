@@ -319,6 +319,12 @@ class MainActivity : AppCompatActivity() {
             prefs.showNextWordAssociations = isChecked
         }
 
+        val switchSwipeInput = findViewById<MaterialSwitch>(R.id.switch_swipe_input)
+        switchSwipeInput.isChecked = prefs.swipeInputEnabled
+        switchSwipeInput.setOnCheckedChangeListener { _, isChecked ->
+            prefs.swipeInputEnabled = isChecked
+        }
+
         val switchFuzzyCorrection = findViewById<MaterialSwitch>(R.id.switch_fuzzy_correction)
         switchFuzzyCorrection.isChecked = prefs.fuzzyCorrectionEnabled
         switchFuzzyCorrection.setOnCheckedChangeListener { _, isChecked ->

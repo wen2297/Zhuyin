@@ -55,12 +55,15 @@ class KeyboardCanvasView @JvmOverloads constructor(
         fun onKeyFlick(key: CanvasKey, direction: ZhuyinLayout.FlickDirection, symbol: Char)
         fun onKeyLongPress(key: CanvasKey)
         fun onCursorScrub(steps: Int) // negative = left, positive = right
+        /** Glide typing finished: Zhuyin key ids in path order (>= 2). */
+        fun onSwipeKeys(keyIds: List<String>) {}
         fun onSpaceScrubStateChanged(active: Boolean)
         fun onSpaceLanguageSwitch() {}
     }
 
     var listener: Listener? = null
     var hapticEnabled: Boolean = true
+    var swipeInputEnabled: Boolean = true
     var adaptiveHitboxEnabled: Boolean = true
     var touchOffsetEnabled: Boolean = true
     var touchOffsetCalibrator: TouchOffsetCalibrator? = null
@@ -107,6 +110,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
         textAlign = Paint.Align.RIGHT
         typeface = Typeface.DEFAULT
     }
+    private val swipeTrailPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     private val previewBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val previewTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
@@ -127,7 +135,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
         var longPressFired: Boolean = false,
         var repeatStarted: Boolean = false,
         var longPressRunnable: Runnable? = null,
-        var repeatRunnable: Runnable? = null
+        var repeatRunnable: Runnable? = null,
+        val swipeTracker: SwipeGestureTracker? = null,
+        val swipeTrail: ArrayList<Float> = ArrayList()
     )
 
     private val activePointers = LinkedHashMap<Int, PointerState>()
@@ -372,6 +382,15 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 labelOverride = labelOverride,
                 highlightSelected = highlightSelected
             )
+            if (state.swipeTracker?.isActive == true && state.swipeTrail.size >= 4) {
+                swipeTrailPaint.color = palette.keyAccentBg
+                swipeTrailPaint.alpha = 170
+                swipeTrailPaint.strokeWidth = 5f * density
+                val trail = state.swipeTrail
+                for (i in 0 until trail.size - 3 step 2) {
+                    canvas.drawLine(trail[i], trail[i + 1], trail[i + 2], trail[i + 3], swipeTrailPaint)
+                }
+            }
             val dir = state.flickDirection
             val syms = state.key.flickSymbols
             val symIdx = dir?.symbolIndex ?: -1
@@ -434,12 +453,21 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 }
 
+                val swipeTracker = if (swipeInputEnabled && !key.isSpacebar &&
+                    !key.isRepeatable && key.id.length == 1 &&
+                    ZhuyinLayout.isZhuyinSymbol(key.id[0])
+                ) {
+                    SwipeGestureTracker().apply { reset(key.id) }
+                } else {
+                    null
+                }
                 val state = PointerState(
                     key = key,
                     downX = x,
                     downY = y,
                     lastX = x,
-                    lastY = y
+                    lastY = y,
+                    swipeTracker = swipeTracker
                 )
                 if (key.isRepeatable) {
                     val repeatTick = object : Runnable {
@@ -523,7 +551,13 @@ class KeyboardCanvasView @JvmOverloads constructor(
                                 }
                             }
                         }
-                    } else if (!state.key.flickSymbols.isNullOrEmpty() && !state.longPressFired) {
+                    } else if (state.swipeTracker != null && !state.longPressFired &&
+                        handleSwipeMove(state, x, y)
+                    ) {
+                        // Swipe consumed this move; flick stays disarmed.
+                    } else if (!state.key.flickSymbols.isNullOrEmpty() && !state.longPressFired &&
+                        state.swipeTracker?.isActive != true
+                    ) {
                         val newDir = run {
                             val distSq = dxTotal * dxTotal + dyTotal * dyTotal
                             if (distSq >= flickThresholdPx * flickThresholdPx) {
@@ -562,6 +596,10 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     }
                 } else if (state.isScrubbing) {
                     listener?.onSpaceScrubStateChanged(false)
+                } else if (!state.longPressFired && !state.repeatStarted &&
+                    (state.swipeTracker?.finish()?.size ?: 0) >= 2
+                ) {
+                    listener?.onSwipeKeys(state.swipeTracker!!.finish())
                 } else if (!state.longPressFired && !state.repeatStarted) {
                     val dir = state.flickDirection
                     val syms = state.key.flickSymbols
@@ -587,6 +625,39 @@ class KeyboardCanvasView @JvmOverloads constructor(
             }
         }
         return super.onTouchEvent(event)
+    }
+
+    /**
+     * Glide typing on the canvas: track Zhuyin keys under the finger.
+     * Returns true when swipe is active (move consumed, flick/long-press
+     * disarmed); false lets normal tap/flick handling continue, so a
+     * tap or flick that never enters a neighbour key deeply is untouched.
+     */
+    private fun handleSwipeMove(state: PointerState, x: Float, y: Float): Boolean {
+        val tracker = state.swipeTracker ?: return false
+        val under = keys.firstOrNull { k ->
+            k.id.length == 1 && ZhuyinLayout.isZhuyinSymbol(k.id[0]) &&
+                x >= k.rect.left && x < k.rect.right && y >= k.rect.top && y < k.rect.bottom
+        }
+        val activated = tracker.onMove(under?.id, x, y, under?.rect?.width() ?: 0f)
+        if (activated) {
+            state.longPressRunnable?.let { removeCallbacks(it) }
+            state.flickDirection = null
+            if (hapticEnabled) {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+        }
+        if (tracker.isActive) {
+            if (state.swipeTrail.isEmpty()) {
+                state.swipeTrail.add(state.downX)
+                state.swipeTrail.add(state.downY)
+            }
+            state.swipeTrail.add(x)
+            state.swipeTrail.add(y)
+            invalidate()
+            return true
+        }
+        return false
     }
 
     private fun handleSpacebarLangSwitchMove(state: PointerState, absDx: Float) {

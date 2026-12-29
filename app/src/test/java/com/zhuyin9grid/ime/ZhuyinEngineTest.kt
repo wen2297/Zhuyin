@@ -1220,4 +1220,48 @@ class ZhuyinEngineTest {
             }
         }
     }
+
+    @Test
+    fun fuzzySubQueriesAreLightweightAndBudgeted() {
+        // Regression (device fuzzy p95 15.75ms / max 30.37ms, p50 0):
+        // every correction variant used to run the FULL query pipeline
+        // (partial/prefix/initials/order) although only EXACT/VITERBI
+        // candidates are kept, and variants polluted the shared cache.
+        // Lightweight sub-queries must not call prefix/initials lookups
+        // per variant, and correction must still find the intended word.
+        var prefixCalls = 0
+        var initialsCalls = 0
+        val counting = object : DictLookup by FakeDictLookup(sampleHits()) {
+            override fun queryByBaseReadingPrefix(prefix: String, limit: Int): List<DictHit> {
+                prefixCalls++
+                return FakeDictLookup(sampleHits()).queryByBaseReadingPrefix(prefix, limit)
+            }
+
+            override fun queryByInitialsReading(initials: String, limit: Int): List<DictHit> {
+                initialsCalls++
+                return FakeDictLookup(sampleHits()).queryByInitialsReading(initials, limit)
+            }
+        }
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            dictLookup = counting
+        )
+        val typo = "ㄍㄧㄣㄊㄧㄢ".map { InputToken.ExactSymbol(it) }
+        val result = engine.query(typo, enableFuzzyCorrection = true, useFullKeyboard = true)
+        assertTrue(result.isFuzzyCorrected)
+        assertTrue(result.candidates.any { it.entry.word == "今天" })
+        // Only the main query may run prefix/initials stages (<= 1 each),
+        // never one per fuzzy variant.
+        assertTrue("prefix calls=$prefixCalls", prefixCalls <= 1)
+        assertTrue("initials calls=$initialsCalls", initialsCalls <= 1)
+        // Corrected candidates stay in the lowest tier: they can never
+        // outrank an exact candidate for correctly typed input.
+        val exact = engine.query(
+            "ㄐㄧㄣㄊㄧㄢ".map { InputToken.ExactSymbol(it) },
+            enableFuzzyCorrection = true,
+            useFullKeyboard = true
+        )
+        assertEquals("今天", exact.candidates.firstOrNull()?.entry?.word)
+        assertEquals(MatchTier.EXACT, exact.candidates.firstOrNull()?.tier)
+    }
 }
