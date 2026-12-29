@@ -30,6 +30,19 @@ enum class KeyFontSizeMode(val prefValue: String, val baseSp: Float) {
     }
 }
 
+enum class SpacebarSwipeMode(val prefValue: String) {
+    SWITCH_LANGUAGE("switch_lang"),
+    CURSOR_SCRUB("cursor_scrub"),
+    BOTH_LONG_PRESS("both");
+
+    companion object {
+        val DEFAULT: SpacebarSwipeMode = SWITCH_LANGUAGE
+
+        fun fromPrefValue(value: String?): SpacebarSwipeMode =
+            entries.firstOrNull { it.prefValue == value } ?: DEFAULT
+    }
+}
+
 class ImePreferences(context: Context) {
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
@@ -77,6 +90,22 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_UNDO_COMMIT_BACKSPACE, false)
         set(value) = prefs.edit().putBoolean(KEY_UNDO_COMMIT_BACKSPACE, value).apply()
 
+    var showNextWordAssociations: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_NEXT_WORD_ASSOCIATIONS, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_NEXT_WORD_ASSOCIATIONS, value).apply()
+            requestGoogleCloudBackup()
+        }
+
+    var spacebarSwipeMode: SpacebarSwipeMode
+        get() = SpacebarSwipeMode.fromPrefValue(
+            prefs.getString(KEY_SPACEBAR_SWIPE_MODE, SpacebarSwipeMode.DEFAULT.prefValue)
+        )
+        set(value) {
+            prefs.edit().putString(KEY_SPACEBAR_SWIPE_MODE, value.prefValue).apply()
+            requestGoogleCloudBackup()
+        }
+
     var hapticEnabled: Boolean
         get() = prefs.getBoolean(KEY_HAPTIC_ENABLED, true)
         set(value) = prefs.edit().putBoolean(KEY_HAPTIC_ENABLED, value).apply()
@@ -96,6 +125,18 @@ class ImePreferences(context: Context) {
     fun bumpLexiconVersion() {
         val next = prefs.getLong(KEY_LEXICON_VERSION, 0L) + 1L
         prefs.edit().putLong(KEY_LEXICON_VERSION, next).apply()
+        requestGoogleCloudBackup()
+    }
+
+    /**
+     * Notifies Android's native BackupManager so Auto Backup schedules an encrypted
+     * cloud sync of `user_lexicon.json` and `sharedpref` via Google Play Services,
+     * without requiring INTERNET permission inside the IME itself.
+     */
+    fun requestGoogleCloudBackup() {
+        runCatching {
+            android.app.backup.BackupManager(appContext).dataChanged()
+        }
     }
 
     fun getRecentEmojis(): List<String> {
@@ -120,7 +161,7 @@ class ImePreferences(context: Context) {
             onExternalMutation = if (notifyChanges) {
                 { bumpLexiconVersion() }
             } else {
-                null
+                { requestGoogleCloudBackup() }
             }
         )
 
@@ -161,6 +202,8 @@ class ImePreferences(context: Context) {
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_UNDO_COMMIT_BACKSPACE = "undo_commit_on_backspace"
+        const val KEY_SHOW_NEXT_WORD_ASSOCIATIONS = "show_next_word_associations"
+        const val KEY_SPACEBAR_SWIPE_MODE = "spacebar_swipe_mode"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"
         const val KEY_EXTRA_BOTTOM_PADDING_DP = "extra_bottom_padding_dp"

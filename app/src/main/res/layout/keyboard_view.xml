@@ -178,6 +178,18 @@
             </HorizontalScrollView>
 
             <ImageView
+                android:id="@+id/btn_assoc_emoji"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:clickable="true"
+                android:contentDescription="@string/cd_emoji_panel"
+                android:focusable="true"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_emoji"
+                android:visibility="gone" />
+
+            <ImageView
                 android:id="@+id/btn_expand_candidates"
                 android:layout_width="48dp"
                 android:layout_height="48dp"

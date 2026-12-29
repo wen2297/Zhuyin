@@ -170,6 +170,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var queryGeneration: Long = 0L
     private var isQueryPending: Boolean = false
     private var lastComposingTextSent: String? = null
+    private var lexiconDirtyForBackup: Boolean = false
 
     private var themedContext: Context? = null
     private var activePalette: KeyboardThemePalette? = null
@@ -192,6 +193,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var btnKeyboardToggle: ImageView? = null
     private var btnOpenSettings: ImageView? = null
     private var btnHideKeyboard: ImageView? = null
+    private var btnAssocEmoji: ImageView? = null
     private var btnExpandCandidates: ImageView? = null
 
     private var barTranslate: View? = null
@@ -381,6 +383,25 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ImePreferences.KEY_ADAPTIVE_HITBOX -> {
                     mainHandler.post {
                         canvasFullZhuyin?.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
+                    }
+                }
+
+                ImePreferences.KEY_SPACEBAR_SWIPE_MODE -> {
+                    mainHandler.post {
+                        canvasFullZhuyin?.spacebarSwipeMode = prefs.spacebarSwipeMode
+                    }
+                }
+
+                ImePreferences.KEY_SHOW_NEXT_WORD_ASSOCIATIONS -> {
+                    mainHandler.post {
+                        if (!prefs.showNextWordAssociations) {
+                            associationJob?.cancel()
+                            associationGeneration++
+                            if (nextWordAssociations.isNotEmpty()) {
+                                nextWordAssociations = emptyList()
+                                renderTopBarsAndCandidates()
+                            }
+                        }
                     }
                 }
 
@@ -774,6 +795,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         super.onWindowHidden()
         voiceController?.cancel()
         resetAllKeyInteractions()
+        if (lexiconDirtyForBackup && ::userDictStore.isInitialized && ::prefs.isInitialized) {
+            lexiconDirtyForBackup = false
+            serviceScope.launch(learningDispatcher) {
+                userDictStore.flushPendingSave()
+                prefs.requestGoogleCloudBackup()
+            }
+        }
     }
 
     override fun onComputeInsets(outInsets: Insets) {
@@ -1041,7 +1069,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         associationJob?.cancel()
         voiceController?.destroy()
         voiceController = null
-        if (::userDictStore.isInitialized) userDictStore.flushPendingSave()
+        if (::userDictStore.isInitialized) {
+            userDictStore.flushPendingSave()
+            if (lexiconDirtyForBackup && ::prefs.isInitialized) {
+                lexiconDirtyForBackup = false
+                prefs.requestGoogleCloudBackup()
+            }
+        }
         prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
         resetAllKeyInteractions()
         translateHelper.release()
@@ -1065,6 +1099,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         btnKeyboardToggle = view.findViewById(R.id.btn_keyboard_toggle)
         btnOpenSettings = view.findViewById(R.id.btn_open_settings)
         btnHideKeyboard = view.findViewById(R.id.btn_hide_keyboard)
+        btnAssocEmoji = view.findViewById(R.id.btn_assoc_emoji)
         btnExpandCandidates = view.findViewById(R.id.btn_expand_candidates)
 
         barTranslate = view.findViewById(R.id.bar_translate)
@@ -1302,6 +1337,10 @@ class Zhuyin9GridImeService : InputMethodService() {
             imageTintList = ColorStateList.valueOf(palette.toolbarIconTint)
         }
         btnHideKeyboard?.apply {
+            background = palette.buildToolbarButtonDrawable(false, iconBtnCorner)
+            imageTintList = ColorStateList.valueOf(palette.toolbarIconTint)
+        }
+        btnAssocEmoji?.apply {
             background = palette.buildToolbarButtonDrawable(false, iconBtnCorner)
             imageTintList = ColorStateList.valueOf(palette.toolbarIconTint)
         }
@@ -1556,6 +1595,16 @@ class Zhuyin9GridImeService : InputMethodService() {
             btn.setOnClickListener {
                 resetAllKeyInteractions()
                 requestHideSelf(0)
+            }
+        }
+
+        btnAssocEmoji?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener {
+                associationJob?.cancel()
+                associationGeneration++
+                nextWordAssociations = emptyList()
+                switchMode(KeyboardMode.EMOJI)
             }
         }
 
@@ -2696,7 +2745,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val btnAbc = createThemedTextKey(ctx, getString(R.string.key_mode_abc), 1.1f, true, 5)
         btnAbc.setOnClickListener { switchMode(KeyboardMode.ABC) }
         val btnSpace = createThemedTextKey(ctx, getString(R.string.key_space), 2.5f, false, 5)
-        attachSpacebarCursorScrub(btnSpace) { commitPlainText(" ") }
+        attachSpacebarCursorScrub(btnSpace, switchTargetMode = KeyboardMode.ZHUYIN) { commitPlainText(" ") }
         val btnEnter = createThemedIconKey(
             ctx = ctx,
             iconRes = R.drawable.ic_enter,
@@ -2788,7 +2837,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val btnComma = createThemedTextKey(ctx, ",", 0.75f, false, 5)
         btnComma.setOnClickListener { commitPlainText(",") }
         val btnSpace = createThemedTextKey(ctx, getString(R.string.key_space), 2.3f, false, 5)
-        btnSpace.setOnClickListener { commitPlainText(" ") }
+        attachSpacebarCursorScrub(btnSpace, switchTargetMode = KeyboardMode.ZHUYIN) { commitPlainText(" ") }
         val btnDot = createThemedTextKey(ctx, ".", 0.75f, false, 5)
         btnDot.setOnClickListener { commitPlainText(".") }
         val btnEnter = createThemedIconKey(
@@ -2976,6 +3025,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         canvas.setThemePalette(currentPalette())
         canvas.hapticEnabled = prefs.hapticEnabled
         canvas.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
+        canvas.spacebarSwipeMode = prefs.spacebarSwipeMode
+        canvas.spacebarSwitchTargetLabel = getString(R.string.key_switch_to_en)
         canvas.predictedNextKeyIds = predictedNextKeyIds.toSet()
 
         canvas.listener = object : KeyboardCanvasView.Listener {
@@ -3041,6 +3092,11 @@ class Zhuyin9GridImeService : InputMethodService() {
 
             override fun onSpaceScrubStateChanged(active: Boolean) {
                 // Visual scrub indicator and highlight are drawn directly inside KeyboardCanvasView
+            }
+
+            override fun onSpaceLanguageSwitch() {
+                commitComposingTopIfNeeded()
+                switchMode(KeyboardMode.ABC)
             }
         }
 
@@ -4132,6 +4188,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val committedTail = learnedSegment.word
         if (learningAllowed) {
+            lexiconDirtyForBackup = true
             serviceScope.launch(learningDispatcher) {
                 engine.recordCandidateSelection(
                     candidate = candidate,
@@ -4151,7 +4208,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         isCandidatesExpanded = false
         if (remaining.isEmpty()) {
             clearComposingState(updateConnection = false)
-            if (learningAllowed) {
+            if (learningAllowed && prefs.showNextWordAssociations) {
                 scheduleNextWordAssociations(committedTail, secondLastCommittedWord)
             }
         } else {
@@ -4185,6 +4242,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         appendCachedTextBefore(word)
         if (learningAllowed) {
             if (!prev.isNullOrEmpty()) {
+                lexiconDirtyForBackup = true
                 serviceScope.launch(learningDispatcher) {
                     userDictStore.incrementBigramCount(prev, word)
                     if (!prev2.isNullOrEmpty()) {
@@ -4197,7 +4255,9 @@ class Zhuyin9GridImeService : InputMethodService() {
             lastCommittedWord = word
             nextWordAssociations = emptyList()
             renderTopBarsAndCandidates()
-            scheduleNextWordAssociations(word, prev)
+            if (prefs.showNextWordAssociations) {
+                scheduleNextWordAssociations(word, prev)
+            }
         } else {
             nextWordAssociations = emptyList()
             renderTopBarsAndCandidates()
@@ -4211,6 +4271,7 @@ class Zhuyin9GridImeService : InputMethodService() {
      * is still idle after the same committed word.
      */
     private fun scheduleNextWordAssociations(word: String, previousWord: String?) {
+        if (!prefs.showNextWordAssociations) return
         associationJob?.cancel()
         val gen = ++associationGeneration
         associationJob = serviceScope.launch {
@@ -4320,6 +4381,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         // Single 44dp top bar toggles cleanly between Idle toolbar and Composing / Association bar
         setVisibilityIfChanged(barTopIdle, if (showCandidateBar) View.GONE else View.VISIBLE)
         setVisibilityIfChanged(barTopComposing, if (showCandidateBar) View.VISIBLE else View.GONE)
+
+        btnAssocEmoji?.let { btn ->
+            setVisibilityIfChanged(btn, if (showAssociations) View.VISIBLE else View.GONE)
+        }
 
         btnExpandCandidates?.let { btn ->
             setVisibilityIfChanged(btn, if (isComposing) View.VISIBLE else View.GONE)
@@ -4605,16 +4670,46 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     @android.annotation.SuppressLint("ClickableViewAccessibility")
-    private fun attachSpacebarCursorScrub(spaceView: View, tapAction: () -> Unit) {
+    private fun attachSpacebarCursorScrub(
+        spaceView: View,
+        switchTargetMode: KeyboardMode = KeyboardMode.ABC,
+        tapAction: () -> Unit
+    ) {
         val touchSlop = android.view.ViewConfiguration.get(spaceView.context).scaledTouchSlop.toFloat()
-        val stepPx = SPACE_SCRUB_STEP_DP * resources.displayMetrics.density
+        val density = resources.displayMetrics.density
+        val stepPx = SPACE_SCRUB_STEP_DP * density
+        val langSwitchThresholdPx = SPACE_LANG_SWITCH_THRESHOLD_DP * density
+        val switchLabelRes = if (switchTargetMode == KeyboardMode.ABC) {
+            R.string.key_switch_to_en
+        } else {
+            R.string.key_switch_to_zh
+        }
         var downX = 0f
         var lastX = 0f
         var accumPx = 0f
+        var isDown = false
         var isScrubbing = false
+        var isLangSwitching = false
+        var langSwitchArmed = false
+        var activeMode = prefs.spacebarSwipeMode
         var savedText: CharSequence? = null
         var savedTextColor: Int = 0
         var savedBg: android.graphics.drawable.Drawable? = null
+        var holdScrubRunnable: Runnable? = null
+
+        fun applyHighlight(v: View, labelText: String) {
+            if (v is TextView) {
+                if (savedText == null) {
+                    savedText = v.text
+                    savedTextColor = v.currentTextColor
+                    savedBg = v.background
+                }
+                val palette = currentPalette()
+                v.text = labelText
+                v.setTextColor(palette.keySelectedText)
+                v.background = palette.buildSelectedKeyDrawable(dpFloat(KEY_CORNER_DP), dp(KEY_SHADOW_DP))
+            }
+        }
 
         fun restoreSpaceVisual(v: View) {
             if (v is TextView && savedText != null) {
@@ -4626,66 +4721,135 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
         }
 
+        fun handleLangSwitchMove(v: View, absDx: Float) {
+            if (absDx >= langSwitchThresholdPx) {
+                val wasArmed = langSwitchArmed
+                isLangSwitching = true
+                langSwitchArmed = true
+                if (!wasArmed) {
+                    if (prefs.hapticEnabled) {
+                        v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    }
+                    applyHighlight(v, getString(switchLabelRes))
+                }
+            } else if (langSwitchArmed && absDx < langSwitchThresholdPx * SPACE_LANG_SWITCH_DISARM_RATIO) {
+                langSwitchArmed = false
+                restoreSpaceVisual(v)
+            }
+        }
+
+        fun handleScrubStep(v: View, curX: Float) {
+            accumPx += (curX - lastX)
+            val steps = (accumPx / stepPx).toInt()
+            if (steps != 0) {
+                accumPx -= steps * stepPx
+                if (prefs.hapticEnabled) {
+                    v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+                performCursorScrub(steps)
+            }
+        }
+
+        fun cancelHoldRunnable() {
+            holdScrubRunnable?.let { mainHandler.removeCallbacks(it) }
+            holdScrubRunnable = null
+        }
+
         spaceView.setOnTouchListener { v, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelHoldRunnable()
                     downX = event.rawX
                     lastX = downX
                     accumPx = 0f
+                    isDown = true
                     isScrubbing = false
+                    isLangSwitching = false
+                    langSwitchArmed = false
+                    activeMode = prefs.spacebarSwipeMode
                     savedText = null
                     savedBg = null
                     v.isPressed = true
                     if (prefs.hapticEnabled) {
                         v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                     }
+                    if (activeMode == SpacebarSwipeMode.BOTH_LONG_PRESS) {
+                        val r = Runnable {
+                            if (isDown && !isLangSwitching && !isScrubbing) {
+                                isScrubbing = true
+                                accumPx = 0f
+                                if (prefs.hapticEnabled) {
+                                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                }
+                                applyHighlight(v, getString(R.string.key_cursor_scrub))
+                            }
+                        }
+                        holdScrubRunnable = r
+                        mainHandler.postDelayed(r, SPACE_SCRUB_HOLD_MS)
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val curX = event.rawX
-                    if (!isScrubbing && kotlin.math.abs(curX - downX) > touchSlop) {
-                        isScrubbing = true
-                        accumPx = 0f
-                        if (v is TextView) {
-                            savedText = v.text
-                            savedTextColor = v.currentTextColor
-                            savedBg = v.background
-                            val palette = currentPalette()
-                            v.text = getString(R.string.key_cursor_scrub)
-                            v.setTextColor(palette.keySelectedText)
-                            v.background = palette.buildSelectedKeyDrawable(dpFloat(KEY_CORNER_DP), dp(KEY_SHADOW_DP))
+                    val absDx = kotlin.math.abs(curX - downX)
+                    when (activeMode) {
+                        SpacebarSwipeMode.SWITCH_LANGUAGE -> {
+                            handleLangSwitchMove(v, absDx)
                         }
-                    }
-                    if (isScrubbing) {
-                        accumPx += (curX - lastX)
-                        val steps = (accumPx / stepPx).toInt()
-                        if (steps != 0) {
-                            accumPx -= steps * stepPx
-                            if (prefs.hapticEnabled) {
-                                v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        SpacebarSwipeMode.CURSOR_SCRUB -> {
+                            if (!isScrubbing && absDx > touchSlop) {
+                                isScrubbing = true
+                                accumPx = 0f
+                                applyHighlight(v, getString(R.string.key_cursor_scrub))
                             }
-                            performCursorScrub(steps)
+                            if (isScrubbing) {
+                                handleScrubStep(v, curX)
+                            }
+                        }
+                        SpacebarSwipeMode.BOTH_LONG_PRESS -> {
+                            if (isScrubbing) {
+                                handleScrubStep(v, curX)
+                            } else if (isLangSwitching || absDx >= langSwitchThresholdPx) {
+                                cancelHoldRunnable()
+                                handleLangSwitchMove(v, absDx)
+                            } else if (absDx > touchSlop) {
+                                cancelHoldRunnable()
+                            }
                         }
                     }
                     lastX = curX
                     true
                 }
                 MotionEvent.ACTION_UP -> {
+                    isDown = false
+                    cancelHoldRunnable()
                     v.isPressed = false
-                    if (isScrubbing) {
-                        restoreSpaceVisual(v)
-                    } else {
-                        tapAction()
+                    when {
+                        isLangSwitching -> {
+                            restoreSpaceVisual(v)
+                            if (langSwitchArmed) {
+                                commitComposingTopIfNeeded()
+                                switchMode(switchTargetMode)
+                            }
+                        }
+                        isScrubbing -> {
+                            restoreSpaceVisual(v)
+                        }
+                        else -> tapAction()
                     }
                     isScrubbing = false
+                    isLangSwitching = false
+                    langSwitchArmed = false
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
+                    isDown = false
+                    cancelHoldRunnable()
                     v.isPressed = false
-                    if (isScrubbing) {
-                        restoreSpaceVisual(v)
-                    }
+                    restoreSpaceVisual(v)
                     isScrubbing = false
+                    isLangSwitching = false
+                    langSwitchArmed = false
                     true
                 }
                 else -> false
@@ -4704,6 +4868,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     companion object {
         private const val MAX_CACHED_CONTEXT_CHARS = 30
         private const val SPACE_SCRUB_STEP_DP = 12f
+        private const val SPACE_LANG_SWITCH_THRESHOLD_DP = 28f
+        private const val SPACE_LANG_SWITCH_DISARM_RATIO = 0.65f
+        private const val SPACE_SCRUB_HOLD_MS = 260L
         private const val CANVAS_ID_123 = "__123__"
         private const val CANVAS_ID_PUNCT = "__punct__"
         private const val CANVAS_ID_LANG = "__lang__"

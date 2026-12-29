@@ -54,11 +54,14 @@ class KeyboardCanvasView @JvmOverloads constructor(
         fun onKeyLongPress(key: CanvasKey)
         fun onCursorScrub(steps: Int) // negative = left, positive = right
         fun onSpaceScrubStateChanged(active: Boolean)
+        fun onSpaceLanguageSwitch() {}
     }
 
     var listener: Listener? = null
     var hapticEnabled: Boolean = true
     var adaptiveHitboxEnabled: Boolean = true
+    var spacebarSwipeMode: SpacebarSwipeMode = SpacebarSwipeMode.DEFAULT
+    var spacebarSwitchTargetLabel: String = "⇄ 切換英文"
     var predictedNextKeyIds: Set<String> = emptySet()
 
     private var palette: KeyboardThemePalette = KeyboardThemePalette.resolve(
@@ -79,6 +82,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val flickThresholdPx = 26f * density
     private val scrubStepPx = 12f * density
+    private val langSwitchThresholdPx = 28f * density
     private val adaptiveMarginPx = 4f * density
     private val keyCornerPx = 13.5f * density
     private val shadowOffsetPx = 1.5f * density
@@ -106,6 +110,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
         var lastX: Float,
         var lastY: Float,
         var isScrubbing: Boolean = false,
+        var isLangSwitching: Boolean = false,
+        var langSwitchArmed: Boolean = false,
         var scrubAccumPx: Float = 0f,
         var flickDirection: ZhuyinLayout.FlickDirection? = null,
         var longPressFired: Boolean = false,
@@ -328,12 +334,18 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
         // Overlay ONLY pressed keys and active flick previews for 120Hz zero-layout redraw
         for (state in activePointers.values) {
+            val labelOverride = when {
+                state.isLangSwitching && state.langSwitchArmed -> spacebarSwitchTargetLabel
+                state.isScrubbing -> "◂ 移動游標 ▸"
+                else -> null
+            }
+            val highlightSelected = state.isScrubbing || (state.isLangSwitching && state.langSwitchArmed)
             drawKeyCap(
                 canvas = canvas,
                 key = state.key,
                 pressed = true,
-                labelOverride = if (state.isScrubbing) "◂ 移動游標 ▸" else null,
-                highlightSelected = state.isScrubbing
+                labelOverride = labelOverride,
+                highlightSelected = highlightSelected
             )
             val dir = state.flickDirection
             val syms = state.key.flickSymbols
@@ -408,7 +420,24 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     }
                     state.repeatRunnable = repeatTick
                     postDelayed(repeatTick, REPEAT_INITIAL_DELAY_MS)
-                } else if (!key.isSpacebar) {
+                } else if (key.isSpacebar) {
+                    if (spacebarSwipeMode == SpacebarSwipeMode.BOTH_LONG_PRESS) {
+                        val lpScrubRunnable = Runnable {
+                            val active = activePointers[pointerId] ?: return@Runnable
+                            if (!active.isLangSwitching && !active.isScrubbing) {
+                                active.isScrubbing = true
+                                active.scrubAccumPx = 0f
+                                if (hapticEnabled) {
+                                    performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                }
+                                listener?.onSpaceScrubStateChanged(true)
+                                invalidateKey(active.key.rect)
+                            }
+                        }
+                        state.longPressRunnable = lpScrubRunnable
+                        postDelayed(lpScrubRunnable, SPACE_SCRUB_HOLD_MS)
+                    }
+                } else {
                     val lpRunnable = Runnable {
                         val active = activePointers[pointerId] ?: return@Runnable
                         if (!active.isScrubbing && active.flickDirection == null && !active.longPressFired) {
@@ -434,21 +463,32 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     val dyTotal = y - state.downY
 
                     if (state.key.isSpacebar) {
-                        if (!state.isScrubbing && kotlin.math.abs(dxTotal) > touchSlop) {
-                            state.isScrubbing = true
-                            state.scrubAccumPx = 0f
-                            listener?.onSpaceScrubStateChanged(true)
-                            invalidateKey(state.key.rect)
-                        }
-                        if (state.isScrubbing) {
-                            state.scrubAccumPx += (x - state.lastX)
-                            val steps = (state.scrubAccumPx / scrubStepPx).toInt()
-                            if (steps != 0) {
-                                state.scrubAccumPx -= steps * scrubStepPx
-                                if (hapticEnabled) {
-                                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        val absDx = kotlin.math.abs(dxTotal)
+                        when (spacebarSwipeMode) {
+                            SpacebarSwipeMode.SWITCH_LANGUAGE -> {
+                                handleSpacebarLangSwitchMove(state, absDx)
+                            }
+                            SpacebarSwipeMode.CURSOR_SCRUB -> {
+                                if (!state.isScrubbing && absDx > touchSlop) {
+                                    state.isScrubbing = true
+                                    state.scrubAccumPx = 0f
+                                    listener?.onSpaceScrubStateChanged(true)
+                                    invalidateKey(state.key.rect)
                                 }
-                                listener?.onCursorScrub(steps)
+                                if (state.isScrubbing) {
+                                    handleSpacebarScrubStep(state, x)
+                                }
+                            }
+                            SpacebarSwipeMode.BOTH_LONG_PRESS -> {
+                                if (state.isScrubbing) {
+                                    handleSpacebarScrubStep(state, x)
+                                } else if (state.isLangSwitching || absDx >= langSwitchThresholdPx) {
+                                    state.longPressRunnable?.let { removeCallbacks(it) }
+                                    handleSpacebarLangSwitchMove(state, absDx)
+                                } else if (absDx > touchSlop) {
+                                    // Cancel hold-to-scrub once the user starts swiping horizontally
+                                    state.longPressRunnable?.let { removeCallbacks(it) }
+                                }
                             }
                         }
                     } else if (!state.key.flickSymbols.isNullOrEmpty() && !state.longPressFired) {
@@ -482,7 +522,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 val state = activePointers.remove(pointerId) ?: return true
                 state.longPressRunnable?.let { removeCallbacks(it) }
                 state.repeatRunnable?.let { removeCallbacks(it) }
-                if (state.isScrubbing) {
+                if (state.isLangSwitching) {
+                    if (state.langSwitchArmed) {
+                        listener?.onSpaceLanguageSwitch()
+                    }
+                } else if (state.isScrubbing) {
                     listener?.onSpaceScrubStateChanged(false)
                 } else if (!state.longPressFired && !state.repeatStarted) {
                     val dir = state.flickDirection
@@ -505,6 +549,35 @@ class KeyboardCanvasView @JvmOverloads constructor(
         return super.onTouchEvent(event)
     }
 
+    private fun handleSpacebarLangSwitchMove(state: PointerState, absDx: Float) {
+        if (absDx >= langSwitchThresholdPx) {
+            val wasArmed = state.langSwitchArmed
+            state.isLangSwitching = true
+            state.langSwitchArmed = true
+            if (!wasArmed) {
+                if (hapticEnabled) {
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
+                invalidateKey(state.key.rect)
+            }
+        } else if (state.langSwitchArmed && absDx < langSwitchThresholdPx * LANG_SWITCH_DISARM_RATIO) {
+            state.langSwitchArmed = false
+            invalidateKey(state.key.rect)
+        }
+    }
+
+    private fun handleSpacebarScrubStep(state: PointerState, x: Float) {
+        state.scrubAccumPx += (x - state.lastX)
+        val steps = (state.scrubAccumPx / scrubStepPx).toInt()
+        if (steps != 0) {
+            state.scrubAccumPx -= steps * scrubStepPx
+            if (hapticEnabled) {
+                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            }
+            listener?.onCursorScrub(steps)
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun invalidateKey(rect: RectF) {
         invalidate(
@@ -520,6 +593,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     companion object {
         private const val LONG_PRESS_DELAY_MS = 380L
+        private const val SPACE_SCRUB_HOLD_MS = 260L
+        private const val LANG_SWITCH_DISARM_RATIO = 0.65f
         private const val REPEAT_INITIAL_DELAY_MS = 420L
         private const val REPEAT_INTERVAL_MS = 70L
     }

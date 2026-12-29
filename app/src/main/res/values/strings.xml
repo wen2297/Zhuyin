@@ -33,6 +33,8 @@
     <string name="pref_auto_segment_summary">開啟時連續多字自動以 Viterbi 斷詞；關閉時由聲調鍵或空白鍵手動斷音</string>
     <string name="pref_undo_commit_title">選字後按退格還原注音</string>
     <string name="pref_undo_commit_summary">關閉時（預設，同 Gboard）按刪除鍵會直接刪掉已上字的字；開啟時會退回原本注音音節</string>
+    <string name="pref_next_word_assoc_title">上字後推薦下一個字</string>
+    <string name="pref_next_word_assoc_summary">關閉時（預設）選完字立刻回到表情／翻譯／語音工具列，不再擋住表情符號按鈕</string>
     <string name="pref_fuzzy_correction_title">誤觸鄰鍵智慧糾錯</string>
     <string name="pref_fuzzy_correction_summary">無精準候選時自動嘗試替換 1～2 個物理相鄰鍵，降低粗手指誤按機率</string>
     <string name="pref_adaptive_hitbox_title">動態智慧熱區</string>
@@ -41,6 +43,11 @@
     <string name="pref_full_keyboard_summary">與鍵盤工具列一鍵切換同步，採用 Gboard 同款大千排列與同一套 16 萬詞庫</string>
 
     <string name="section_preferences">鍵盤手感與尺寸</string>
+    <string name="pref_spacebar_swipe_title">空白鍵左右滑動功能</string>
+    <string name="pref_spacebar_swipe_summary">預設左右滑動直接切換中／英輸入；「併用」為快滑切中英、按住 0.26 秒後滑動移游標</string>
+    <string name="spacebar_mode_lang">切換中英</string>
+    <string name="spacebar_mode_cursor">移動游標</string>
+    <string name="spacebar_mode_both">兩者併用</string>
     <string name="pref_haptic_title">線性馬達按鍵觸感</string>
     <string name="pref_haptic_summary">於手指按下當下即時觸發系統清脆鍵盤觸覺回饋</string>
     <string name="pref_keyboard_height">鍵盤高度調整</string>
@@ -51,8 +58,10 @@
     <string name="pref_bottom_inset_summary">在系統手勢列與底部導覽欄避讓之外再增加額外底距</string>
     <string name="bottom_inset_value_format">+%1$d dp</string>
 
-    <string name="section_lexicon_backup">習慣用語管理與備份</string>
-    <string name="lexicon_cloud_backup_note">習慣詞與個人搭配只儲存在這支手機，不上雲端、不自動備份；需要搬移時可手動匯出 JSON。</string>
+    <string name="section_lexicon_backup">習慣用語管理與 Google 雲端備份</string>
+    <string name="lexicon_cloud_backup_note">已啟用 Android 原生 Google 帳號自動備份（透過 Google Play 服務加密備份 user_lexicon.json 與設定，不需開放輸入法連網權限；請確認「系統設定 → Google → 備份」已開啟）。亦可用下方按鈕手動匯出至 Google 雲端硬碟。</string>
+    <string name="btn_request_cloud_backup">立即排程 Google 雲端備份</string>
+    <string name="lexicon_cloud_backup_scheduled">已寫入本機詞庫並通知系統排程備份至你的 Google 帳號（連接 Wi-Fi 並充電時自動加密上傳）。</string>
     <string name="lexicon_stats_format">已記錄 %1$d 筆習慣詞 · %2$d 筆雙詞搭配 · %3$d 筆自訂短語</string>
     <string name="lexicon_hint_code">注音或代碼（例：ㄋㄧˇㄏㄠˇ）</string>
     <string name="lexicon_hint_phrase">常用詞／短句</string>
@@ -90,6 +99,8 @@
     <string name="key_any_tone">不限</string>
     <string name="key_space">空白</string>
     <string name="key_cursor_scrub">◂ 移動游標 ▸</string>
+    <string name="key_switch_to_en">⇄ 切換英文</string>
+    <string name="key_switch_to_zh">⇄ 切換注音</string>
     <string name="key_full_zhuyin_space">注音</string>
     <string name="key_first_tone">一聲</string>
     <string name="key_confirm_top">確認</string>

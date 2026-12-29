@@ -171,6 +171,22 @@ class MainActivity : AppCompatActivity() {
             prefs.hapticEnabled = isChecked
         }
 
+        val toggleSpacebarMode = findViewById<MaterialButtonToggleGroup>(R.id.toggle_spacebar_swipe_mode)
+        val initialSpacebarId = when (prefs.spacebarSwipeMode) {
+            SpacebarSwipeMode.SWITCH_LANGUAGE -> R.id.btn_spacebar_lang
+            SpacebarSwipeMode.CURSOR_SCRUB -> R.id.btn_spacebar_cursor
+            SpacebarSwipeMode.BOTH_LONG_PRESS -> R.id.btn_spacebar_both
+        }
+        toggleSpacebarMode.check(initialSpacebarId)
+        toggleSpacebarMode.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.spacebarSwipeMode = when (checkedId) {
+                R.id.btn_spacebar_cursor -> SpacebarSwipeMode.CURSOR_SCRUB
+                R.id.btn_spacebar_both -> SpacebarSwipeMode.BOTH_LONG_PRESS
+                else -> SpacebarSwipeMode.SWITCH_LANGUAGE
+            }
+        }
+
         val initialHeightButtonId = when (prefs.keyboardHeightMode) {
             KeyboardHeightMode.COMPACT -> R.id.btn_height_compact
             KeyboardHeightMode.NORMAL -> R.id.btn_height_normal
@@ -261,6 +277,12 @@ class MainActivity : AppCompatActivity() {
             prefs.undoCommitOnBackspace = isChecked
         }
 
+        val switchNextWordAssoc = findViewById<MaterialSwitch>(R.id.switch_next_word_assoc)
+        switchNextWordAssoc.isChecked = prefs.showNextWordAssociations
+        switchNextWordAssoc.setOnCheckedChangeListener { _, isChecked ->
+            prefs.showNextWordAssociations = isChecked
+        }
+
         val switchFuzzyCorrection = findViewById<MaterialSwitch>(R.id.switch_fuzzy_correction)
         switchFuzzyCorrection.isChecked = prefs.fuzzyCorrectionEnabled
         switchFuzzyCorrection.setOnCheckedChangeListener { _, isChecked ->
@@ -331,6 +353,12 @@ class MainActivity : AppCompatActivity() {
 
         btnImport.setOnClickListener {
             importJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+        }
+
+        findViewById<MaterialButton>(R.id.btn_request_cloud_backup).setOnClickListener {
+            userDictStore.flushPendingSave()
+            prefs.requestGoogleCloudBackup()
+            showLexiconStatus(getString(R.string.lexicon_cloud_backup_scheduled))
         }
 
         findViewById<MaterialButton>(R.id.btn_clear_learning).setOnClickListener {

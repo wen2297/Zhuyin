@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Personal learning data (user_lexicon.json, legacy user-freq prefs) is
-     deliberately NOT backed up: it stays on this device only. Only IME
-     settings shared preferences are included. -->
+<!-- Android Auto Backup (Android 11 and below): securely backs up typing
+     habits (user_lexicon.json) and IME preferences to the user's signed-in
+     Google Account via Google Play Services without giving the IME INTERNET
+     permission. -->
 <full-backup-content>
+    <include domain="file" path="user_lexicon.json" />
     <include domain="sharedpref" path="." />
-    <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
 </full-backup-content>

@@ -1,14 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Personal learning data stays on this device: excluded from both cloud
-     backup and device-to-device transfer. Manual JSON export in the app
-     remains available when the user explicitly chooses it. -->
+<!-- Android 12+ cloud backup & device-to-device transfer: backs up typing
+     habits (user_lexicon.json) and IME preferences via the user's signed-in
+     Google Account / Play Services without giving the IME INTERNET
+     permission. Manual JSON export/import remains available. -->
 <data-extraction-rules>
     <cloud-backup>
+        <include domain="file" path="user_lexicon.json" />
         <include domain="sharedpref" path="." />
-        <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
-        </cloud-backup>
+    </cloud-backup>
     <device-transfer>
+        <include domain="file" path="user_lexicon.json" />
         <include domain="sharedpref" path="." />
-        <exclude domain="sharedpref" path="zhuyin9grid_user_freq.xml" />
-        </device-transfer>
+    </device-transfer>
 </data-extraction-rules>
