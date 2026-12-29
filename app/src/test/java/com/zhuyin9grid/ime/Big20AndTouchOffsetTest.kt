@@ -18,7 +18,7 @@ class Big20AndTouchOffsetTest {
                 seen.add(ch)
             }
         }
-        assertEquals("Should have exactly 20 phonetic keys", 20, Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.size)
+        assertEquals("Should have exactly 21 phonetic keys", 21, Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.size)
         assertEquals("Should contain exactly 37 Zhuyin symbols total", 37, seen.size)
         assertEquals("Should have zero duplicate symbols", 37, seen.toSet().size)
         assertEquals("Should cover all 37 standard Zhuyin symbols", all37Zhuyin, seen.toSet())
@@ -27,16 +27,15 @@ class Big20AndTouchOffsetTest {
             Big20ZhuyinLayout.ALL_PHONETIC_SLOTS,
             ZhuyinLayoutPreset.BIG_20_INTUITIVE.gridSlots
         )
-        // Verify all 20 keyCodes pass isValidKeyCode
+        // Verify all 21 keyCodes pass isValidKeyCode (incl. the 21st code K)
         for (slot in Big20ZhuyinLayout.ALL_PHONETIC_SLOTS) {
             assertTrue(
                 "Key code ${slot.keyCode} must be valid",
                 ZhuyinLayoutPreset.isValidKeyCode(slot.keyCode)
             )
         }
-        // Tones ˊˇˋ sit in rows 2-4 col 6; neutral ˙ lives in row 5 (NEUTRAL_TONE_CELL)
-        val tones = Big20ZhuyinLayout.ROWS.mapNotNull { it.last().tone }.toSet() +
-            Big20ZhuyinLayout.NEUTRAL_TONE_CELL.tone!!
+        // All four tones live in the main grid: ˊ/ˇ/ˋ down col 7, ˙ at row 4 col 6
+        val tones = Big20ZhuyinLayout.ROWS.flatMap { row -> row.mapNotNull { it.tone } }.toSet()
         assertEquals(
             setOf(ZhuyinTone.SECOND, ZhuyinTone.THIRD, ZhuyinTone.FOURTH, ZhuyinTone.NEUTRAL),
             tones
@@ -48,42 +47,67 @@ class Big20AndTouchOffsetTest {
     @Test
     fun big20LayoutInvariantsBackspaceTopRightAndTonePositions() {
         val rows = Big20ZhuyinLayout.ROWS
-        // 4 phonetic rows x 6 keys; row 5 is built by the service (6 keys incl. neutral tone)
+        // 4 rows x 7 keys; row 5 is the service-built 4-key bottom bar
         assertEquals(4, rows.size)
-        for (row in rows) assertEquals(6, row.size)
-        // Backspace exactly once, at row 1 col 6 (0,5)
+        for (row in rows) assertEquals(7, row.size)
+        // Backspace exactly once, at row 1 col 7 (0,6)
         val backspaces = rows.flatMapIndexed { r, row ->
             row.mapIndexedNotNull { c, cell -> if (cell.isBackspace) r to c else null }
         }
-        assertEquals(listOf(0 to 5), backspaces)
+        assertEquals(listOf(0 to 6), backspaces)
         // Each tone exactly once at its specified position
         val tonePositions = rows.flatMapIndexed { r, row ->
             row.mapIndexedNotNull { c, cell -> cell.tone?.let { it to (r to c) } }
-        }.toMap() + (Big20ZhuyinLayout.NEUTRAL_TONE_CELL.tone!! to (4 to 4))
+        }.toMap()
         assertEquals(
             mapOf(
-                ZhuyinTone.SECOND to (1 to 5),
-                ZhuyinTone.THIRD to (2 to 5),
-                ZhuyinTone.FOURTH to (3 to 5),
-                ZhuyinTone.NEUTRAL to (4 to 4)
+                ZhuyinTone.SECOND to (1 to 6),
+                ZhuyinTone.THIRD to (2 to 6),
+                ZhuyinTone.FOURTH to (3 to 6),
+                ZhuyinTone.NEUTRAL to (3 to 5)
             ),
             tonePositions
         )
-        // Symbol pairings unchanged, enumerated exhaustively
+        // Direct punctuation ，/。 exactly once each at row 4 cols 3-4
+        val punctPositions = rows.flatMapIndexed { r, row ->
+            row.mapIndexedNotNull { c, cell -> cell.punctuation?.let { it to (r to c) } }
+        }.toMap()
+        assertEquals(mapOf("，" to (3 to 2), "。" to (3 to 3)), punctPositions)
+        // Consonant-top / vowel-bottom pairings, enumerated exhaustively
         assertEquals(
             listOf(
-                "ㄅㄚ", "ㄉㄞ", "ㄍㄐ", "ㄓㄧ", "ㄗㄢ",
-                "ㄆㄛ", "ㄊㄟ", "ㄎㄑ", "ㄔㄨ", "ㄘㄣ",
-                "ㄇㄜ", "ㄋㄠ", "ㄏㄒ", "ㄕㄩ", "ㄙㄤ",
-                "ㄈㄝ", "ㄌㄡ", "ㄦ", "ㄖ", "ㄥ"
+                "ㄅㄚ", "ㄉㄞ", "ㄍㄢ", "ㄐㄧ", "ㄓㄦ", "ㄗ",
+                "ㄆㄛ", "ㄊㄟ", "ㄎㄣ", "ㄑㄨ", "ㄔ", "ㄘ",
+                "ㄇㄜ", "ㄋㄠ", "ㄏㄤ", "ㄒㄩ", "ㄕ", "ㄙ",
+                "ㄈㄝ", "ㄌㄡ", "ㄖㄥ"
             ),
             Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.map { it.symbols }
+        )
+        // Every initial is a primary (top) symbol; every final/medial is secondary (bottom)
+        val initials = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ".toSet()
+        val finals = "ㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ".toSet()
+        assertEquals(21, initials.size)
+        assertEquals(16, finals.size)
+        for (slot in Big20ZhuyinLayout.ALL_PHONETIC_SLOTS) {
+            assertTrue("Primary ${slot.symbols[0]} must be an initial", slot.symbols[0] in initials)
+            if (slot.symbols.length >= 2) {
+                assertTrue("Secondary ${slot.symbols[1]} must be a final/medial", slot.symbols[1] in finals)
+            }
+        }
+        assertEquals(initials, Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.map { it.symbols[0] }.toSet())
+        // Same-key double press encodes cleanly (no dedup): ㄐㄧ, ㄒㄩ, ㄐㄧㄚ
+        assertEquals("33", Big20ZhuyinLayout.encodeZhuyin("ㄐㄧ"))
+        assertEquals("FF", Big20ZhuyinLayout.encodeZhuyin("ㄒㄩ"))
+        assertEquals("330", Big20ZhuyinLayout.encodeZhuyin("ㄐㄧㄚ"))
+        assertEquals(
+            Big20ZhuyinLayout.encodeZhuyin("ㄐㄧㄚ"),
+            ZhuyinLayoutPreset.BIG_20_INTUITIVE.encodeZhuyin("ㄐㄧㄚ")
         )
         // No duplicate keyCodes among phonetic keys; backspace/tone codes disjoint from them
         val phoneticCodes = Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.map { it.keyCode }
         assertEquals(phoneticCodes.size, phoneticCodes.toSet().size)
         assertFalse('⌫' in phoneticCodes)
-        for (tone in listOf('ˊ', 'ˇ', 'ˋ', '˙')) assertFalse(tone in phoneticCodes)
+        for (tone in listOf('ˊ', 'ˇ', 'ˋ', '˙', '，', '。')) assertFalse(tone in phoneticCodes)
     }
 
     @Test
@@ -104,8 +128,8 @@ class Big20AndTouchOffsetTest {
         println("Big20 collision stats: total=${syllables.size}, zeroCollision=$zeroCollisionCount (${"%.2f".format(zeroCollisionRatio * 100)}%), maxBucket=$maxCollision")
 
         assertTrue(
-            "Zero-collision ratio should be >= 85%, actual=${"%.2f".format(zeroCollisionRatio * 100)}% ($zeroCollisionCount/${syllables.size})",
-            zeroCollisionRatio >= 0.85
+            "Zero-collision ratio should be >= 98%, actual=${"%.2f".format(zeroCollisionRatio * 100)}% ($zeroCollisionCount/${syllables.size})",
+            zeroCollisionRatio >= 0.98
         )
         assertTrue(
             "Max collision bucket should be <= 2, actual=$maxCollision",
@@ -116,10 +140,10 @@ class Big20AndTouchOffsetTest {
     @Test
     fun big20AdjacentKeysAreSymmetricAndValid() {
         val validCodes = Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.map { it.keyCode }.toSet()
-        assertEquals(20, Big20ZhuyinLayout.ADJACENT_KEYS.size)
+        assertEquals(21, Big20ZhuyinLayout.ADJACENT_KEYS.size)
         for ((k, neighbors) in Big20ZhuyinLayout.ADJACENT_KEYS) {
             assertTrue("Key $k must be valid", k in validCodes)
-            assertTrue("Key $k must have at least 2 orthogonal neighbors", neighbors.size >= 2)
+            assertTrue("Key $k must have at least 1 orthogonal neighbor", neighbors.size >= 1)
             for (n in neighbors) {
                 assertTrue("Neighbor $n of $k must be valid", n in validCodes)
                 assertTrue("Adjacency must be symmetric ($k <-> $n)", k in Big20ZhuyinLayout.ADJACENT_KEYS[n].orEmpty())

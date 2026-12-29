@@ -3073,8 +3073,11 @@ class Zhuyin9GridImeService : InputMethodService() {
                         commitComposingTopIfNeeded()
                         switchMode(KeyboardMode.SYMBOLS)
                     }
-                    CANVAS_ID_PUNCT -> {
+                    CANVAS_ID_PUNCT, CANVAS_ID_PUNCT_COMMA -> {
                         commitComposingTopIfNeeded { commitPlainText("，") }
+                    }
+                    CANVAS_ID_PUNCT_PERIOD -> {
+                        commitComposingTopIfNeeded { commitPlainText("。") }
                     }
                     CANVAS_ID_LANG -> {
                         commitComposingTopIfNeeded()
@@ -3174,30 +3177,45 @@ class Zhuyin9GridImeService : InputMethodService() {
                 val left = c * (keyW + gapX)
                 result.add(
                     KeyboardCanvasView.CanvasKey(
-                        id = if (cell.isBackspace) CANVAS_ID_BACK else cell.keyCode.toString(),
+                        id = when {
+                            cell.isBackspace -> CANVAS_ID_BACK
+                            cell.punctuation == "，" -> CANVAS_ID_PUNCT_COMMA
+                            cell.punctuation == "。" -> CANVAS_ID_PUNCT_PERIOD
+                            else -> cell.keyCode.toString()
+                        },
                         label = if (cell.isBackspace) "" else cell.primarySymbol.toString(),
-                        subLabel = if (cell.isBackspace) null else cell.secondarySymbol?.toString(),
+                        subLabel = if (cell.isBackspace || cell.isPunctuationKey) {
+                            null
+                        } else {
+                            cell.secondarySymbol?.toString()
+                        },
                         rect = android.graphics.RectF(left, top, left + keyW, bottom),
-                        role = if (cell.isToneKey || cell.isBackspace) {
+                        role = if (cell.isToneKey || cell.isBackspace || cell.isPunctuationKey) {
                             KeyboardCanvasView.KeyRole.FUNCTION
                         } else {
                             KeyboardCanvasView.KeyRole.PRIMARY
                         },
-                        textSizeSp = if (cell.isToneKey) 17.5f else 18.5f,
-                        flickSymbols = if (!cell.isBackspace && cell.symbols.length >= 2) cell.symbols else null,
+                        textSizeSp = if (cell.isToneKey || cell.isPunctuationKey) 17.5f else 18.5f,
+                        flickSymbols = if (!cell.isBackspace && !cell.isPunctuationKey &&
+                            cell.symbols.length >= 2
+                        ) {
+                            cell.symbols
+                        } else {
+                            null
+                        },
                         iconRes = if (cell.isBackspace) R.drawable.ic_backspace else 0,
                         isRepeatable = cell.isBackspace,
-                        isCalibratable = !cell.isToneKey && !cell.isBackspace
+                        isCalibratable = !cell.isToneKey && !cell.isBackspace && !cell.isPunctuationKey
                     )
                 )
             }
         }
 
-        // Row 5 (Bottom): ?123 | 。， | 中/英 | 一聲 / 空白 | ˙ | ↵
+        // Row 5 (Bottom): ?123 | 中/英 | 一聲 / 空白 (extra wide) | ↵
         val bTop = 4 * (rowH + gapY)
         val bBottom = (bTop + rowH).coerceAtMost(heightPx.toFloat())
         val bottomGap = dpFloat(4)
-        val weights = floatArrayOf(1.1f, 0.95f, 1.0f, 2.55f, 1.15f, 1.25f)
+        val weights = floatArrayOf(1.2f, 1.2f, 3.2f, 1.4f)
         val weightSum = weights.sum()
         val availW = (widthPx - bottomGap * (weights.size - 1)).coerceAtLeast(1f)
         val enterIcon = currentEnterIconRes()
@@ -3216,14 +3234,8 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val bottomSpecs = listOf(
             Triple(CANVAS_ID_123, getString(R.string.key_mode_num_q), KeyboardCanvasView.KeyRole.FUNCTION),
-            Triple(CANVAS_ID_PUNCT, "。，", KeyboardCanvasView.KeyRole.FUNCTION),
             Triple(CANVAS_ID_LANG, getString(R.string.key_mode_zh_en), KeyboardCanvasView.KeyRole.FUNCTION),
             Triple(CANVAS_ID_SPACE, spaceLabel, spaceRole),
-            Triple(
-                Big20ZhuyinLayout.NEUTRAL_TONE_CELL.keyCode.toString(),
-                Big20ZhuyinLayout.NEUTRAL_TONE_CELL.primarySymbol.toString(),
-                KeyboardCanvasView.KeyRole.FUNCTION
-            ),
             Triple(CANVAS_ID_ENTER, "", KeyboardCanvasView.KeyRole.ACCENT)
         )
         var cursorX = 0f
@@ -3236,13 +3248,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                     label = label,
                     rect = android.graphics.RectF(cursorX, bTop, cursorX + w, bBottom),
                     role = role,
-                    textSizeSp = when {
-                        id == CANVAS_ID_LANG -> 13f
-                        id == Big20ZhuyinLayout.NEUTRAL_TONE_CELL.keyCode.toString() -> 17.5f
-                        else -> 13.5f
-                    },
+                    textSizeSp = if (id == CANVAS_ID_LANG) 13f else 13.5f,
                     isSpacebar = (id == CANVAS_ID_SPACE),
-                    flickSymbols = if (id == CANVAS_ID_PUNCT) "？。！、" else null,
                     iconRes = if (id == CANVAS_ID_ENTER) enterIcon else 0
                 )
             )
@@ -5018,6 +5025,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val SPACE_SCRUB_HOLD_MS = 260L
         private const val CANVAS_ID_123 = "__123__"
         private const val CANVAS_ID_PUNCT = "__punct__"
+        private const val CANVAS_ID_PUNCT_COMMA = "__punct_comma__"
+        private const val CANVAS_ID_PUNCT_PERIOD = "__punct_period__"
         private const val CANVAS_ID_LANG = "__lang__"
         private const val CANVAS_ID_SPACE = "__space__"
         private const val CANVAS_ID_BACK = "__back__"

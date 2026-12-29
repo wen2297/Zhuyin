@@ -137,8 +137,8 @@ enum class ZhuyinLayoutPreset(
     ),
     BIG_20_INTUITIVE(
         prefValue = "big_20_intuitive",
-        displayName = "20 鍵直覺大鍵盤（粗拇指推薦）",
-        subtitle = "6×4 大鍵帽 · 零撞音率 88.8% · 上滑精準出第二符",
+        displayName = "21 鍵直覺大鍵盤（粗拇指推薦）",
+        subtitle = "7×4 聲母上・韻母下 · 零撞音率 98.6% · 上滑精準出第二符",
         gridSlots = Big20ZhuyinLayout.ALL_PHONETIC_SLOTS
     );
 
@@ -207,11 +207,11 @@ enum class ZhuyinLayoutPreset(
 
         fun keyCodeToBranchIndex(code: Char): Int = when (code) {
             in '0'..'9' -> code - '0'
-            in 'A'..'J' -> 10 + (code - 'A')
-            in 'a'..'j' -> 10 + (code - 'a')
+            in 'A'..'K' -> 10 + (code - 'A')
+            in 'a'..'k' -> 10 + (code - 'a')
             else -> -1
         }
 
-        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 20
+        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 21
     }
 }

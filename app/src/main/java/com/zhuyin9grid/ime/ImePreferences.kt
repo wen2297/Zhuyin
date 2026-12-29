@@ -45,7 +45,7 @@ enum class SpacebarSwipeMode(val prefValue: String) {
 
 enum class InputKeyboardMode(val prefValue: String, val badgeLabel: String) {
     NINE_GRID("nine_grid", "9格"),
-    BIG_20("big_20", "20鍵"),
+    BIG_20("big_20", "21鍵"),
     FULL_41("full_41", "41鍵");
 
     fun next(): InputKeyboardMode = when (this) {

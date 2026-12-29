@@ -80,6 +80,9 @@ object ZhuyinEngineHolder {
      */
     fun layoutMetaId(preset: ZhuyinLayoutPreset): String = when (preset) {
         ZhuyinLayoutPreset.HTC_TOUCHPAL_11 -> "HTC_11"
+        // 21-key pairing change: new meta id forces a fresh dict encoding column;
+        // the old 20-key column is abandoned, prefValue stays "big_20_intuitive".
+        ZhuyinLayoutPreset.BIG_20_INTUITIVE -> "BIG_21_V2"
         else -> preset.prefValue.uppercase()
     }
 }
