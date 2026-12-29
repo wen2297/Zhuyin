@@ -536,7 +536,6 @@ class KeyboardCanvasView @JvmOverloads constructor(
                                 null
                             }
                         }
-                        }
                         if (newDir != state.flickDirection) {
                             state.flickDirection = newDir
                             if (newDir != null) {
