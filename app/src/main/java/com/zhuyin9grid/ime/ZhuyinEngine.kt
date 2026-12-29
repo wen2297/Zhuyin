@@ -1102,9 +1102,24 @@ class ZhuyinEngine(
                         if (used.add(c.entry.word)) { ordered.add(c); n++ }
                     }
                 }
-                offer(fullSpan, 3)
+                // Full-length: top candidate plus genuinely common
+                // homophones only; rare homophones （先宰/先載） must not
+                // hog slots ahead of completions and single chars.
+                val topFreq = fullSpan.firstOrNull()?.entry?.baseFreq ?: 0
+                val strongFloor = maxOf(
+                    COMMON_HOMOPHONE_MIN_FREQ, topFreq / DOMINANT_HOMOPHONE_RATIO
+                )
+                val fullCommon = fullSpan.filterIndexed { i, c ->
+                    i == 0 || c.entry.baseFreq >= strongFloor
+                }
+                val completions = allDedupedMulti.filter {
+                    it.tier == MatchTier.PREFIX
+                }
+                offer(fullCommon, 3)
                 offer(prefixWords, 4)
+                offer(completions, 3)
                 offer(singleChars, 15)
+                offer(fullSpan, Int.MAX_VALUE)
                 offer(allDedupedMulti, Int.MAX_VALUE)
                 return QueryResult(
                     readings = readings,
