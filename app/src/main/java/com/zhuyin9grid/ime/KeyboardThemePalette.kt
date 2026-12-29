@@ -49,20 +49,6 @@ enum class KeyboardThemePreset(
     }
 }
 
-enum class KeyCapStyle(
-    val prefValue: String,
-    val displayName: String
-) {
-    GRID_2X2("grid_2x2", "2×2 雙行"),
-    SINGLE_LINE("single_line", "單行寬鬆");
-
-    companion object {
-        val DEFAULT: KeyCapStyle = GRID_2X2
-
-        fun fromPrefValue(value: String?): KeyCapStyle =
-            entries.firstOrNull { it.prefValue == value } ?: DEFAULT
-    }
-}
 
 data class KeyboardThemePalette(
     val isLight: Boolean,

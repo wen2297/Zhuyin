@@ -1180,4 +1180,44 @@ class ZhuyinEngineTest {
         assertEquals("限動", top("ㄒㄧㄢㄉㄨㄥ"))
         assertEquals("超扯", top("ㄔㄠㄔㄜ"))
     }
+
+    @Test
+    fun modernTaiwanUsageBatch2WordsRankFirstAndConsumedStaysInRange() {
+        val hits = listOf(
+            DictHit("截圖", "ㄐㄧㄝˊㄊㄨˊ", 100_000),
+            DictHit("結圖", "ㄐㄧㄝˊㄊㄨˊ", 3_000),
+            DictHit("外送", "ㄨㄞˋㄙㄨㄥˋ", 100_000),
+            DictHit("外訟", "ㄨㄞˋㄙㄨㄥˋ", 2_000),
+            DictHit("傻眼", "ㄕㄚˇㄧㄢˇ", 100_000),
+            DictHit("沙眼", "ㄕㄚㄧㄢˇ", 40_000),
+            DictHit("追劇", "ㄓㄨㄟㄐㄩˋ", 100_000),
+            DictHit("追據", "ㄓㄨㄟㄐㄩˋ", 2_000)
+        )
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+            dictLookup = FakeDictLookup(hits)
+        )
+        fun query(reading: String) = engine.query(
+            reading.map { InputToken.ExactSymbol(it) },
+            maxResults = 22, useFullKeyboard = true
+        )
+        assertEquals("截圖", query("ㄐㄧㄝㄊㄨ").candidates.firstOrNull()?.entry?.word)
+        assertEquals("外送", query("ㄨㄞㄙㄨㄥ").candidates.firstOrNull()?.entry?.word)
+        assertEquals("傻眼", query("ㄕㄚㄧㄢ").candidates.firstOrNull()?.entry?.word)
+        assertEquals("追劇", query("ㄓㄨㄟㄐㄩ").candidates.firstOrNull()?.entry?.word)
+        // Invariant: every candidate consumes between 1 and all tokens,
+        // so partial commit can never eat more than was typed.
+        for (reading in listOf("ㄐㄧㄝㄊㄨ", "ㄨㄞㄙㄨㄥ", "ㄕㄚㄧㄢ", "ㄓㄨㄟㄐㄩ")) {
+            val tokens = reading.map { InputToken.ExactSymbol(it) }
+            for (cand in query(reading).candidates) {
+                assertTrue(
+                    "consumed ${cand.consumedTokenCount} out of range for ${cand.entry.word}",
+                    cand.consumedTokenCount in 1..tokens.size
+                )
+                val remaining = ZhuyinEngine.consumeCandidateTokens(tokens, cand)
+                assertTrue(remaining.size <= tokens.size)
+            }
+        }
+    }
 }

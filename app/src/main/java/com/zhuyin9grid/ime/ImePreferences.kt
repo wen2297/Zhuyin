@@ -117,6 +117,10 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FUZZY_CORRECTION, true)
         set(value) = prefs.edit().putBoolean(KEY_FUZZY_CORRECTION, value).apply()
 
+    var latencyDiagnosticsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LATENCY_DIAGNOSTICS, true)
+        set(value) = prefs.edit().putBoolean(KEY_LATENCY_DIAGNOSTICS, value).apply()
+
     var adaptiveHitboxEnabled: Boolean
         get() = prefs.getBoolean(KEY_ADAPTIVE_HITBOX, true)
         set(value) = prefs.edit().putBoolean(KEY_ADAPTIVE_HITBOX, value).apply()
@@ -198,15 +202,6 @@ class ImePreferences(context: Context) {
         prefs.edit().putString(KEY_RECENT_EMOJIS, current.joinToString("\u001F")).apply()
     }
 
-    fun createUserDictionaryStore(notifyChanges: Boolean = false): UserDictionaryStore =
-        UserDictionaryStore(
-            context = appContext,
-            onExternalMutation = if (notifyChanges) {
-                { bumpLexiconVersion() }
-            } else {
-                { requestGoogleCloudBackup() }
-            }
-        )
 
     var dictLoadedCount: Int
         get() = prefs.getInt(KEY_DICT_LOADED_COUNT, 0)
@@ -243,6 +238,7 @@ class ImePreferences(context: Context) {
         const val KEY_USE_FULL_KEYBOARD = "use_full_keyboard"
         const val KEY_INPUT_KEYBOARD_MODE = "input_keyboard_mode"
         const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
+        const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"
         const val KEY_TOUCH_OFFSET_CALIBRATION = "touch_offset_calibration_enabled"
         const val KEY_AUTO_SEGMENT = "auto_segment"

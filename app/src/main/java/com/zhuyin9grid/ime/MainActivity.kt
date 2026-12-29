@@ -1,5 +1,8 @@
 package com.zhuyin9grid.ime
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.res.Configuration
@@ -39,6 +42,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvImeStatus: TextView
     private lateinit var tvDictStatus: TextView
     private lateinit var tvLexiconStats: TextView
+    private var tvLatencyReport: TextView? = null
     private val dictStatusListener =
         SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == ImePreferences.KEY_DICT_LOADED_COUNT || key == ImePreferences.KEY_DICT_LAST_ERROR) {
@@ -157,6 +161,7 @@ class MainActivity : AppCompatActivity() {
         setupInputBehaviorSection()
         setupLayoutPresetSection()
         setupLexiconBackupSection()
+        setupDiagnosticsSection()
 
         btnEnableIme.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -217,6 +222,36 @@ class MainActivity : AppCompatActivity() {
         }
 
         updateImeStatus()
+    }
+
+    private fun setupDiagnosticsSection() {
+        tvLatencyReport = findViewById(R.id.tv_latency_report)
+        val switchLatency = findViewById<MaterialSwitch>(R.id.switch_latency_diagnostics)
+        switchLatency.isChecked = prefs.latencyDiagnosticsEnabled
+        LatencyRecorder.enabled = prefs.latencyDiagnosticsEnabled
+        switchLatency.setOnCheckedChangeListener { _, isChecked ->
+            prefs.latencyDiagnosticsEnabled = isChecked
+            LatencyRecorder.enabled = isChecked
+            if (!isChecked) LatencyRecorder.clear()
+            refreshLatencyReport()
+        }
+        findViewById<MaterialButton>(R.id.btn_copy_latency).setOnClickListener {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            clipboard?.setPrimaryClip(
+                ClipData.newPlainText("Zhuyin latency", LatencyRecorder.buildReport())
+            )
+            Toast.makeText(this, R.string.latency_copied, Toast.LENGTH_SHORT).show()
+        }
+        findViewById<MaterialButton>(R.id.btn_clear_latency).setOnClickListener {
+            LatencyRecorder.clear()
+            refreshLatencyReport()
+            Toast.makeText(this, R.string.latency_cleared, Toast.LENGTH_SHORT).show()
+        }
+        refreshLatencyReport()
+    }
+
+    private fun refreshLatencyReport() {
+        tvLatencyReport?.text = LatencyRecorder.buildReport()
     }
 
     private fun setupThemeSection() {
@@ -595,6 +630,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
         refreshLexiconUi()
+        refreshLatencyReport()
     }
 
     override fun onDestroy() {

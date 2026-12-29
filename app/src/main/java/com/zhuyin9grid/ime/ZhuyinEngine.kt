@@ -11,8 +11,6 @@ object ZhuyinLayout {
 
     val ALL_37_SYMBOLS: Set<Char> = INITIALS + MEDIALS + RIMES
 
-    val QUICK_PUNCTUATIONS: List<String> = listOf("，", "。", "？", "！", "、", "：", "（", "）", "～")
-
     enum class FlickDirection(val symbolIndex: Int) {
         LEFT(0),
         UP(1),
@@ -31,10 +29,6 @@ object ZhuyinLayout {
 
     fun isValidBopomofoChar(ch: Char): Boolean = ch in ALL_37_SYMBOLS || ch in TONE_MARKS
 
-    fun toT9Digits(
-        zhuyin: String,
-        layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.TRADITIONAL_10
-    ): String = layout.encodeZhuyin(zhuyin)
 }
 
 enum class ZhuyinTone(val mark: Char?, val label: String) {
@@ -600,7 +594,7 @@ class ZhuyinEngine(
          * blocked behind prefix prediction. Only invoked on slow queries.
          */
         onPartialResult: ((QueryResult) -> Unit)? = null,
-        /** Per-stage elapsed ms for ZhuyinLatency logging; null = no timing. */
+        /** Per-stage elapsed microseconds for latency diagnostics; null = no timing. */
         onStageTiming: ((String, Long) -> Unit)? = null
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
@@ -676,7 +670,7 @@ class ZhuyinEngine(
         fun markStage(name: String) {
             if (onStageTiming != null) {
                 val now = System.nanoTime()
-                onStageTiming(name, (now - stageStartedNs) / 1_000_000)
+                onStageTiming(name, (now - stageStartedNs) / 1_000)
                 stageStartedNs = now
             }
         }
@@ -1030,6 +1024,7 @@ class ZhuyinEngine(
             }
         }
 
+        markStage("fuzzy")
         synchronized(cacheLock) {
             queryCache[cacheKey] = result
         }
@@ -1775,9 +1770,11 @@ class ZhuyinEngine(
                     is InputToken.Digit -> {
                         val slot = layout.gridSlots.firstOrNull { it?.keyCode == token.digit }
                         val firstSym = slot?.symbols?.firstOrNull()
-                        if (firstSym != null) {
-                            sb.append(firstSym)
-                        }
+                        // A digit code foreign to this layout (e.g. 'A'
+                        // after switching to a 10-key preset mid-composing)
+                        // must still render something: an empty preview
+                        // hides the composing state and the backspace tail.
+                        sb.append(firstSym ?: '…')
                     }
                 }
             }

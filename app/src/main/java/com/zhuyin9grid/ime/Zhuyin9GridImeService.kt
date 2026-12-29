@@ -437,6 +437,10 @@ class Zhuyin9GridImeService : InputMethodService() {
 
                 ImePreferences.KEY_HEIGHT_MODE,
                 ImePreferences.KEY_EXTRA_BOTTOM_PADDING_DP,
+                ImePreferences.KEY_LATENCY_DIAGNOSTICS -> {
+                    LatencyRecorder.enabled = prefs.latencyDiagnosticsEnabled
+                    if (!LatencyRecorder.enabled) LatencyRecorder.clear()
+                }
                 ImePreferences.KEY_HAPTIC_ENABLED -> {
                     mainHandler.post {
                         canvasFullZhuyin?.hapticEnabled = prefs.hapticEnabled
@@ -455,6 +459,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val startedNs = System.nanoTime()
         super.onCreate()
         prefs = ImePreferences(this)
+        LatencyRecorder.enabled = prefs.latencyDiagnosticsEnabled
         activeLayoutPreset = prefs.layoutPreset
         activeThemePreset = prefs.themePreset
         activeKeyFontSize = prefs.keyFontSizeMode
@@ -472,10 +477,16 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun logStartup(stage: String, startedNs: Long) {
-        android.util.Log.d(
-            "ZhuyinStartup",
-            "$stage ms=${(System.nanoTime() - startedNs) / 1_000_000}"
+        val elapsedUs = (System.nanoTime() - startedNs) / 1_000
+        LatencyRecorder.record(
+            if (stage.startsWith("dictionaryReady")) {
+                LatencyRecorder.Stage.DICTIONARY_READY
+            } else {
+                LatencyRecorder.Stage.STARTUP
+            },
+            elapsedUs
         )
+        android.util.Log.d("ZhuyinStartup", "$stage ms=${elapsedUs / 1_000}")
     }
 
     /** Runs [block] on a background-priority IO thread, restoring priority after. */
@@ -519,12 +530,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 engine.setLayout(initialLayout)
                 prefs.dictLoadedCount = dictStore.totalCount()
                 prefs.dictLastError = dictStore.lastError
-                // Must be the effective decoder layout, not the saved
-                // nine-grid preset: in 21-key mode comparing against the
-                // preset always mismatches and rebuildEngineIndexAsync
-                // would switch the decoder (and dict column) back to the
-                // nine-grid layout, making 21-key codes like 'K' (ㄖ/ㄥ)
-                // decode to nothing.
+                // Decoder layout and dictionary encoding column must
+                // always agree (see InvariantTest); rebuild if they drift.
                 val desired = effectiveDecoderLayout()
                 if (engine.currentLayout != desired) {
                     rebuildEngineIndexAsync(desired)
@@ -630,9 +637,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         lastClearedTokens = emptyList()
         clearComposingState(updateConnection = true)
         bindMainGridSlots(newPreset)
-        // Rebuild the effective decoder layout: in 21-key mode a nine-grid
-        // preset change must not rebind the decoder/dict column to that
-        // preset (21-key codes would stop decoding).
+        // Keep decoder layout and dictionary column in sync with preset.
         rebuildEngineIndexAsync(effectiveDecoderLayout())
         rootView?.requestLayout()
     }
@@ -3335,6 +3340,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         updatePanelVisibilities()
         renderTopBarsAndCandidates()
+        LatencyRecorder.recordNs(LatencyRecorder.Stage.SWITCH_MODE, startedNs)
         android.util.Log.d(
             "ZhuyinLatency",
             "switchMode mode=$mode ms=${(System.nanoTime() - startedNs) / 1_000_000}"
@@ -3943,11 +3949,14 @@ class Zhuyin9GridImeService : InputMethodService() {
                             serviceScope.launch {
                                 if (req.gen == queryGeneration) applyQueryResult(partial)
                             }
-                        }
+                        },
+                        onStageTiming = LatencyRecorder::recordEngineStage
                     )
                     mergeCustomPhraseCandidates(base, req.snapshotTokens)
                 }
-                val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
+                val elapsedUs = (System.nanoTime() - startedNs) / 1_000
+                LatencyRecorder.record(LatencyRecorder.Stage.QUERY_TOTAL, elapsedUs)
+                val elapsedMs = elapsedUs / 1_000
                 if (elapsedMs >= 16L) {
                     android.util.Log.d(
                         "ZhuyinLatency",
@@ -4418,10 +4427,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private fun renderTopBarsAndCandidates() {
         val renderStartedNs = System.nanoTime()
         renderTopBarsAndCandidatesInner()
-        val renderMs = (System.nanoTime() - renderStartedNs) / 1_000_000
-        if (renderMs >= 4) {
-            android.util.Log.d("ZhuyinLatency", "render ms=$renderMs")
-        }
+        LatencyRecorder.recordNs(LatencyRecorder.Stage.RENDER, renderStartedNs)
     }
 
     private fun renderTopBarsAndCandidatesInner() {

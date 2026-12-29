@@ -88,15 +88,6 @@ object ValidSyllables {
         }
     }
 
-    val T9_TO_SYLLABLES: Map<String, List<String>> = buildMap {
-        val grouped = HashMap<String, MutableList<String>>(128)
-        for (syl in ALL) {
-            val t9 = ZhuyinLayout.toT9Digits(syl)
-            grouped.getOrPut(t9) { ArrayList() }.add(syl)
-        }
-        putAll(grouped)
-    }
-
     fun isValidSyllable(syllable: String): Boolean {
         if (syllable.isEmpty()) return false
         val last = syllable.last()
@@ -109,6 +100,4 @@ object ValidSyllables {
     }
 
     fun isValidPrefix(phoneticPrefix: String): Boolean = phoneticPrefix in VALID_PREFIXES
-
-    fun syllablesForT9Key(t9Key: String): List<String> = T9_TO_SYLLABLES[t9Key] ?: emptyList()
 }

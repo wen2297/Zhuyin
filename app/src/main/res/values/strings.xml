@@ -47,8 +47,6 @@
     <string name="pref_input_mode_summary">與鍵盤工具列一鍵切換同步（九宮格 ⇄ 41 鍵全鍵盤）</string>
     <string name="input_mode_9grid">九宮格</string>
     <string name="input_mode_41full">41 鍵全鍵</string>
-    <string name="pref_full_keyboard_title">使用標準 41 鍵全鍵盤注音</string>
-    <string name="pref_full_keyboard_summary">與鍵盤工具列一鍵切換同步，採用 Gboard 同款大千排列與同一套 16 萬詞庫</string>
 
     <string name="section_preferences">鍵盤手感與尺寸</string>
     <string name="pref_spacebar_swipe_title">空白鍵左右滑動功能</string>
@@ -141,4 +139,11 @@
     <string name="cd_switch_lang">切換中英文</string>
     <string name="cd_action_enter">換行或送出</string>
     <string name="cd_clear_or_punct">清除或標點</string>
+    <string name="section_latency">延遲診斷</string>
+    <string name="pref_latency_title">記錄延遲數字</string>
+    <string name="pref_latency_summary">只記錄查詢、渲染、啟動等毫秒數字，不記錄輸入內容；存在記憶體，程序重啟清空、不上傳</string>
+    <string name="btn_copy_latency">複製延遲報告</string>
+    <string name="btn_clear_latency">清除延遲紀錄</string>
+    <string name="latency_copied">延遲報告已複製</string>
+    <string name="latency_cleared">延遲紀錄已清除</string>
 </resources>

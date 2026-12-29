@@ -345,10 +345,6 @@ class UserDictionaryStore(
         customPhrases.values.toList()
     }
 
-    fun getAllBigrams(): List<BigramRecord> = synchronized(lock) {
-        bigrams.values.sortedByDescending { it.count }
-    }
-
     fun totalLearnedWordCount(): Int = synchronized(lock) { unigrams.size }
 
     fun totalBigramCount(): Int = synchronized(lock) { bigrams.size }

@@ -175,9 +175,6 @@ class SqliteDictStore(context: Context) : DictLookup {
             size > 1024
     }
 
-    val isReady: Boolean
-        get() = db != null && db?.isOpen == true
-
     /**
      * Opens the dictionary DB. With [deferDerivedTables] the one-time
      * derived-data build (corpus bigrams, initials readings, supplementary
@@ -1579,7 +1576,7 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val META_DERIVED_VERSION = "derived_version"
         private const val DERIVED_VERSION = 2
         private const val META_SUPPLEMENTARY_VERSION = "supplementary_version"
-        private const val SUPPLEMENTARY_VERSION = 2
+        private const val SUPPLEMENTARY_VERSION = 3
         private const val PREFIX_FREQ_FLOOR = 3_000
         private val BIGRAM_ASSETS = listOf(
             "bigrams.tsv", "bigrams_2.tsv", "bigrams_3.tsv",

@@ -183,15 +183,6 @@ enum class ZhuyinLayoutPreset(
             TRADITIONAL_10
         )
 
-        fun formatKeyCapLabel(symbols: String, style: KeyCapStyle, forceSingleLine: Boolean = false): String {
-            if (forceSingleLine || style == KeyCapStyle.SINGLE_LINE || symbols.length <= 2) {
-                return symbols.toCharArray().joinToString(" ")
-            }
-            return when (symbols.length) {
-                3 -> "${symbols[0]} ${symbols[1]}\n${symbols[2]}"
-                else -> "${symbols[0]} ${symbols[1]}\n${symbols[2]} ${symbols[3]}"
-            }
-        }
 
         fun fromPrefValue(value: String?): ZhuyinLayoutPreset =
             entries.firstOrNull { it.prefValue == value } ?: DEFAULT
