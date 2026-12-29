@@ -1066,7 +1066,9 @@ class ZhuyinEngineTest {
             416, syllables.size
         )
         // One dict row per syllable so the engine has a real hit to return.
-        val hits = syllables.mapIndexed { i, syl -> DictHit(syl, syl, 100_000 - i) }
+        // Word must be a single character: splitSyllables uses the word's
+        // code-point count as the syllable count.
+        val hits = syllables.mapIndexed { i, syl -> DictHit("字", syl, 100_000 - i) }
         val engine = ZhuyinEngine(
             userFreqStore = InMemoryUserFrequencyStore(),
             initialLayout = preset,
