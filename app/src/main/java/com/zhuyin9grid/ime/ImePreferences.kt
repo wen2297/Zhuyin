@@ -142,7 +142,20 @@ class ImePreferences(context: Context) {
         set(value) = prefs.edit().putBoolean(KEY_UNDO_COMMIT_BACKSPACE, value).apply()
 
     var showNextWordAssociations: Boolean
-        get() = prefs.getBoolean(KEY_SHOW_NEXT_WORD_ASSOCIATIONS, false)
+        get() {
+            // One-time reset (2026-12-29): default became off after the
+            // user reported useless recommendations, but an old stored
+            // true survived upgrades and kept showing them. Force off
+            // once; re-enabling in settings afterwards sticks.
+            if (!prefs.getBoolean(KEY_NEXT_WORD_ASSOC_RESET_DONE, false)) {
+                prefs.edit()
+                    .putBoolean(KEY_SHOW_NEXT_WORD_ASSOCIATIONS, false)
+                    .putBoolean(KEY_NEXT_WORD_ASSOC_RESET_DONE, true)
+                    .apply()
+                return false
+            }
+            return prefs.getBoolean(KEY_SHOW_NEXT_WORD_ASSOCIATIONS, false)
+        }
         set(value) {
             prefs.edit().putBoolean(KEY_SHOW_NEXT_WORD_ASSOCIATIONS, value).apply()
             requestGoogleCloudBackup()
@@ -249,6 +262,7 @@ class ImePreferences(context: Context) {
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_UNDO_COMMIT_BACKSPACE = "undo_commit_on_backspace"
         const val KEY_SHOW_NEXT_WORD_ASSOCIATIONS = "show_next_word_associations"
+        const val KEY_NEXT_WORD_ASSOC_RESET_DONE = "next_word_assoc_reset_done_20261229"
         const val KEY_SPACEBAR_SWIPE_MODE = "spacebar_swipe_mode"
         const val KEY_HAPTIC_ENABLED = "haptic_enabled"
         const val KEY_HEIGHT_MODE = "keyboard_height_mode"

@@ -343,11 +343,12 @@ class ZhuyinEngineTest {
     @Test
     fun initialsOnlyInputFindsPhrase() {
         val engine = ZhuyinEngine(dictLookup = FakeDictLookup(sampleHits()))
-        // ㄋ (key 6 in HTC layout: ㄇㄋㄜ) + ㄏ (key 7: ㄏㄒㄠㄡ) = initials of 你好
+        // 9-grid initials abbreviation is disabled (spec 2026-12-29):
+        // key codes 67 must not surface 你好 as an initials phrase.
         val result = engine.queryKeyCodes("67")
         assertTrue(
-            "initials input should surface 你好, got ${result.candidates.map { it.entry.word }}",
-            result.candidates.any { it.entry.word == "你好" && it.tier == MatchTier.INITIALS }
+            "9-grid initials must stay disabled, got ${result.candidates.map { it.entry.word }}",
+            result.candidates.none { it.tier == MatchTier.INITIALS }
         )
     }
 
@@ -457,8 +458,8 @@ class ZhuyinEngineTest {
             initialLayout = preset,
             dictLookup = FakeDictLookup(sampleHits(), preset)
         )
-        repeat(2) { userStore.incrementBigramCount("去", "市場") }
-        userStore.incrementTrigramCount("今天", "去", "溫室")
+        repeat(3) { userStore.incrementBigramCount("去", "市場") }
+        repeat(3) { userStore.incrementTrigramCount("今天", "去", "溫室") }
         val associations = engine.getNextWordAssociations(
             "去", maxResults = 5, previousPreviousWord = "今天"
         )
@@ -1288,7 +1289,28 @@ class ZhuyinEngineTest {
         DictHit("等一下", "ㄉㄥˇㄧˊㄒㄧㄚˋ", 280_000),
         DictHit("真的假的", "ㄓㄣㄉㄜ˙ㄐㄧㄚˇㄉㄜ˙", 290_000),
         DictHit("但", "ㄉㄢˋ", 77_817),
-        DictHit("啊", "ㄚ˙", 31_346)
+        DictHit("啊", "ㄚ˙", 31_346),
+        DictHit("他", "ㄊㄚ", 142_727),
+        DictHit("她", "ㄊㄚ", 125_963),
+        DictHit("它", "ㄊㄚ", 25_824),
+        DictHit("台北", "ㄊㄞˊㄅㄟˇ", 260_000),
+        DictHit("的", "ㄉㄜ˙", 726_021),
+        DictHit("地", "ㄉㄜ˙", 163_784),
+        DictHit("得", "ㄉㄜ˙", 158_096),
+        DictHit("得", "ㄉㄜˊ", 21_284),
+        DictHit("電腦", "ㄉㄧㄢˋㄋㄠˇ", 260_000),
+        DictHit("必買", "ㄅㄧˋㄇㄞˇ", 70_000),
+        DictHit("自己", "ㄗˋㄐㄧˇ", 234_728),
+        DictHit("來", "ㄌㄞˊ", 98_099),
+        DictHit("養字", "ㄧㄤˇㄗˋ", 60_000),
+        DictHit("之類的", "ㄓㄌㄟˋㄉㄜ˙", 120_000),
+        DictHit("怎麼辦", "ㄗㄣˇㄇㄜ˙ㄅㄢˋ", 280_000),
+        DictHit("再說", "ㄗㄞˋㄕㄨㄛ", 82_600),
+        DictHit("這樣", "ㄓㄜˋㄧㄤˋ", 200_000),
+        DictHit("遮陽", "ㄓㄜㄧㄤˊ", 471),
+        DictHit("怎麼", "ㄗㄣˇㄇㄜ˙", 320_000),
+        DictHit("會", "ㄏㄨㄟˋ", 36_309),
+        DictHit("淘寶", "ㄊㄠˊㄅㄠˇ", 150_000)
     )
 
     private fun exactTokens(input: String): List<InputToken> = input.map { ch ->
@@ -1336,8 +1358,8 @@ class ZhuyinEngineTest {
         val cases = listOf(
             "ㄅㄓㄉ" to "不知道", "ㄋㄏ" to "你好", "ㄎㄋ" to "可能",
             "ㄒㄒ" to "謝謝", "ㄇㄍㄒ" to "沒關係", "ㄉㄧㄒ" to "等一下",
-            "ㄓㄉㄐㄉ" to "真的假的", "ㄨㄉㄧㄙ" to "我的意思",
-            "ㄕㄖ" to "輸入", "ㄨㄅㄓㄉ" to "我不知道",
+            "ㄓㄉㄐㄉ" to "真的假的",
+            "ㄨㄅㄓㄉ" to "我不知道",
             "ㄨㄛˇㄅㄓㄉ" to "我不知道", "ㄅㄓㄉˋ" to "不知道"
         )
         for ((input, target) in cases) {
@@ -1349,10 +1371,12 @@ class ZhuyinEngineTest {
                     InputToken.Digit(preset.symbolToKey.getValue(tok.symbol))
                 } else tok
             }
+            // 9-grid initials abbreviation is disabled by spec: the
+            // abbreviation phrase must not hijack normal syllables.
             val grid = engine.query(gridTokens, maxResults = 22)
-            val rank = grid.candidates.indexOfFirst { it.entry.word == target }
-            assertTrue("9grid initials $input rank=$rank got " +
-                grid.candidates.map { it.entry.word }, rank in 0..4)
+            assertTrue("9grid initials disabled $input got " +
+                grid.candidates.map { it.entry.word },
+                grid.candidates.none { it.tier == MatchTier.INITIALS })
         }
     }
 
@@ -1374,6 +1398,74 @@ class ZhuyinEngineTest {
     }
 
     @Test
+    fun exactCommonSingleCharNotBeatenByInitialsPhrase() {
+        // Screenshot cases: 9-grid ㄊㄚ keys (30) are also 台北 initials,
+        // ㄉㄜ keys (06) are also 電腦/必買 initials. The initials phrase
+        // must not be promoted above the exact common character.
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(modernHits(), preset))
+        val ta = engine.queryKeyCodes("30", maxResults = 22).candidates.map { it.entry.word }
+        assertEquals("ta got $ta", "他", ta.firstOrNull())
+        val de = engine.queryKeyCodes("06", maxResults = 22).candidates.map { it.entry.word }
+        assertEquals("de got $de", "的", de.firstOrNull())
+        // 41-key exact input likewise.
+        val taFull = engine.query(exactTokens("ㄊㄚ"), maxResults = 22,
+            useFullKeyboard = true).candidates.map { it.entry.word }
+        assertEquals("他", taFull.firstOrNull())
+        assertTrue(taFull.indexOf("他") < taFull.indexOf("她"))
+        // With tone anchor on 9-grid: 的/得 first, no 電腦/必買 up front.
+        val deTone = engine.query(
+            listOf(InputToken.Digit('0'), InputToken.Digit('6'),
+                InputToken.ToneAnchor(ZhuyinTone.SECOND)),
+            maxResults = 22).candidates.map { it.entry.word }
+        assertTrue("deTone got $deTone", deTone.firstOrNull() in listOf("的", "得"))
+        assertFalse("電腦" in de.take(5)); assertFalse("必買" in de.take(5))
+        assertFalse("台北" in ta.take(5)); assertFalse("淘寶" in ta.take(5))
+        // 41-key ㄊㄅ is not a legal syllable: initials may offer 台北.
+        val tb = engine.query(exactTokens("ㄊㄅ"), maxResults = 22,
+            useFullKeyboard = true).candidates.map { it.entry.word }
+        assertTrue("tb got $tb", "台北" in tb.take(5))
+        // 這樣 strictly above 遮陽, #1, both modes (no tones).
+        val zyFull = engine.query(exactTokens("ㄓㄜㄧㄤ"), maxResults = 22,
+            useFullKeyboard = true).candidates.map { it.entry.word }
+        assertEquals("zyFull got $zyFull", "這樣", zyFull.firstOrNull())
+        val zyGrid = engine.queryKeyCodes("2658", maxResults = 22)
+            .candidates.map { it.entry.word }
+        assertEquals("zyGrid got $zyGrid", "這樣", zyGrid.firstOrNull())
+        assertTrue(zyGrid.indexOf("這樣") < zyGrid.indexOf("遮陽")
+            .let { if (it < 0) Int.MAX_VALUE else it })
+    }
+
+    @Test
+    fun longDailyStringsKeepSensibleTopOrPrefix() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(modernHits(), preset))
+        fun grid(input: String): List<String> {
+            val tokens = exactTokens(input).map { tok ->
+                if (tok is InputToken.ExactSymbol) {
+                    InputToken.Digit(preset.symbolToKey.getValue(tok.symbol))
+                } else tok
+            }
+            return engine.query(tokens, maxResults = 22).candidates.map { it.entry.word }
+        }
+        // With tones the long string must decode to itself / its prefix.
+        val long = grid("ㄗˋㄐㄧˇㄌㄞˊㄧㄤˇㄗˋㄓㄌㄟˋㄉㄜ˙")
+        assertTrue("long got $long",
+            long.firstOrNull()?.startsWith("自己") == true ||
+                "自己來養字之類的" in long.take(5) || "自己" in long.take(5))
+        assertFalse("電腦" == long.firstOrNull())
+        val cases = listOf(
+            "ㄨㄛˇㄅㄨˋㄓㄉㄠˋㄗㄣˇㄇㄜ˙ㄅㄢˋ" to "我不知道怎麼辦",
+            "ㄉㄥˇㄧˊㄒㄧㄚˋㄗㄞˋㄕㄨㄛ" to "等一下再說"
+        )
+        for ((input, target) in cases) {
+            val words = grid(input)
+            assertTrue("$target got $words", target in words.take(5) ||
+                words.firstOrNull()?.let { target.startsWith(it) } == true)
+        }
+    }
+
+    @Test
     fun nextWordSuggestionsAreHighConfidenceOnly() {
         val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
         val store = InMemoryUserFrequencyStore()
@@ -1384,7 +1476,10 @@ class ZhuyinEngineTest {
         // One-off personal bigram: not enough evidence.
         store.incrementBigramCount("我", "不知道")
         assertTrue(engine.getNextWordAssociations("我").isEmpty())
-        // Repeated habit: suggested, capped at five.
+        // Twice is still not enough after the threshold raise.
+        store.incrementBigramCount("我", "不知道")
+        assertTrue(engine.getNextWordAssociations("我").isEmpty())
+        // Repeated habit (3x): suggested, capped at three.
         store.incrementBigramCount("我", "不知道")
         val assoc = engine.getNextWordAssociations("我", maxResults = 22)
         assertEquals(listOf("不知道"), assoc)

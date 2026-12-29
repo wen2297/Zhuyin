@@ -325,17 +325,26 @@ class ViterbiDecoder(
                             // (no SQL, no key-string allocation per
                             // transition); only the neural dot product is
                             // cached, keyed without building a pair string.
-                            bigramBoost += bigramScoreCache
-                                .getOrPut(prevWord) { HashMap() }
-                                .getOrPut(entry.word) {
-                                    lookup.bigramScore(prevWord, entry.word)
-                                }.coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT
-                            bigramBoost += neuralScoreCache
-                                .getOrPut(prevWord) { HashMap() }
-                                .getOrPut(entry.word) {
-                                    lookup.neuralScore(prevWord, entry.word)
-                                }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
-                                NEURAL_WEIGHT
+                            // Total corpus+neural transition boost is
+                            // capped as a whole: PMI (<=4) + neural
+                            // (<=1.5) could add +5.5 log and let a rare
+                            // word （遮陽 471) outrank an everyday word
+                            // （這樣 82k, log-freq gap 5.2).
+                            val corpusNeural = (
+                                bigramScoreCache
+                                    .getOrPut(prevWord) { HashMap() }
+                                    .getOrPut(entry.word) {
+                                        lookup.bigramScore(prevWord, entry.word)
+                                    }.coerceIn(0.0, CORPUS_PMI_CLAMP) *
+                                    CORPUS_BIGRAM_WEIGHT +
+                                neuralScoreCache
+                                    .getOrPut(prevWord) { HashMap() }
+                                    .getOrPut(entry.word) {
+                                        lookup.neuralScore(prevWord, entry.word)
+                                    }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
+                                    NEURAL_WEIGHT
+                                ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
+                            bigramBoost += corpusNeural
                         } else {
                             bigramBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
                         }
@@ -421,5 +430,6 @@ class ViterbiDecoder(
         private const val NEURAL_SCORE_CLAMP = 3.0
         private const val PERSONAL_SCORE_CAP = 6.0
         private const val PERSONAL_TOTAL_CAP = 4.0
+        private const val CORPUS_NEURAL_TOTAL_CAP = 3.0
     }
 }

@@ -504,7 +504,7 @@ class ZhuyinEngine(
             for ((nextWord, count) in userFreqStore.getTrigramsAfter(
                 previousPreviousWord, previousWord, cap
             )) {
-                if (count >= 1 && offerCapped(nextWord)) return result
+                if (count >= NEXT_WORD_PERSONAL_MIN_COUNT && offerCapped(nextWord)) return result
             }
         }
         if (userFreqStore.hasBigrams) {
@@ -946,9 +946,17 @@ class ZhuyinEngine(
         // strong initials candidates get reserved slots in
         // buildQueryResult so prefix/partial fillers cannot bury them
         // below the 22-slot candidate pool (9-grid ㄅㄓㄉ was rank 57).
+        // 9-grid: initials abbreviation is DISABLED entirely (user spec
+        // 2026-12-29). Every 9-grid key mixes initials and rimes, so an
+        // initials reading collides with almost every common single
+        // syllable: ㄉㄜ keys are also 電腦/必買 initials, ㄊㄚ keys are
+        // also 台北/淘寶 initials, and the phrase hijacked #1.
+        // 41-key: only when the input cannot be segmented into legal
+        // complete syllables （ㄊㄅ -> 台北， ㄅㄓㄉ -> 不知道）, never for
+        // ㄊㄚ which is already a complete syllable.
         if (!lightweightExactViterbiOnly && lockedReading == null &&
             parsed.phoneticLength in 2..6 && !hasExactMultiFullSpan &&
-            (isExactMode || !parsed.hasExactSymbolConstraint)
+            isExactMode && !isLegalCompleteSyllableSequence(parsed)
         ) {
             val initialsHits = if (isExactMode) {
                 dictLookup.queryByInitialsReading(parsed.phoneticString, 40)
@@ -1031,7 +1039,7 @@ class ZhuyinEngine(
 
         var result = buildQueryResult(
             allCandidates(), lockedReading, maxResults, fullRawCount,
-            reserveInitials = lockedReading == null && !hasExactMultiFullSpan
+            reserveInitials = lockedReading == null && !hasExactMultiFullSpan && isExactMode
         )
         markStage("finalize")
 
@@ -1193,10 +1201,14 @@ class ZhuyinEngine(
                 // top slot; a strong exact phrase already suppressed
                 // initials above, so complete input keeps its top-1.
                 val topInitial = strongInitials.firstOrNull()
+                // Never promote over a common exact candidate: on 9-grid
+                // ㄊㄚ (30) is also 台北's initials and ㄉㄜ (06) is also
+                // 電腦/必買's initials, and the old single-syllable
+                // shortcut put those phrases above 他/的. Promotion is
+                // only for weak collision readings （但啊-class).
                 val promoteInitial = topInitial != null &&
                     topInitial.score >= INITIALS_PROMOTE_MIN_SCORE &&
                     (fullSpan.isEmpty() ||
-                        fullSpan.first().entry.syllables.size == 1 ||
                         fullSpan.first().entry.baseFreq * 4L < topInitial.score)
                 if (promoteInitial) offer(strongInitials, 1)
                 offer(fullCommon, 3)
@@ -1331,6 +1343,24 @@ class ZhuyinEngine(
         return true
     }
 
+    /** True when exact-symbol input segments fully into legal syllables. */
+    private fun isLegalCompleteSyllableSequence(parsed: ParsedInput): Boolean {
+        val str = parsed.phoneticString
+        if (str.isEmpty() || str.length != parsed.phoneticLength) return false
+        val reachable = BooleanArray(str.length + 1)
+        reachable[0] = true
+        for (i in str.indices) {
+            if (!reachable[i]) continue
+            for (len in 1..3) {
+                val end = i + len
+                if (end <= str.length && str.substring(i, end) in ValidSyllables.ALL) {
+                    reachable[end] = true
+                }
+            }
+        }
+        return reachable[str.length]
+    }
+
     private fun shouldRunAbbreviationDecode(
         parsed: ParsedInput,
         isExactMode: Boolean,
@@ -1339,12 +1369,9 @@ class ZhuyinEngine(
     ): Boolean {
         val n = parsed.phoneticLength
         if (n !in 2..MAX_ABBREVIATION_INPUT_LEN || hasExactMultiFullSpan) return false
-        if (!isExactMode) {
-            // 9-grid keys are ambiguous (full syllable or initial), so
-            // short inputs always get the abbreviation reading; long
-            // inputs only when the full reading produced nothing.
-            return n <= 8 || !hasViterbiFullSpan
-        }
+        // 9-grid: no abbreviation decoding at all (see initials stage).
+        if (!isExactMode) return false
+        if (isLegalCompleteSyllableSequence(parsed)) return false
         if (!hasViterbiFullSpan) return true
         // Exact symbols: abbreviation input is mostly syllable-initial
         // symbols （ㄅㄓㄉ, ㄨㄛˇㄅㄓㄉ); a long full sentence that already
@@ -2148,10 +2175,10 @@ class ZhuyinEngine(
         private const val USER_UNIGRAM_BOOST_CAP = 70_000L
         private const val USER_BIGRAM_BOOST_CAP = 60_000L
         private const val USER_TRIGRAM_BOOST_CAP = 80_000L
-        private const val NEXT_WORD_MAX_SUGGESTIONS = 5
-        private const val NEXT_WORD_PERSONAL_MIN_COUNT = 2
-        private const val NEXT_WORD_EVIDENCE_MIN = 1.2
-        private const val NEXT_WORD_FREQ_MIN = 5_000
+        private const val NEXT_WORD_MAX_SUGGESTIONS = 3
+        private const val NEXT_WORD_PERSONAL_MIN_COUNT = 3
+        private const val NEXT_WORD_EVIDENCE_MIN = 2.5
+        private const val NEXT_WORD_FREQ_MIN = 20_000
         private const val STRONG_EXACT_MULTI_MIN_FREQ = 20_000
         private const val INITIALS_PROMOTE_MIN_SCORE = 150_000L
         private const val COMPLETION_CTX_CAP = 3.0
