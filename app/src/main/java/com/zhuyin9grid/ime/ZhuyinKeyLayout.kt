@@ -198,7 +198,7 @@ enum class ZhuyinLayoutPreset(
 
         fun keyCodeToBranchIndex(code: Char): Int = when (code) {
             in '0'..'9' -> code - '0'
-            code == 'A' || code == 'a' -> 10
+            'A', 'a' -> 10
             else -> -1
         }
 
