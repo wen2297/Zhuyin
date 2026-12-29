@@ -394,6 +394,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ImePreferences.KEY_AUTO_SEGMENT,
                 ImePreferences.KEY_FUZZY_CORRECTION -> {
                     mainHandler.post {
+                        canvasFullZhuyin?.fuzzyCorrectionEnabled = prefs.fuzzyCorrectionEnabled
                         if (inputTokens.isNotEmpty()) {
                             scheduleCandidatesRefresh()
                         }
@@ -936,11 +937,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         val body = keyboardBody ?: rootView ?: return
         val extraBottomPx = (prefs.extraBottomPaddingDp * resources.displayMetrics.density).toInt()
         val bottomPadding = dp(BASE_BOTTOM_PADDING_DP) + systemNavBarBottomInsetPx + extraBottomPx
-        if (body.paddingBottom != bottomPadding) {
+        val isFull41 = currentMode == KeyboardMode.ZHUYIN && prefs.inputKeyboardMode == InputKeyboardMode.FULL_41
+        val sidePadding = dp(if (isFull41) 2 else 6)
+        if (body.paddingBottom != bottomPadding || body.paddingLeft != sidePadding || body.paddingRight != sidePadding) {
             body.setPadding(
-                body.paddingLeft,
+                sidePadding,
                 body.paddingTop,
-                body.paddingRight,
+                sidePadding,
                 bottomPadding
             )
         }
@@ -3164,6 +3167,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         canvas.hapticEnabled = prefs.hapticEnabled
         canvas.swipeInputEnabled = prefs.swipeInputEnabled
         canvas.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
+        canvas.fuzzyCorrectionEnabled = prefs.fuzzyCorrectionEnabled
         canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
         canvas.touchOffsetCalibrator = touchOffsetCalibrator
         canvas.learningAllowedProvider = { learningAllowed }
@@ -3198,6 +3202,13 @@ class Zhuyin9GridImeService : InputMethodService() {
                         }
                     }
                 }
+            }
+
+            override fun onSoftKeyTap(
+                key: KeyboardCanvasView.CanvasKey,
+                softKeystroke: SoftKeystroke
+            ) {
+                onExactSymbolChosen(softKeystroke)
             }
 
             override fun onKeyRepeat(key: KeyboardCanvasView.CanvasKey) {
@@ -3277,7 +3288,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         heightPx: Int
     ): List<KeyboardCanvasView.CanvasKey> {
         if (widthPx <= 0 || heightPx <= 0) return emptyList()
-        val gapX = dpFloat(3)
+        val gapX = dpFloat(2)
         val gapY = dpFloat(4)
         val rowH = ((heightPx - gapY * 4f) / 5f).coerceAtLeast(1f)
         val result = ArrayList<KeyboardCanvasView.CanvasKey>(47)
@@ -3318,7 +3329,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         // Row 5 (Bottom): ?123 | 。， | 中/英 | 注音 (一聲/確認) | ㄦ | ⌫ | ↵
         val bTop = 4 * (rowH + gapY)
         val bBottom = (bTop + rowH).coerceAtMost(heightPx.toFloat())
-        val bottomGap = dpFloat(4)
+        val bottomGap = dpFloat(2)
         val weights = floatArrayOf(1.2f, 0.95f, 1.0f, 2.85f, 0.95f, 1.15f, 1.3f)
         val weightSum = weights.sum()
         val availW = (widthPx - bottomGap * (weights.size - 1)).coerceAtLeast(1f)
@@ -3468,6 +3479,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val isNineGrid = prefs.inputKeyboardMode == InputKeyboardMode.NINE_GRID
         setVisibilityIfChanged(panelZhuyin, if (showZhuyin && isNineGrid) View.VISIBLE else View.GONE)
         setVisibilityIfChanged(panelFullZhuyin, if (showZhuyin && !isNineGrid) View.VISIBLE else View.GONE)
+        applyBottomInsetPadding()
         setVisibilityIfChanged(panelEmoji, if (!showExpanded && currentMode == KeyboardMode.EMOJI) View.VISIBLE else View.GONE)
         setVisibilityIfChanged(panelSymbols, if (!showExpanded && currentMode == KeyboardMode.SYMBOLS) View.VISIBLE else View.GONE)
         setVisibilityIfChanged(panelAbc, if (!showExpanded && currentMode == KeyboardMode.ABC) View.VISIBLE else View.GONE)
@@ -3490,6 +3502,21 @@ class Zhuyin9GridImeService : InputMethodService() {
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
         inputTokens.add(InputToken.ExactSymbol(symbol))
+        lockedReading = null
+        scheduleCandidatesRefresh()
+    }
+
+    private fun onExactSymbolChosen(soft: SoftKeystroke) {
+        if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
+        lastCommitUndo = null
+        lastClearedTokens = emptyList()
+        isCandidatesExpanded = false
+        val alts = if (soft.hasNeighborAlternative && prefs.fuzzyCorrectionEnabled) {
+            soft.alternatives
+        } else {
+            emptyList()
+        }
+        inputTokens.add(InputToken.ExactSymbol(soft.primary, alts))
         lockedReading = null
         scheduleCandidatesRefresh()
     }

@@ -51,6 +51,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
 
     interface Listener {
         fun onKeyTap(key: CanvasKey)
+        fun onSoftKeyTap(key: CanvasKey, softKeystroke: SoftKeystroke) {
+            onKeyTap(key)
+        }
         fun onKeyRepeat(key: CanvasKey) {}
         fun onKeyFlick(key: CanvasKey, direction: ZhuyinLayout.FlickDirection, symbol: Char)
         fun onKeyLongPress(key: CanvasKey)
@@ -65,6 +68,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     var hapticEnabled: Boolean = true
     var swipeInputEnabled: Boolean = true
     var adaptiveHitboxEnabled: Boolean = true
+    var fuzzyCorrectionEnabled: Boolean = true
     var touchOffsetEnabled: Boolean = true
     var touchOffsetCalibrator: TouchOffsetCalibrator? = null
     var learningAllowedProvider: () -> Boolean = { true }
@@ -125,6 +129,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
         val key: CanvasKey,
         val downX: Float,
         val downY: Float,
+        val calibratedDownX: Float,
+        val calibratedDownY: Float,
         var lastX: Float,
         var lastY: Float,
         var isScrubbing: Boolean = false,
@@ -461,10 +467,15 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 } else {
                     null
                 }
+                val keyOffset = offsetsPx[keyId]
+                val calibratedX = x - (keyOffset?.first ?: 0f)
+                val calibratedY = y - (keyOffset?.second ?: 0f)
                 val state = PointerState(
                     key = key,
                     downX = x,
                     downY = y,
+                    calibratedDownX = calibratedX,
+                    calibratedDownY = calibratedY,
                     lastX = x,
                     lastY = y,
                     swipeTracker = swipeTracker
@@ -612,7 +623,18 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             val dyDp = (state.downY - state.key.rect.centerY()) / density
                             touchOffsetCalibrator?.recordSample(canvasModeTag, state.key.id, dxDp, dyDp)
                         }
-                        listener?.onKeyTap(state.key)
+                        if (state.key.id.length == 1 && ZhuyinLayout.isZhuyinSymbol(state.key.id[0])) {
+                            val soft = SpatialSoftKeyResolver.resolve(
+                                keys = keyBounds,
+                                tappedKey = state.key.toBounds(),
+                                calibratedX = state.calibratedDownX,
+                                calibratedY = state.calibratedDownY,
+                                fuzzyCorrectionEnabled = fuzzyCorrectionEnabled
+                            )
+                            listener?.onSoftKeyTap(state.key, soft)
+                        } else {
+                            listener?.onKeyTap(state.key)
+                        }
                     }
                 }
                 invalidateKey(state.key.rect)

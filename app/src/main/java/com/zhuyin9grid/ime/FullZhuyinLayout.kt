@@ -97,3 +97,112 @@ object FullZhuyinLayout {
         return result
     }
 }
+
+/**
+ * A candidate Bopomofo symbol with its spatial log-score penalty (0.0 for primary,
+ * negative for a close border neighbor).
+ */
+data class WeightedSymbol(
+    val symbol: Char,
+    val spatialPenalty: Double
+)
+
+/**
+ * A single 41-key Bopomofo keystroke carrying the primary tapped symbol and at most
+ * one close border neighbor alternative when the tap lands outside the key's 55% core.
+ */
+data class SoftKeystroke(
+    val primary: Char,
+    val alternatives: List<WeightedSymbol> = listOf(WeightedSymbol(primary, 0.0))
+) {
+    init {
+        require(alternatives.isNotEmpty() && alternatives[0].symbol == primary) {
+            "SoftKeystroke alternatives must start with primary symbol $primary"
+        }
+    }
+
+    val hasNeighborAlternative: Boolean
+        get() = alternatives.size > 1
+}
+
+/**
+ * Pure-JVM spatial soft-key resolver for 41-key full Zhuyin mode.
+ *
+ * Rules:
+ * - Dead-center stability: if the calibrated tap (tx, ty) lands inside the inner 55%
+ *   of the tapped key's width and height (|tx - cx| <= 0.275*w && |ty - cy| <= 0.275*h),
+ *   or if [fuzzyCorrectionEnabled] is false, emit ONLY the primary symbol.
+ * - Border tap: find the single closest same-row or adjacent-row Bopomofo symbol key
+ *   (excluding tones and non-Bopomofo action keys) whose center is within
+ *   hypot(w, h) * 0.95 of (tx, ty), and assign penalty = -(1.8 + 3.5 * ratio).
+ */
+object SpatialSoftKeyResolver {
+    private const val CORE_HALF_FRACTION = 0.275f
+    private const val MAX_NEIGHBOR_DIST_FACTOR = 0.95
+    private const val ADJACENT_ROW_Y_FACTOR = 1.35f
+    private const val PENALTY_BASE = 1.8
+    private const val PENALTY_SLOPE = 3.5
+
+    fun resolve(
+        keys: List<KeyBounds>,
+        tappedKey: KeyBounds,
+        calibratedX: Float,
+        calibratedY: Float,
+        fuzzyCorrectionEnabled: Boolean
+    ): SoftKeystroke {
+        val primary = tappedKey.keyId.firstOrNull()
+            ?: return SoftKeystroke('ㄅ')
+        val primaryOnly = SoftKeystroke(primary, listOf(WeightedSymbol(primary, 0.0)))
+        if (!fuzzyCorrectionEnabled || !ZhuyinLayout.isZhuyinSymbol(primary)) {
+            return primaryOnly
+        }
+
+        val w = tappedKey.right - tappedKey.left
+        val h = tappedKey.bottom - tappedKey.top
+        if (w <= 0f || h <= 0f) return primaryOnly
+        val cx = (tappedKey.left + tappedKey.right) * 0.5f
+        val cy = (tappedKey.top + tappedKey.bottom) * 0.5f
+
+        // Dead-center stability rule: inner 55% core emits primary only.
+        if (kotlin.math.abs(calibratedX - cx) <= w * CORE_HALF_FRACTION &&
+            kotlin.math.abs(calibratedY - cy) <= h * CORE_HALF_FRACTION
+        ) {
+            return primaryOnly
+        }
+
+        val maxNeighborDist = kotlin.math.hypot(w.toDouble(), h.toDouble()) * MAX_NEIGHBOR_DIST_FACTOR
+        val maxRowDeltaY = h * ADJACENT_ROW_Y_FACTOR
+
+        var bestSymbol: Char? = null
+        var bestDist = Double.MAX_VALUE
+        for (candidate in keys) {
+            if (candidate.keyId == tappedKey.keyId) continue
+            if (candidate.keyId.length != 1) continue
+            val sym = candidate.keyId[0]
+            if (!ZhuyinLayout.isZhuyinSymbol(sym)) continue
+
+            val ncx = (candidate.left + candidate.right) * 0.5f
+            val ncy = (candidate.top + candidate.bottom) * 0.5f
+            if (kotlin.math.abs(ncy - cy) > maxRowDeltaY) continue
+
+            val dist = kotlin.math.hypot((calibratedX - ncx).toDouble(), (calibratedY - ncy).toDouble())
+            if (dist <= maxNeighborDist && dist < bestDist) {
+                bestDist = dist
+                bestSymbol = sym
+            }
+        }
+
+        if (bestSymbol == null) return primaryOnly
+
+        val distPrimary = kotlin.math.hypot((calibratedX - cx).toDouble(), (calibratedY - cy).toDouble())
+        val ratio = ((bestDist - distPrimary) / maxOf(w.toDouble(), 1.0)).coerceIn(0.0, 1.0)
+        val penalty = -(PENALTY_BASE + PENALTY_SLOPE * ratio)
+        return SoftKeystroke(
+            primary = primary,
+            alternatives = listOf(
+                WeightedSymbol(primary, 0.0),
+                WeightedSymbol(bestSymbol, penalty)
+            )
+        )
+    }
+}

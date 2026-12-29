@@ -63,10 +63,23 @@ sealed class InputToken {
             layout.symbolToKey[symbol] == digit
     }
 
-    data class ExactSymbol(val symbol: Char) : InputToken() {
+    data class ExactSymbol(
+        val symbol: Char,
+        val alternatives: List<WeightedSymbol> = emptyList()
+    ) : InputToken() {
         init {
             require(ZhuyinLayout.isZhuyinSymbol(symbol)) { "Not a valid Zhuyin symbol: $symbol" }
         }
+
+        val hasSoftNeighbor: Boolean
+            get() = alternatives.size > 1
+
+        fun toSoftKeystroke(): SoftKeystroke =
+            if (alternatives.isNotEmpty() && alternatives[0].symbol == symbol) {
+                SoftKeystroke(symbol, alternatives)
+            } else {
+                SoftKeystroke(symbol, listOf(WeightedSymbol(symbol, 0.0)))
+            }
 
         override val displayText: String get() = symbol.toString()
         override fun keyCodeFor(layout: ZhuyinLayoutPreset): Char =
@@ -749,6 +762,7 @@ class ZhuyinEngine(
         val fullRawCount = tokens.size
 
         var bestExactMultiFreq = 0
+        var topExactMultiScore = Long.MIN_VALUE
         var hasViterbiFullSpan = false
 
         // 1. Direct indexed SQLite exact match (base_reading for 41-key, grid_code for 9-grid)
@@ -763,17 +777,19 @@ class ZhuyinEngine(
             // word too; tone anchors alone do not (they only fix the tone).
             if (parsed.crossesManualBreak(0, parsed.phoneticLength)) break
             if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
-                if (entry.syllables.size >= 2 && entry.baseFreq > bestExactMultiFreq) {
-                    bestExactMultiFreq = entry.baseFreq
+                val exactScore = computeUnigramScore(
+                    entry, previousCommittedWord, bonus = 10_000L,
+                    previousPreviousCommittedWord, ctxBigram,
+                    hasUnigrams, hasBigrams, hasTrigrams, scoreCache
+                )
+                if (entry.syllables.size >= 2) {
+                    if (entry.baseFreq > bestExactMultiFreq) bestExactMultiFreq = entry.baseFreq
+                    if (exactScore > topExactMultiScore) topExactMultiScore = exactScore
                 }
                 consider(
                     entry = entry,
                     tier = MatchTier.EXACT,
-                    score = computeUnigramScore(
-                        entry, previousCommittedWord, bonus = 10_000L,
-                        previousPreviousCommittedWord, ctxBigram,
-                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache
-                    ),
+                    score = exactScore,
                     consumedRawCount = fullRawCount
                 )
             }
@@ -789,24 +805,79 @@ class ZhuyinEngine(
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 2. Continuous DAG + Viterbi Beam Search via DictLookup
+        // In 41-key mode with fuzzy correction ON and at least one border soft-key,
+        // run spatial soft-key Viterbi so multi-syllable sentences rescue valid-syllable
+        // typos via LM + spatial penalty, while safeguarding valid single-syllable taps.
+        val useSoftViterbi = isExactMode && enableFuzzyCorrection && parsed.hasSoftNeighbors
         if (parsed.phoneticLength >= 2) {
-            val sentences = decoder.decodeTopK(
-                parsed = parsed,
-                previousCommittedWord = previousCommittedWord,
-                previousPreviousCommittedWord = previousPreviousCommittedWord,
-                exactMode = isExactMode,
-                shouldContinue = shouldContinue
-            )
-            for (decoded in sentences) {
-                if (decoded.segments.size < 2) continue
-                hasViterbiFullSpan = true
-                consider(
-                    entry = decoded.combinedEntry,
-                    tier = MatchTier.VITERBI_SENTENCE,
-                    score = (decoded.score * 1000.0).toLong(),
-                    consumedRawCount = fullRawCount,
-                    segments = decoded.segments
+            if (useSoftViterbi) {
+                val sentences = decoder.decodeTopKSoft(
+                    parsed = parsed,
+                    previousCommittedWord = previousCommittedWord,
+                    previousPreviousCommittedWord = previousPreviousCommittedWord,
+                    shouldContinue = shouldContinue
                 )
+                // Single-syllable safeguard: never let a border neighbor hijack a valid
+                // single-syllable tap; multi-syllable (2+ syllables) rescue competes freely.
+                val hasValidPrimarySingleSyl = parsed.phoneticLength <= 3 &&
+                    bestByWordAndReading.isNotEmpty() &&
+                    bestExactMultiFreq == 0
+                val topMultiSoft = sentences.firstOrNull { it.combinedEntry.syllables.size >= 2 }
+                for (decoded in sentences) {
+                    val sylCount = decoded.combinedEntry.syllables.size
+                    if (sylCount < 2) {
+                        if (hasValidPrimarySingleSyl) continue
+                        // Primary single syllable was invalid; allow soft single-syllable rescue
+                        if (decoded.totalSpatialPenalty < 0.0) {
+                            consider(
+                                entry = decoded.combinedEntry,
+                                tier = MatchTier.VITERBI_SENTENCE,
+                                score = (decoded.score * 1000.0).toLong(),
+                                consumedRawCount = fullRawCount,
+                                segments = decoded.segments
+                            )
+                        }
+                        continue
+                    }
+                    hasViterbiFullSpan = true
+                    // If Stage 1 had a weaker literal multi-syllable exact match (e.g. 電氣)
+                    // and the #1 unified soft-key Viterbi winner (e.g. 天氣) genuinely beat
+                    // all literal 0.0-penalty paths, promote it so it ranks #1.
+                    val promoteOverWeakLiteralExact =
+                        topExactMultiScore != Long.MIN_VALUE &&
+                        decoded === topMultiSoft &&
+                        decoded.totalSpatialPenalty < 0.0
+                    consider(
+                        entry = decoded.combinedEntry,
+                        tier = if (promoteOverWeakLiteralExact) MatchTier.EXACT else MatchTier.VITERBI_SENTENCE,
+                        score = if (promoteOverWeakLiteralExact) {
+                            topExactMultiScore + 1_000L
+                        } else {
+                            (decoded.score * 1000.0).toLong()
+                        },
+                        consumedRawCount = fullRawCount,
+                        segments = decoded.segments
+                    )
+                }
+            } else {
+                val sentences = decoder.decodeTopK(
+                    parsed = parsed,
+                    previousCommittedWord = previousCommittedWord,
+                    previousPreviousCommittedWord = previousPreviousCommittedWord,
+                    exactMode = isExactMode,
+                    shouldContinue = shouldContinue
+                )
+                for (decoded in sentences) {
+                    if (decoded.segments.size < 2) continue
+                    hasViterbiFullSpan = true
+                    consider(
+                        entry = decoded.combinedEntry,
+                        tier = MatchTier.VITERBI_SENTENCE,
+                        score = (decoded.score * 1000.0).toLong(),
+                        consumedRawCount = fullRawCount,
+                        segments = decoded.segments
+                    )
+                }
             }
         }
 
@@ -2026,7 +2097,13 @@ class ZhuyinEngine(
         for (t in tokens) {
             when (t) {
                 is InputToken.Digit -> sb.append('D').append(t.digit)
-                is InputToken.ExactSymbol -> sb.append('E').append(t.symbol)
+                is InputToken.ExactSymbol -> {
+                    sb.append('E').append(t.symbol)
+                    if (enableFuzzyCorrection && t.hasSoftNeighbor) {
+                        val alt = t.alternatives[1]
+                        sb.append('~').append(alt.symbol).append((alt.spatialPenalty * 10).toInt())
+                    }
+                }
                 is InputToken.ToneAnchor -> sb.append('T').append(t.tone.ordinal)
                 InputToken.SyllableBreak -> sb.append('B')
             }
