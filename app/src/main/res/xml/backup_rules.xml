@@ -2,8 +2,9 @@
 <!-- Android Auto Backup (Android 11 and below): securely backs up typing
      habits (user_lexicon.json) and IME preferences to the user's signed-in
      Google Account via Google Play Services without giving the IME INTERNET
-     permission. -->
+     permission. Per-device thumb touch-offset calibration stays local. -->
 <full-backup-content>
     <include domain="file" path="user_lexicon.json" />
     <include domain="sharedpref" path="." />
+    <exclude domain="sharedpref" path="zhuyin9grid_touch_offset.xml" />
 </full-backup-content>

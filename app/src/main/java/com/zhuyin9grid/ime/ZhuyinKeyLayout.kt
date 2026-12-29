@@ -134,10 +134,19 @@ enum class ZhuyinLayoutPreset(
             KeySlotSpec('0', "ㄧㄨㄩㄦ"),
             null
         )
+    ),
+    BIG_20_INTUITIVE(
+        prefValue = "big_20_intuitive",
+        displayName = "20 鍵直覺大鍵盤（粗拇指推薦）",
+        subtitle = "6×4 大鍵帽 · 零撞音率 88.8% · 上滑精準出第二符",
+        gridSlots = Big20ZhuyinLayout.ALL_PHONETIC_SLOTS
     );
 
     val isElevenKeyLayout: Boolean
-        get() = gridSlots.getOrNull(10) != null
+        get() = gridSlots.size == 11 && gridSlots.getOrNull(10) != null
+
+    val isBig20Layout: Boolean
+        get() = this == BIG_20_INTUITIVE
 
     val keyToSymbols: Map<Char, String> = linkedMapOf<Char, String>().apply {
         for (slot in gridSlots) {
@@ -174,6 +183,15 @@ enum class ZhuyinLayoutPreset(
     companion object {
         val DEFAULT: ZhuyinLayoutPreset = HTC_TOUCHPAL_11
 
+        val NINE_GRID_PRESETS: List<ZhuyinLayoutPreset> = listOf(
+            ULTRA_LOW_COLLISION_11,
+            SAMSUNG_10,
+            HTC_TOUCHPAL_11,
+            IMPROVED_11_LIGHT,
+            IMPROVED_11_MEDIUM,
+            TRADITIONAL_10
+        )
+
         fun formatKeyCapLabel(symbols: String, style: KeyCapStyle, forceSingleLine: Boolean = false): String {
             if (forceSingleLine || style == KeyCapStyle.SINGLE_LINE || symbols.length <= 2) {
                 return symbols.toCharArray().joinToString(" ")
@@ -189,10 +207,11 @@ enum class ZhuyinLayoutPreset(
 
         fun keyCodeToBranchIndex(code: Char): Int = when (code) {
             in '0'..'9' -> code - '0'
-            'A', 'a' -> 10
+            in 'A'..'J' -> 10 + (code - 'A')
+            in 'a'..'j' -> 10 + (code - 'a')
             else -> -1
         }
 
-        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 11
+        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 20
     }
 }

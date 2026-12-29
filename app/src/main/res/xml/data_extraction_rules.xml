@@ -2,14 +2,16 @@
 <!-- Android 12+ cloud backup & device-to-device transfer: backs up typing
      habits (user_lexicon.json) and IME preferences via the user's signed-in
      Google Account / Play Services without giving the IME INTERNET
-     permission. Manual JSON export/import remains available. -->
+     permission. Per-device thumb touch-offset calibration stays local. -->
 <data-extraction-rules>
     <cloud-backup>
         <include domain="file" path="user_lexicon.json" />
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="zhuyin9grid_touch_offset.xml" />
     </cloud-backup>
     <device-transfer>
         <include domain="file" path="user_lexicon.json" />
         <include domain="sharedpref" path="." />
+        <exclude domain="sharedpref" path="zhuyin9grid_touch_offset.xml" />
     </device-transfer>
 </data-extraction-rules>

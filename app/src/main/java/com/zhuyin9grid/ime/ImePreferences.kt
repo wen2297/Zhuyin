@@ -43,6 +43,25 @@ enum class SpacebarSwipeMode(val prefValue: String) {
     }
 }
 
+enum class InputKeyboardMode(val prefValue: String, val badgeLabel: String) {
+    NINE_GRID("nine_grid", "9格"),
+    BIG_20("big_20", "20鍵"),
+    FULL_41("full_41", "41鍵");
+
+    fun next(): InputKeyboardMode = when (this) {
+        NINE_GRID -> BIG_20
+        BIG_20 -> FULL_41
+        FULL_41 -> NINE_GRID
+    }
+
+    companion object {
+        val DEFAULT: InputKeyboardMode = NINE_GRID
+
+        fun fromPrefValue(value: String?): InputKeyboardMode =
+            entries.firstOrNull { it.prefValue == value } ?: DEFAULT
+    }
+}
+
 class ImePreferences(context: Context) {
     private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
@@ -70,9 +89,29 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_SHOW_FIVE_TONE_BAR, false)
         set(value) = prefs.edit().putBoolean(KEY_SHOW_FIVE_TONE_BAR, value).apply()
 
+    var inputKeyboardMode: InputKeyboardMode
+        get() {
+            val saved = prefs.getString(KEY_INPUT_KEYBOARD_MODE, null)
+            if (saved != null) return InputKeyboardMode.fromPrefValue(saved)
+            return if (prefs.getBoolean(KEY_USE_FULL_KEYBOARD, false)) {
+                InputKeyboardMode.FULL_41
+            } else {
+                InputKeyboardMode.NINE_GRID
+            }
+        }
+        set(value) {
+            prefs.edit()
+                .putString(KEY_INPUT_KEYBOARD_MODE, value.prefValue)
+                .putBoolean(KEY_USE_FULL_KEYBOARD, value == InputKeyboardMode.FULL_41)
+                .apply()
+            requestGoogleCloudBackup()
+        }
+
     var useFullKeyboard: Boolean
-        get() = prefs.getBoolean(KEY_USE_FULL_KEYBOARD, false)
-        set(value) = prefs.edit().putBoolean(KEY_USE_FULL_KEYBOARD, value).apply()
+        get() = inputKeyboardMode == InputKeyboardMode.FULL_41
+        set(value) {
+            inputKeyboardMode = if (value) InputKeyboardMode.FULL_41 else InputKeyboardMode.NINE_GRID
+        }
 
     var fuzzyCorrectionEnabled: Boolean
         get() = prefs.getBoolean(KEY_FUZZY_CORRECTION, true)
@@ -81,6 +120,10 @@ class ImePreferences(context: Context) {
     var adaptiveHitboxEnabled: Boolean
         get() = prefs.getBoolean(KEY_ADAPTIVE_HITBOX, true)
         set(value) = prefs.edit().putBoolean(KEY_ADAPTIVE_HITBOX, value).apply()
+
+    var touchOffsetCalibrationEnabled: Boolean
+        get() = prefs.getBoolean(KEY_TOUCH_OFFSET_CALIBRATION, true)
+        set(value) = prefs.edit().putBoolean(KEY_TOUCH_OFFSET_CALIBRATION, value).apply()
 
     var autoSegment: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SEGMENT, true)
@@ -198,8 +241,10 @@ class ImePreferences(context: Context) {
         const val KEY_KEY_FONT_SIZE = "keyboard_key_font_size"
         const val KEY_SHOW_FIVE_TONE_BAR = "show_five_tone_bar"
         const val KEY_USE_FULL_KEYBOARD = "use_full_keyboard"
+        const val KEY_INPUT_KEYBOARD_MODE = "input_keyboard_mode"
         const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"
+        const val KEY_TOUCH_OFFSET_CALIBRATION = "touch_offset_calibration_enabled"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_UNDO_COMMIT_BACKSPACE = "undo_commit_on_backspace"
         const val KEY_SHOW_NEXT_WORD_ASSOCIATIONS = "show_next_word_associations"

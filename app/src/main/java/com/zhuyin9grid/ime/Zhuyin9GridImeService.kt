@@ -89,6 +89,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private lateinit var prefs: ImePreferences
     private lateinit var dictStore: SqliteDictStore
     private lateinit var userDictStore: UserDictionaryStore
+    private lateinit var touchOffsetCalibrator: TouchOffsetCalibrator
     private lateinit var engine: ZhuyinEngine
     private val translateHelper = OfflineTranslateHelper()
 
@@ -190,7 +191,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var dividerToolbarGroup: View? = null
     private var lastLangToggleActive: Boolean? = null
     private var lastLangToggleTint: Int = 0
-    private var btnKeyboardToggle: ImageView? = null
+    private var btnKeyboardToggle: TextView? = null
     private var btnOpenSettings: ImageView? = null
     private var btnHideKeyboard: ImageView? = null
     private var btnAssocEmoji: ImageView? = null
@@ -386,6 +387,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                     }
                 }
 
+                ImePreferences.KEY_TOUCH_OFFSET_CALIBRATION -> {
+                    mainHandler.post {
+                        canvasFullZhuyin?.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
+                    }
+                }
+
                 ImePreferences.KEY_SPACEBAR_SWIPE_MODE -> {
                     mainHandler.post {
                         canvasFullZhuyin?.spacebarSwipeMode = prefs.spacebarSwipeMode
@@ -405,6 +412,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     }
                 }
 
+                ImePreferences.KEY_INPUT_KEYBOARD_MODE,
                 ImePreferences.KEY_USE_FULL_KEYBOARD -> {
                     mainHandler.post {
                         applyFullKeyboardToggleLive()
@@ -449,6 +457,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         prefs.registerOnPreferenceChangeListener(preferenceChangeListener)
         dictStore = ZhuyinEngineHolder.getDictStore(this)
         userDictStore = ZhuyinEngineHolder.getUserStore(this)
+        touchOffsetCalibrator = ZhuyinEngineHolder.getTouchOffsetCalibrator(this)
         engine = ZhuyinEngineHolder.getEngine(this)
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         // Do not open the DB yet: onCreateInputView's first frame goes
@@ -483,7 +492,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         if (dictionaryLoadStarted) return
         dictionaryLoadStarted = true
         mainHandler.removeCallbacks(dictionaryLoadFallback)
-        val initialLayout = activeLayoutPreset
+        val initialLayout = effectiveDecoderLayout()
         val startedNs = System.nanoTime()
         serviceScope.launch {
             val ready = withBackgroundPriorityIo {
@@ -591,8 +600,15 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
     }
 
+    private fun effectiveDecoderLayout(): ZhuyinLayoutPreset =
+        if (prefs.inputKeyboardMode == InputKeyboardMode.BIG_20) {
+            ZhuyinLayoutPreset.BIG_20_INTUITIVE
+        } else {
+            activeLayoutPreset
+        }
+
     private fun applyLayoutPresetLive(newPreset: ZhuyinLayoutPreset) {
-        if (newPreset == activeLayoutPreset && engine.currentLayout == newPreset) {
+        if (newPreset == activeLayoutPreset && engine.currentLayout == effectiveDecoderLayout()) {
             // onWindowShown and onStartInputView both call this per show;
             // rebinding identical slots re-attaches touch listeners and
             // re-sets text for nothing.
@@ -649,7 +665,7 @@ class Zhuyin9GridImeService : InputMethodService() {
      */
     private fun ensureVisiblePanelBuilt(ctx: Context = themedContext ?: this) {
         when (currentMode) {
-            KeyboardMode.ZHUYIN -> if (prefs.useFullKeyboard) ensureFullZhuyinPanelBuilt(ctx)
+            KeyboardMode.ZHUYIN -> if (prefs.inputKeyboardMode != InputKeyboardMode.NINE_GRID) ensureFullZhuyinPanelBuilt(ctx)
             KeyboardMode.SYMBOLS -> ensureSymbolsPanelBuilt(ctx)
             KeyboardMode.ABC -> ensureAbcPanelBuilt(ctx)
             KeyboardMode.EMOJI -> Unit
@@ -799,6 +815,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             lexiconDirtyForBackup = false
             serviceScope.launch(learningDispatcher) {
                 userDictStore.flushPendingSave()
+                if (::touchOffsetCalibrator.isInitialized) touchOffsetCalibrator.flushPendingSave()
                 prefs.requestGoogleCloudBackup()
             }
         }
@@ -1069,6 +1086,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         associationJob?.cancel()
         voiceController?.destroy()
         voiceController = null
+        if (::touchOffsetCalibrator.isInitialized) {
+            touchOffsetCalibrator.flushPendingSave()
+        }
         if (::userDictStore.isInitialized) {
             userDictStore.flushPendingSave()
             if (lexiconDirtyForBackup && ::prefs.isInitialized) {
@@ -1579,8 +1599,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         btnKeyboardToggle?.let { btn ->
             attachCrispDownHaptic(btn)
             btn.setOnClickListener {
-                val nextFull = !prefs.useFullKeyboard
-                prefs.useFullKeyboard = nextFull
+                val nextMode = prefs.inputKeyboardMode.next()
+                prefs.inputKeyboardMode = nextMode
                 applyFullKeyboardToggleLive()
             }
         }
@@ -1711,7 +1731,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun applyFiveToneBarVisibility() {
-        val show = currentMode == KeyboardMode.ZHUYIN && !prefs.useFullKeyboard && prefs.showFiveToneBar
+        val show = currentMode == KeyboardMode.ZHUYIN && prefs.inputKeyboardMode == InputKeyboardMode.NINE_GRID && prefs.showFiveToneBar
         setVisibilityIfChanged(rowFiveTones, if (show) View.VISIBLE else View.GONE)
     }
 
@@ -2988,17 +3008,17 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun updateKeyboardToggleVisual(
         palette: KeyboardThemePalette = currentPalette(),
-        corner: Float = dpFloat(18)
+        corner: Float = dpFloat(14)
     ) {
-        val isFull = prefs.useFullKeyboard
-        val state = "$isFull|${palette.toolbarActiveTint}|${palette.toolbarIconTint}"
+        val kbMode = prefs.inputKeyboardMode
+        val isAltMode = kbMode != InputKeyboardMode.NINE_GRID
+        val state = "${kbMode.prefValue}|${palette.toolbarActiveTint}|${palette.toolbarIconTint}"
         if (state == lastKeyboardToggleState) return
         lastKeyboardToggleState = state
         btnKeyboardToggle?.apply {
-            background = palette.buildToolbarButtonDrawable(isFull, corner)
-            imageTintList = ColorStateList.valueOf(
-                if (isFull) palette.toolbarActiveTint else palette.toolbarIconTint
-            )
+            text = kbMode.badgeLabel
+            background = palette.buildToolbarButtonDrawable(isAltMode, corner)
+            setTextColor(if (isAltMode) palette.toolbarActiveTint else palette.toolbarIconTint)
         }
     }
 
@@ -3006,6 +3026,17 @@ class Zhuyin9GridImeService : InputMethodService() {
         resetAllKeyInteractions()
         commitComposingTopIfNeeded()
         isCandidatesExpanded = false
+        val targetLayout = effectiveDecoderLayout()
+        if (engine.currentLayout != targetLayout) {
+            rebuildEngineIndexAsync(targetLayout)
+        }
+        canvasFullZhuyin?.let { canvas ->
+            val mode = prefs.inputKeyboardMode
+            canvas.isBig20Mode = (mode == InputKeyboardMode.BIG_20)
+            canvas.canvasModeTag = mode.badgeLabel
+            canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
+            canvas.rebuildLayout()
+        }
         updateKeyboardToggleVisual()
         applyFiveToneBarVisibility()
         applyKeyboardHeight()
@@ -3023,8 +3054,14 @@ class Zhuyin9GridImeService : InputMethodService() {
         val canvas = canvasFullZhuyin ?: return
         fullZhuyinRows.clear()
         canvas.setThemePalette(currentPalette())
+        val initKbMode = prefs.inputKeyboardMode
         canvas.hapticEnabled = prefs.hapticEnabled
         canvas.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
+        canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
+        canvas.touchOffsetCalibrator = touchOffsetCalibrator
+        canvas.learningAllowedProvider = { learningAllowed }
+        canvas.isBig20Mode = (initKbMode == InputKeyboardMode.BIG_20)
+        canvas.canvasModeTag = initKbMode.badgeLabel
         canvas.spacebarSwipeMode = prefs.spacebarSwipeMode
         canvas.spacebarSwitchTargetLabel = getString(R.string.key_switch_to_en)
         canvas.predictedNextKeyIds = predictedNextKeyIds.toSet()
@@ -3049,10 +3086,14 @@ class Zhuyin9GridImeService : InputMethodService() {
                     else -> {
                         val ch = key.id.firstOrNull() ?: return
                         val tone = FullZhuyinLayout.TONE_CHAR_TO_ENUM[ch]
-                        if (tone != null) {
-                            onToneKeyTapped(tone)
-                        } else if (ZhuyinLayout.isZhuyinSymbol(ch)) {
-                            onExactSymbolChosen(ch)
+                        when {
+                            tone != null -> onToneKeyTapped(tone)
+                            prefs.inputKeyboardMode == InputKeyboardMode.BIG_20 -> {
+                                if (ZhuyinLayoutPreset.isValidKeyCode(ch)) {
+                                    onKeyCodeTapped(ch)
+                                }
+                            }
+                            ZhuyinLayout.isZhuyinSymbol(ch) -> onExactSymbolChosen(ch)
                         }
                     }
                 }
@@ -3101,11 +3142,108 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
 
         canvas.setLayoutProvider { widthPx, heightPx ->
-            computeFullZhuyinCanvasKeys(widthPx, heightPx)
+            if (prefs.inputKeyboardMode == InputKeyboardMode.BIG_20) {
+                computeBig20ZhuyinCanvasKeys(widthPx, heightPx)
+            } else {
+                computeFullZhuyinCanvasKeys(widthPx, heightPx)
+            }
         }
         canvas.rebuildLayout()
         fullZhuyinRows.add(canvas)
         updateEnterKeyIcons()
+    }
+
+    private fun computeBig20ZhuyinCanvasKeys(
+        widthPx: Int,
+        heightPx: Int
+    ): List<KeyboardCanvasView.CanvasKey> {
+        if (widthPx <= 0 || heightPx <= 0) return emptyList()
+        val gapX = dpFloat(4)
+        val gapY = dpFloat(5)
+        val rowH = ((heightPx - gapY * 4f) / 5f).coerceAtLeast(1f)
+        val result = ArrayList<KeyboardCanvasView.CanvasKey>(30)
+
+        for (r in Big20ZhuyinLayout.ROWS.indices) {
+            val rowCells = Big20ZhuyinLayout.ROWS[r]
+            val top = r * (rowH + gapY)
+            val bottom = top + rowH
+            val totalGap = gapX * (rowCells.size - 1)
+            val keyW = (widthPx - totalGap) / rowCells.size.toFloat()
+            for (c in rowCells.indices) {
+                val cell = rowCells[c]
+                val left = c * (keyW + gapX)
+                result.add(
+                    KeyboardCanvasView.CanvasKey(
+                        id = cell.keyCode.toString(),
+                        label = cell.primarySymbol.toString(),
+                        subLabel = cell.secondarySymbol?.toString(),
+                        rect = android.graphics.RectF(left, top, left + keyW, bottom),
+                        role = if (cell.isToneKey) {
+                            KeyboardCanvasView.KeyRole.FUNCTION
+                        } else {
+                            KeyboardCanvasView.KeyRole.PRIMARY
+                        },
+                        textSizeSp = if (cell.isToneKey) 17.5f else 18.5f,
+                        flickSymbols = if (cell.symbols.length >= 2) cell.symbols else null,
+                        isCalibratable = !cell.isToneKey
+                    )
+                )
+            }
+        }
+
+        // Row 5 (Bottom): ?123 | 。， | 中/英 | 一聲 / 空白 | ⌫ | ↵
+        val bTop = 4 * (rowH + gapY)
+        val bBottom = (bTop + rowH).coerceAtMost(heightPx.toFloat())
+        val bottomGap = dpFloat(4)
+        val weights = floatArrayOf(1.1f, 0.95f, 1.0f, 2.55f, 1.15f, 1.25f)
+        val weightSum = weights.sum()
+        val availW = (widthPx - bottomGap * (weights.size - 1)).coerceAtLeast(1f)
+        val enterIcon = currentEnterIconRes()
+        val composing = inputTokens.isNotEmpty()
+        val trailingTone = trailingToneAnchor()
+        val spaceLabel = when {
+            !composing -> getString(R.string.key_space)
+            trailingTone == ZhuyinTone.FIRST -> getString(R.string.key_confirm_top)
+            else -> getString(R.string.key_first_tone)
+        }
+        val spaceRole = if (composing && trailingTone == ZhuyinTone.FIRST) {
+            KeyboardCanvasView.KeyRole.SELECTED
+        } else {
+            KeyboardCanvasView.KeyRole.PRIMARY
+        }
+
+        val bottomSpecs = listOf(
+            Triple(CANVAS_ID_123, getString(R.string.key_mode_num_q), KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_PUNCT, "。，", KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_LANG, getString(R.string.key_mode_zh_en), KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_SPACE, spaceLabel, spaceRole),
+            Triple(CANVAS_ID_BACK, "", KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(CANVAS_ID_ENTER, "", KeyboardCanvasView.KeyRole.ACCENT)
+        )
+        var cursorX = 0f
+        for (i in bottomSpecs.indices) {
+            val (id, label, role) = bottomSpecs[i]
+            val w = availW * (weights[i] / weightSum)
+            result.add(
+                KeyboardCanvasView.CanvasKey(
+                    id = id,
+                    label = label,
+                    rect = android.graphics.RectF(cursorX, bTop, cursorX + w, bBottom),
+                    role = role,
+                    textSizeSp = if (id == CANVAS_ID_LANG) 13f else 13.5f,
+                    isSpacebar = (id == CANVAS_ID_SPACE),
+                    flickSymbols = if (id == CANVAS_ID_PUNCT) "？。！、" else null,
+                    iconRes = when (id) {
+                        CANVAS_ID_BACK -> R.drawable.ic_backspace
+                        CANVAS_ID_ENTER -> enterIcon
+                        else -> 0
+                    },
+                    isRepeatable = (id == CANVAS_ID_BACK)
+                )
+            )
+            cursorX += w + bottomGap
+        }
+        return result
     }
 
     private fun computeFullZhuyinCanvasKeys(
@@ -3144,7 +3282,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                         } else {
                             KeyboardCanvasView.KeyRole.PRIMARY
                         },
-                        textSizeSp = 15.5f
+                        textSizeSp = 15.5f,
+                        isCalibratable = !isTone
                     )
                 )
             }
@@ -3299,8 +3438,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         val showExpanded = isCandidatesExpanded && inputTokens.isNotEmpty() && currentMode == KeyboardMode.ZHUYIN
         val showZhuyin = !showExpanded && currentMode == KeyboardMode.ZHUYIN
         setVisibilityIfChanged(panelExpandedCandidates, if (showExpanded) View.VISIBLE else View.GONE)
-        setVisibilityIfChanged(panelZhuyin, if (showZhuyin && !prefs.useFullKeyboard) View.VISIBLE else View.GONE)
-        setVisibilityIfChanged(panelFullZhuyin, if (showZhuyin && prefs.useFullKeyboard) View.VISIBLE else View.GONE)
+        val isNineGrid = prefs.inputKeyboardMode == InputKeyboardMode.NINE_GRID
+        setVisibilityIfChanged(panelZhuyin, if (showZhuyin && isNineGrid) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(panelFullZhuyin, if (showZhuyin && !isNineGrid) View.VISIBLE else View.GONE)
         setVisibilityIfChanged(panelEmoji, if (!showExpanded && currentMode == KeyboardMode.EMOJI) View.VISIBLE else View.GONE)
         setVisibilityIfChanged(panelSymbols, if (!showExpanded && currentMode == KeyboardMode.SYMBOLS) View.VISIBLE else View.GONE)
         setVisibilityIfChanged(panelAbc, if (!showExpanded && currentMode == KeyboardMode.ABC) View.VISIBLE else View.GONE)
@@ -4091,11 +4231,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         val keySeq = buildString(tokens.size) {
             for (t in tokens) {
                 if (t is InputToken.Digit || t is InputToken.ExactSymbol) {
-                    append(t.keyCodeFor(activeLayoutPreset))
+                    append(t.keyCodeFor(effectiveDecoderLayout()))
                 }
             }
         }
-        val matches = userDictStore.findMatchingCustomPhrases(keySeq, activeLayoutPreset)
+        val matches = userDictStore.findMatchingCustomPhrases(keySeq, effectiveDecoderLayout())
         if (matches.isEmpty()) return base
 
         val existingWords = base.candidates.mapTo(HashSet(base.candidates.size)) { it.entry.word }
@@ -4341,7 +4481,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun buildRawTokenDisplay(): String {
-        return ZhuyinEngine.formatSafeZhuyinPreview(inputTokens, activeLayoutPreset)
+        return ZhuyinEngine.formatSafeZhuyinPreview(inputTokens, effectiveDecoderLayout())
     }
 
     private fun trailingToneAnchor(): ZhuyinTone {

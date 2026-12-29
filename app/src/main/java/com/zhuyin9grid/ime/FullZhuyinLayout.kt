@@ -57,6 +57,9 @@ object FullZhuyinLayout {
      * for any [ZhuyinLayoutPreset].
      */
     fun adjacentKeysFor9Grid(preset: ZhuyinLayoutPreset): Map<Char, List<Char>> {
+        if (preset.isBig20Layout) {
+            return Big20ZhuyinLayout.ADJACENT_KEYS
+        }
         // Map each grid slot index (0..10) to its (row, col) coordinate on the 3x4 keypad
         val slotCoords = mapOf(
             0 to (0 to 0), 1 to (0 to 1), 2 to (0 to 2),

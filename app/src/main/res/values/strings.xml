@@ -39,6 +39,15 @@
     <string name="pref_fuzzy_correction_summary">無精準候選時自動嘗試替換 1～2 個物理相鄰鍵，降低粗手指誤按機率</string>
     <string name="pref_adaptive_hitbox_title">動態智慧熱區</string>
     <string name="pref_adaptive_hitbox_summary">依預測的下一鍵動態微調隱形感應邊界（±4dp），視覺鍵帽不變形且更少誤觸</string>
+    <string name="pref_touch_offset_title">個人拇指落點偏移校正</string>
+    <string name="pref_touch_offset_summary">依你的拇指點擊習慣自動微調每顆鍵判定中心（±7dp 內、純本機不上雲、密碼欄停用）</string>
+    <string name="btn_reset_touch_offset">重置落點校正</string>
+    <string name="touch_offset_reset_done">已重置所有鍵盤模式的拇指落點偏移紀錄</string>
+    <string name="pref_input_mode_title">輸入模式</string>
+    <string name="pref_input_mode_summary">與鍵盤工具列一鍵循環切換同步（九宮格 → 20 鍵大鍵盤 → 41 鍵全鍵盤）</string>
+    <string name="input_mode_9grid">九宮格</string>
+    <string name="input_mode_big20">20 鍵大鍵</string>
+    <string name="input_mode_41full">41 鍵全鍵</string>
     <string name="pref_full_keyboard_title">使用標準 41 鍵全鍵盤注音</string>
     <string name="pref_full_keyboard_summary">與鍵盤工具列一鍵切換同步，採用 Gboard 同款大千排列與同一套 16 萬詞庫</string>
 

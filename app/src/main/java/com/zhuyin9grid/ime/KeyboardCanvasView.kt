@@ -42,7 +42,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
         val isSpacebar: Boolean = false,
         val flickSymbols: String? = null,
         val iconRes: Int = 0,
-        val isRepeatable: Boolean = false
+        val isRepeatable: Boolean = false,
+        val subLabel: String? = null,
+        val isCalibratable: Boolean = false
     ) {
         fun toBounds(): KeyBounds = KeyBounds(id, rect.left, rect.top, rect.right, rect.bottom)
     }
@@ -60,6 +62,11 @@ class KeyboardCanvasView @JvmOverloads constructor(
     var listener: Listener? = null
     var hapticEnabled: Boolean = true
     var adaptiveHitboxEnabled: Boolean = true
+    var touchOffsetEnabled: Boolean = true
+    var touchOffsetCalibrator: TouchOffsetCalibrator? = null
+    var learningAllowedProvider: () -> Boolean = { true }
+    var canvasModeTag: String = InputKeyboardMode.FULL_41.badgeLabel
+    var isBig20Mode: Boolean = false
     var spacebarSwipeMode: SpacebarSwipeMode = SpacebarSwipeMode.DEFAULT
     var spacebarSwitchTargetLabel: String = "⇄ 切換英文"
     var predictedNextKeyIds: Set<String> = emptySet()
@@ -81,6 +88,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val flickThresholdPx = 26f * density
+    private val big20UpFlickThresholdPx = 18f * density
     private val scrubStepPx = 12f * density
     private val langSwitchThresholdPx = 28f * density
     private val adaptiveMarginPx = 4f * density
@@ -95,6 +103,10 @@ class KeyboardCanvasView @JvmOverloads constructor(
     }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
+        typeface = Typeface.DEFAULT
+    }
+    private val subTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.RIGHT
         typeface = Typeface.DEFAULT
     }
     private val previewBgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -319,8 +331,19 @@ class KeyboardCanvasView @JvmOverloads constructor(
         textPaint.color = textColor
         textPaint.textSize = spToPx(if (labelOverride != null) 12.5f else key.textSizeSp)
         val fm = textPaint.fontMetrics
-        val baseline = r.centerY() + topOffset - (fm.ascent + fm.descent) * 0.5f
-        canvas.drawText(textToDraw, r.centerX(), baseline, textPaint)
+        val hasSub = labelOverride == null && !key.subLabel.isNullOrEmpty()
+        val mainX = if (hasSub) r.centerX() - 4f * density else r.centerX()
+        val mainY = if (hasSub) r.centerY() + 2f * density + topOffset else r.centerY() + topOffset
+        val baseline = mainY - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(textToDraw, mainX, baseline, textPaint)
+        if (hasSub) {
+            subTextPaint.color = palette.keyPrimarySubText
+            subTextPaint.textSize = spToPx((key.textSizeSp * 0.66f).coerceIn(11f, 14f))
+            val sfm = subTextPaint.fontMetrics
+            val subX = r.right - 7f * density
+            val subY = r.top + 5f * density + topOffset - sfm.ascent
+            canvas.drawText(key.subLabel!!, subX, subY, subTextPaint)
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -349,8 +372,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
             )
             val dir = state.flickDirection
             val syms = state.key.flickSymbols
-            if (dir != null && syms != null && dir.symbolIndex in syms.indices) {
-                val previewSym = syms[dir.symbolIndex].toString()
+            val symIdx = if (isBig20Mode && dir == ZhuyinLayout.FlickDirection.UP) 1 else dir?.symbolIndex ?: -1
+            if (dir != null && syms != null && symIdx in syms.indices) {
+                val previewSym = syms[symIdx].toString()
                 val bubbleW = 40f * density
                 val bubbleH = 38f * density
                 val cx = state.key.rect.centerX()
@@ -388,13 +412,19 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 val pointerId = event.getPointerId(actionIndex)
                 val x = event.getX(actionIndex)
                 val y = event.getY(actionIndex)
+                val offsetsPx = if (touchOffsetEnabled) {
+                    touchOffsetCalibrator?.getAllOffsetsPxForMode(canvasModeTag, density) ?: emptyMap()
+                } else {
+                    emptyMap()
+                }
                 val keyId = AdaptiveHitbox.findKeyIdAt(
                     keys = keyBounds,
                     x = x,
                     y = y,
                     predictedNextKeyIds = predictedNextKeyIds,
                     biasMarginPx = adaptiveMarginPx,
-                    enabled = adaptiveHitboxEnabled
+                    enabled = adaptiveHitboxEnabled,
+                    keyOffsetsPx = offsetsPx
                 ) ?: return true
                 val key = keyById[keyId] ?: return true
 
@@ -492,15 +522,24 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             }
                         }
                     } else if (!state.key.flickSymbols.isNullOrEmpty() && !state.longPressFired) {
-                        val distSq = dxTotal * dxTotal + dyTotal * dyTotal
-                        val newDir = if (distSq >= flickThresholdPx * flickThresholdPx) {
-                            if (kotlin.math.abs(dxTotal) >= kotlin.math.abs(dyTotal)) {
-                                if (dxTotal < 0) ZhuyinLayout.FlickDirection.LEFT else ZhuyinLayout.FlickDirection.RIGHT
+                        val newDir = if (isBig20Mode) {
+                            // Pure upward flick (> 18dp) emits the key's secondary symbol
+                            if (dyTotal <= -big20UpFlickThresholdPx && kotlin.math.abs(dyTotal) >= kotlin.math.abs(dxTotal) * 0.85f) {
+                                ZhuyinLayout.FlickDirection.UP
                             } else {
-                                if (dyTotal < 0) ZhuyinLayout.FlickDirection.UP else ZhuyinLayout.FlickDirection.DOWN
+                                null
                             }
                         } else {
-                            null
+                            val distSq = dxTotal * dxTotal + dyTotal * dyTotal
+                            if (distSq >= flickThresholdPx * flickThresholdPx) {
+                                if (kotlin.math.abs(dxTotal) >= kotlin.math.abs(dyTotal)) {
+                                    if (dxTotal < 0) ZhuyinLayout.FlickDirection.LEFT else ZhuyinLayout.FlickDirection.RIGHT
+                                } else {
+                                    if (dyTotal < 0) ZhuyinLayout.FlickDirection.UP else ZhuyinLayout.FlickDirection.DOWN
+                                }
+                            } else {
+                                null
+                            }
                         }
                         if (newDir != state.flickDirection) {
                             state.flickDirection = newDir
@@ -531,9 +570,15 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 } else if (!state.longPressFired && !state.repeatStarted) {
                     val dir = state.flickDirection
                     val syms = state.key.flickSymbols
-                    if (dir != null && syms != null && dir.symbolIndex in syms.indices) {
-                        listener?.onKeyFlick(state.key, dir, syms[dir.symbolIndex])
+                    val symIdx = if (isBig20Mode && dir == ZhuyinLayout.FlickDirection.UP) 1 else dir?.symbolIndex ?: -1
+                    if (dir != null && syms != null && symIdx in syms.indices) {
+                        listener?.onKeyFlick(state.key, dir, syms[symIdx])
                     } else {
+                        if (touchOffsetEnabled && state.key.isCalibratable && learningAllowedProvider()) {
+                            val dxDp = (state.downX - state.key.rect.centerX()) / density
+                            val dyDp = (state.downY - state.key.rect.centerY()) / density
+                            touchOffsetCalibrator?.recordSample(canvasModeTag, state.key.id, dxDp, dyDp)
+                        }
                         listener?.onKeyTap(state.key)
                     }
                 }

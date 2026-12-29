@@ -46,16 +46,35 @@ object AdaptiveHitbox {
         y: Float,
         predictedNextKeyIds: Set<String>,
         biasMarginPx: Float,
-        enabled: Boolean = true
+        enabled: Boolean = true,
+        keyOffsetsPx: Map<String, Pair<Float, Float>> = emptyMap()
     ): String? {
         if (keys.isEmpty()) return null
-        val direct = keys.firstOrNull { it.contains(x, y) }
+        val effectiveKeys = if (keyOffsetsPx.isEmpty()) {
+            keys
+        } else {
+            keys.map { k ->
+                val off = keyOffsetsPx[k.keyId]
+                if (off == null || (off.first == 0f && off.second == 0f)) {
+                    k
+                } else {
+                    KeyBounds(
+                        k.keyId,
+                        k.left + off.first,
+                        k.top + off.second,
+                        k.right + off.first,
+                        k.bottom + off.second
+                    )
+                }
+            }
+        }
+        val direct = effectiveKeys.firstOrNull { it.contains(x, y) }
 
         if (enabled && predictedNextKeyIds.isNotEmpty() && biasMarginPx > 0f) {
             if (direct == null || direct.keyId !in predictedNextKeyIds) {
                 var bestPredictedId: String? = null
                 var bestDist = biasMarginPx + 0.001f
-                for (key in keys) {
+                for (key in effectiveKeys) {
                     if (key.keyId !in predictedNextKeyIds) continue
                     val dist = key.distanceToEdge(x, y)
                     if (dist <= bestDist) {
@@ -74,7 +93,7 @@ object AdaptiveHitbox {
         // Gap fallback: pick nearest key if within margin
         var nearestId: String? = null
         var nearestDist = Float.MAX_VALUE
-        for (key in keys) {
+        for (key in effectiveKeys) {
             val dist = key.distanceToEdge(x, y)
             if (dist < nearestDist) {
                 nearestDist = dist

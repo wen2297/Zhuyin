@@ -50,7 +50,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var etLexiconSearch: EditText
     private lateinit var containerLexiconList: LinearLayout
     private lateinit var btnLoadMoreLexicon: MaterialButton
-    private var switchFullKeyboard: MaterialSwitch? = null
+    private var toggleInputMode: MaterialButtonToggleGroup? = null
 
     private var isLexiconExpanded: Boolean = false
     private var lexiconSearchQuery: String = ""
@@ -295,11 +295,32 @@ class MainActivity : AppCompatActivity() {
             prefs.adaptiveHitboxEnabled = isChecked
         }
 
-        val fullKbSwitch = findViewById<MaterialSwitch>(R.id.switch_full_keyboard)
-        switchFullKeyboard = fullKbSwitch
-        fullKbSwitch.isChecked = prefs.useFullKeyboard
-        fullKbSwitch.setOnCheckedChangeListener { _, isChecked ->
-            prefs.useFullKeyboard = isChecked
+        val switchTouchOffset = findViewById<MaterialSwitch>(R.id.switch_touch_offset_calibration)
+        switchTouchOffset.isChecked = prefs.touchOffsetCalibrationEnabled
+        switchTouchOffset.setOnCheckedChangeListener { _, isChecked ->
+            prefs.touchOffsetCalibrationEnabled = isChecked
+        }
+
+        findViewById<MaterialButton>(R.id.btn_reset_touch_offset).setOnClickListener {
+            ZhuyinEngineHolder.getTouchOffsetCalibrator(this).reset()
+            Toast.makeText(this, getString(R.string.touch_offset_reset_done), Toast.LENGTH_SHORT).show()
+        }
+
+        val modeToggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_input_keyboard_mode)
+        toggleInputMode = modeToggle
+        val initialModeId = when (prefs.inputKeyboardMode) {
+            InputKeyboardMode.NINE_GRID -> R.id.btn_mode_9grid
+            InputKeyboardMode.BIG_20 -> R.id.btn_mode_big20
+            InputKeyboardMode.FULL_41 -> R.id.btn_mode_41full
+        }
+        modeToggle.check(initialModeId)
+        modeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
+            if (!isChecked) return@addOnButtonCheckedListener
+            prefs.inputKeyboardMode = when (checkedId) {
+                R.id.btn_mode_big20 -> InputKeyboardMode.BIG_20
+                R.id.btn_mode_41full -> InputKeyboardMode.FULL_41
+                else -> InputKeyboardMode.NINE_GRID
+            }
         }
     }
 
@@ -568,7 +589,13 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         updateImeStatus()
         updateDictStatus()
-        switchFullKeyboard?.isChecked = prefs.useFullKeyboard
+        toggleInputMode?.check(
+            when (prefs.inputKeyboardMode) {
+                InputKeyboardMode.NINE_GRID -> R.id.btn_mode_9grid
+                InputKeyboardMode.BIG_20 -> R.id.btn_mode_big20
+                InputKeyboardMode.FULL_41 -> R.id.btn_mode_41full
+            }
+        )
         refreshLexiconUi()
     }
 

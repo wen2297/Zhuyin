@@ -20,6 +20,19 @@ object ZhuyinEngineHolder {
     @Volatile
     private var engineInstance: ZhuyinEngine? = null
 
+    @Volatile
+    private var touchOffsetCalibratorInstance: TouchOffsetCalibrator? = null
+
+    fun getTouchOffsetCalibrator(context: Context): TouchOffsetCalibrator {
+        touchOffsetCalibratorInstance?.let { return it }
+        synchronized(lock) {
+            touchOffsetCalibratorInstance?.let { return it }
+            return TouchOffsetCalibrator(context.applicationContext).also {
+                touchOffsetCalibratorInstance = it
+            }
+        }
+    }
+
     fun getDictStore(context: Context): SqliteDictStore {
         dictStoreInstance?.let { return it }
         synchronized(lock) {
