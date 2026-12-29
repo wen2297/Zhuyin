@@ -1069,4 +1069,115 @@ class ZhuyinEngineTest {
             )
         }
     }
+
+    @Test
+    fun multiSyllableCandidatesIncludeFirstSyllableSingleChars() {
+        // ㄩˋㄆㄢˋ must offer full-length 欲判 AND single chars 預/遇/玉/育/欲;
+        // selecting 預 leaves ㄆㄢˋ composing.
+        val hits = listOf(
+            DictHit("欲判", "ㄩˋㄆㄢˋ", 50_000),
+            DictHit("預", "ㄩˋ", 120_000),
+            DictHit("遇", "ㄩˋ", 110_000),
+            DictHit("玉", "ㄩˋ", 100_000),
+            DictHit("育", "ㄩˋ", 90_000),
+            DictHit("欲", "ㄩˋ", 80_000),
+            DictHit("判", "ㄆㄢˋ", 100_000),
+            // Prefix completions that used to fill the whole bar:
+            DictHit("欲判刑", "ㄩˋㄆㄢˋㄒㄧㄥˊ", 200_000),
+            DictHit("預判結果", "ㄩˋㄆㄢˋㄐㄧㄝˊㄍㄨㄛˇ", 190_000)
+        ) + (1..25).map { DictHit("預判詞$it", "ㄩˋㄆㄢˋㄘˊ", 180_000 - it) }
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+            dictLookup = FakeDictLookup(hits)
+        )
+        val tokens = listOf(
+            InputToken.ExactSymbol('ㄩ'), InputToken.ToneAnchor(ZhuyinTone.FOURTH),
+            InputToken.ExactSymbol('ㄆ'), InputToken.ExactSymbol('ㄢ'),
+            InputToken.ToneAnchor(ZhuyinTone.FOURTH)
+        )
+        val result = engine.query(tokens, maxResults = 22, useFullKeyboard = true)
+        val words = result.candidates.map { it.entry.word }
+        assertTrue("full-length 欲判 missing: $words", "欲判" in words)
+        for (ch in listOf("預", "遇", "玉", "育", "欲")) {
+            assertTrue("single char $ch missing: $words", ch in words)
+        }
+        assertTrue(
+            "full-length must precede single chars: $words",
+            words.indexOf("欲判") < words.indexOf("預")
+        )
+        val yu = result.candidates.first { it.entry.word == "預" }
+        val remaining = ZhuyinEngine.consumeCandidateTokens(tokens, yu)
+        assertEquals(
+            "selecting 預 must leave ㄆㄢˋ",
+            listOf('ㄆ', 'ㄢ'),
+            remaining.filterIsInstance<InputToken.ExactSymbol>().map { it.symbol }
+        )
+    }
+
+    @Test
+    fun nextWordPredictionIsOneShot() {
+        assertTrue(
+            NextWordPredictionPolicy.shouldShowPredictionsAfter(
+                NextWordPredictionPolicy.CommitSource.TYPED, enabled = true
+            )
+        )
+        assertFalse(
+            NextWordPredictionPolicy.shouldShowPredictionsAfter(
+                NextWordPredictionPolicy.CommitSource.PREDICTION, enabled = true
+            )
+        )
+        assertFalse(
+            NextWordPredictionPolicy.shouldShowPredictionsAfter(
+                NextWordPredictionPolicy.CommitSource.TYPED, enabled = false
+            )
+        )
+    }
+
+    @Test
+    fun longComposingPreviewStaysNonEmptyAfterEachKeyAndBackspace() {
+        val layout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        var tokens: List<InputToken> = emptyList()
+        val typed = "ㄐㄧㄣㄊㄧㄢㄊㄧㄢㄑㄧˋㄏㄣˇㄏㄠˇ"
+        for (ch in typed) {
+            tokens = tokens + if (ch in "ˊˇˋ˙") {
+                InputToken.ToneAnchor(ZhuyinTone.fromMark(ch))
+            } else {
+                InputToken.ExactSymbol(ch)
+            }
+            assertTrue(
+                ZhuyinEngine.formatSafeZhuyinPreview(tokens, layout).isNotEmpty()
+            )
+        }
+        while (tokens.size > 1) {
+            tokens = tokens.dropLast(1)
+            assertTrue(
+                ZhuyinEngine.formatSafeZhuyinPreview(tokens, layout).isNotEmpty()
+            )
+        }
+    }
+
+    @Test
+    fun modernTaiwanUsageWordsRankFirst() {
+        val hits = listOf(
+            DictHit("已讀不回", "ㄧˇㄉㄨˊㄅㄨˋㄏㄨㄟˊ", 100_000),
+            DictHit("以毒不回", "ㄧˇㄉㄨˊㄅㄨˋㄏㄨㄟˊ", 5_000),
+            DictHit("限動", "ㄒㄧㄢˋㄉㄨㄥˋ", 100_000),
+            DictHit("線洞", "ㄒㄧㄢˋㄉㄨㄥˋ", 3_000),
+            DictHit("超扯", "ㄔㄠㄔㄜˇ", 90_000),
+            DictHit("鈔扯", "ㄔㄠㄔㄜˇ", 2_000)
+        )
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+            dictLookup = FakeDictLookup(hits)
+        )
+        fun top(reading: String): String? = engine.query(
+            reading.map { InputToken.ExactSymbol(it) },
+            maxResults = 22, useFullKeyboard = true
+        ).candidates.firstOrNull()?.entry?.word
+        assertEquals("已讀不回", top("ㄧㄉㄨㄅㄨㄏㄨㄟ"))
+        assertEquals("限動", top("ㄒㄧㄢㄉㄨㄥ"))
+        assertEquals("超扯", top("ㄔㄠㄔㄜ"))
+    }
 }

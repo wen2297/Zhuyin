@@ -34,7 +34,7 @@
     <string name="pref_undo_commit_title">選字後按退格還原注音</string>
     <string name="pref_undo_commit_summary">關閉時（預設，同 Gboard）按刪除鍵會直接刪掉已上字的字；開啟時會退回原本注音音節</string>
     <string name="pref_next_word_assoc_title">上字後推薦下一個字</string>
-    <string name="pref_next_word_assoc_summary">關閉時（預設）選完字立刻回到表情／翻譯／語音工具列，不再擋住表情符號按鈕</string>
+    <string name="pref_next_word_assoc_summary">開啟時選完字僅推薦一次下一個詞，點選後立刻回到表情／翻譯／語音工具列，不再連續擋住工具列</string>
     <string name="pref_fuzzy_correction_title">誤觸鄰鍵智慧糾錯</string>
     <string name="pref_fuzzy_correction_summary">無精準候選時自動嘗試替換 1～2 個物理相鄰鍵，降低粗手指誤按機率</string>
     <string name="pref_adaptive_hitbox_title">動態智慧熱區</string>

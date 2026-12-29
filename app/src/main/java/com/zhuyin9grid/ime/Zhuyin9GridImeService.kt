@@ -341,6 +341,10 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var lastQueryResult: QueryResult = QueryResult(emptyList(), emptyList(), false)
     private var nextWordAssociations: List<String> = emptyList()
 
+    /** Segments committed piecemeal from one composing buffer （預 then 判）;
+     *  on completion the combined word is learned as one entry. */
+    private val pendingPartialSegments = ArrayList<DictEntry>()
+
     private var repeatDeleteRunnable: Runnable? = null
 
     // Strong reference required because SharedPreferences stores listeners weakly
@@ -4250,11 +4254,28 @@ class Zhuyin9GridImeService : InputMethodService() {
         lastClearedTokens = emptyList()
         isCandidatesExpanded = false
         if (remaining.isEmpty()) {
+            // Partial-then-final sequence （預+判）: learn the combined
+            // word+reading once, on top of the per-segment/bigram learning.
+            if (learningAllowed && pendingPartialSegments.isNotEmpty()) {
+                val combined = (pendingPartialSegments + candidate.segments)
+                val combinedWord = combined.joinToString("") { it.word }
+                val combinedReading = combined.joinToString("") { it.zhuyin }
+                serviceScope.launch(learningDispatcher) {
+                    userDictStore.incrementUnigramCount(combinedWord, combinedReading)
+                    engine.invalidateCache()
+                }
+            }
+            pendingPartialSegments.clear()
             clearComposingState(updateConnection = false)
-            if (learningAllowed && prefs.showNextWordAssociations) {
+            if (learningAllowed && NextWordPredictionPolicy.shouldShowPredictionsAfter(
+                    NextWordPredictionPolicy.CommitSource.TYPED,
+                    prefs.showNextWordAssociations
+                )
+            ) {
                 scheduleNextWordAssociations(committedTail, secondLastCommittedWord)
             }
         } else {
+            if (learningAllowed) pendingPartialSegments.addAll(candidate.segments)
             nextWordAssociations = emptyList()
             inputTokens.clear()
             inputTokens.addAll(remaining)
@@ -4296,11 +4317,12 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
             secondLastCommittedWord = prev
             lastCommittedWord = word
+            // One-shot: tapping a prediction dismisses predictions and
+            // restores the icon toolbar; never chain a second round.
             nextWordAssociations = emptyList()
+            associationJob?.cancel()
+            associationGeneration++
             renderTopBarsAndCandidates()
-            if (prefs.showNextWordAssociations) {
-                scheduleNextWordAssociations(word, prev)
-            }
         } else {
             nextWordAssociations = emptyList()
             renderTopBarsAndCandidates()
@@ -4371,6 +4393,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         lockedReading = null
         isCandidatesExpanded = false
         lastQueryResult = QueryResult(emptyList(), emptyList(), false)
+        pendingPartialSegments.clear()
         predictedNextKeyIds.clear()
         canvasFullZhuyin?.predictedNextKeyIds = emptySet()
         nextWordAssociations = keepAssociations
@@ -4608,7 +4631,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                 setVisibilityIfChanged(chip, View.GONE)
             }
         }
-        barComposingStrip?.let { if (it.scrollX != 0) it.scrollTo(0, 0) }
+        // Long composing (5+ syllables): anchor to the RIGHT end so the
+        // trailing Bopomofo being edited/deleted is always visible; the
+        // strip itself stays VISIBLE whenever composing is non-empty.
+        barComposingStrip?.let { strip ->
+            strip.post { strip.fullScroll(View.FOCUS_RIGHT) }
+        }
     }
 
     private fun renderExpandedCandidateGrid(ctx: Context, palette: KeyboardThemePalette) {

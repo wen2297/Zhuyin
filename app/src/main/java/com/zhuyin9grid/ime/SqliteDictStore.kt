@@ -257,6 +257,7 @@ class SqliteDictStore(context: Context) : DictLookup {
             synchronized(derivedCallbacks) { derivedCallbacks.add(onDone) }
         }
         if (isDerivedReady()) {
+            ensureSupplementaryCurrentAsync()
             ensureWordIndexAsync()
             loadBigramIndexAsync()
             drainDerivedCallbacks()
@@ -872,6 +873,43 @@ class SqliteDictStore(context: Context) : DictLookup {
         }
     }
 
+    /**
+     * Supplementary-lexicon-only upgrade: when the asset gains entries
+     * (e.g. modern Taiwan usage), re-run just the idempotent supplementary
+     * insert instead of rebuilding 300k corpus bigrams. Guarded by meta
+     * 'supplementary_version'; personal learning is untouched.
+     */
+    private fun ensureSupplementaryCurrentAsync() {
+        val database = db ?: return
+        if (!database.isOpen) return
+        val current = rwLock.read {
+            readMetaLocked(database, META_SUPPLEMENTARY_VERSION)?.toIntOrNull() ?: 0
+        }
+        if (current >= SUPPLEMENTARY_VERSION) return
+        if (!derivedBuildRunning.compareAndSet(false, true)) return
+        BG_EXECUTOR.execute {
+            try {
+                android.os.Process.setThreadPriority(
+                    android.os.Process.THREAD_PRIORITY_BACKGROUND
+                )
+                synchronized(layoutMutex) {
+                    insertSupplementaryLexiconChunked(database)
+                    rwLock.write {
+                        writeMetaLocked(
+                            database, META_SUPPLEMENTARY_VERSION,
+                            SUPPLEMENTARY_VERSION.toString()
+                        )
+                    }
+                    synchronized(gridQueryCache) { gridQueryCache.clear() }
+                }
+            } catch (t: Throwable) {
+                android.util.Log.e(TAG, "Supplementary upgrade failed: ${t.message}", t)
+            } finally {
+                derivedBuildRunning.set(false)
+            }
+        }
+    }
+
     private fun ensureDerivedTablesLockedChunked(): Boolean {
         val database = db ?: return false
         if (!database.isOpen) return false
@@ -887,6 +925,10 @@ class SqliteDictStore(context: Context) : DictLookup {
                 insertSupplementaryLexiconChunked(database)
                 rwLock.write {
                     writeMetaLocked(database, META_DERIVED_VERSION, DERIVED_VERSION.toString())
+                    writeMetaLocked(
+                        database, META_SUPPLEMENTARY_VERSION,
+                        SUPPLEMENTARY_VERSION.toString()
+                    )
                 }
                 synchronized(gridQueryCache) { gridQueryCache.clear() }
                 synchronized(bigramCache) { bigramCache.clear() }
@@ -1114,14 +1156,15 @@ class SqliteDictStore(context: Context) : DictLookup {
             extraCols.map { "?" }).joinToString(", ")
 
         // Parse outside the lock, insert in chunks under it.
-        val parsed = ArrayList<Triple<String, String, Long>>()
+        data class SuppEntry(val word: String, val reading: String, val freq: Long, val boost: Boolean)
+        val parsed = ArrayList<SuppEntry>()
         appContext.assets.open(SUPPLEMENTARY_ASSET).bufferedReader().useLines { lines ->
             for (line in lines) {
                 if (line.isBlank() || line.startsWith("#")) continue
                 val parts = line.split('\t')
-                if (parts.size != 3) continue
+                if (parts.size !in 3..4) continue
                 val freq = parts[2].toLongOrNull() ?: continue
-                parsed.add(Triple(parts[0], parts[1], freq))
+                parsed.add(SuppEntry(parts[0], parts[1], freq, parts.getOrNull(3) == "boost"))
             }
         }
 
@@ -1134,12 +1177,25 @@ class SqliteDictStore(context: Context) : DictLookup {
                     database.compileStatement(
                         "INSERT INTO entries ($colSql) VALUES ($placeholders)"
                     ).use { stmt ->
-                        for ((word, reading, freq) in chunk) {
+                        for ((word, reading, freq, boost) in chunk) {
                             val exists = database.rawQuery(
                                 "SELECT 1 FROM entries WHERE word = ? AND reading = ? LIMIT 1",
                                 arrayOf(word, reading)
                             ).use { it.moveToFirst() }
-                            if (exists) continue
+                            if (exists) {
+                                // Modern-usage rows marked "boost" raise an
+                                // existing row's freq (capped at the listed
+                                // value, never lowered); unmarked rows keep
+                                // shipped frequencies untouched.
+                                if (boost) {
+                                    database.execSQL(
+                                        "UPDATE entries SET freq = MAX(freq, ?) " +
+                                            "WHERE word = ? AND reading = ?",
+                                        arrayOf<Any>(freq, word, reading)
+                                    )
+                                }
+                                continue
+                            }
                             val baseReading = reading.filter { it !in TONE_MARKS }
                             if (baseReading.isEmpty()) continue
                             val initials = initialsOf(word, reading)
@@ -1522,6 +1578,8 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val META_GRID_CODE_LAYOUT = "grid_code_layout"
         private const val META_DERIVED_VERSION = "derived_version"
         private const val DERIVED_VERSION = 2
+        private const val META_SUPPLEMENTARY_VERSION = "supplementary_version"
+        private const val SUPPLEMENTARY_VERSION = 2
         private const val PREFIX_FREQ_FLOOR = 3_000
         private val BIGRAM_ASSETS = listOf(
             "bigrams.tsv", "bigrams_2.tsv", "bigrams_3.tsv",

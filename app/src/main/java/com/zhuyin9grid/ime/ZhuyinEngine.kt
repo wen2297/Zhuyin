@@ -798,11 +798,11 @@ class ZhuyinEngine(
             // separate SQL queries per keystroke, both modes.
             val prefixBatch: Map<String, List<DictHit>> = if (isExactMode) {
                 dictLookup.queryByBaseReadings(
-                    (1..maxPrefix).map { parsed.phoneticString.substring(0, it) }, 12
+                    (1..maxPrefix).map { parsed.phoneticString.substring(0, it) }, 24
                 )
             } else {
                 dictLookup.queryByGridCodes(
-                    (1..maxPrefix).map { parsed.digitString.substring(0, it) }, 12
+                    (1..maxPrefix).map { parsed.digitString.substring(0, it) }, 24
                 )
             }
             for (prefixEnd in maxPrefix downTo 1) {
@@ -829,7 +829,10 @@ class ZhuyinEngine(
                         consumedRawCount = consumedRaw
                     )
                     added++
-                    if (added >= 10) break
+                    // First-syllable single chars get a deeper pool (top
+                    // 15-20) so common chars stay reachable in multi-
+                    // syllable composing; prefix words cap at 10.
+                    if (added >= if (entry.syllables.size == 1) 20 else 10) break
                 }
             }
         }
@@ -842,7 +845,7 @@ class ZhuyinEngine(
             (System.nanoTime() - queryStartedNs) / 1_000_000 >= PARTIAL_RESULT_MIN_MS &&
             shouldContinue()
         ) {
-            onPartialResult(buildQueryResult(allCandidates(), lockedReading, maxResults))
+            onPartialResult(buildQueryResult(allCandidates(), lockedReading, maxResults, fullRawCount))
         }
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
@@ -982,7 +985,7 @@ class ZhuyinEngine(
         }
         markStage("initials+order")
 
-        var result = buildQueryResult(allCandidates(), lockedReading, maxResults)
+        var result = buildQueryResult(allCandidates(), lockedReading, maxResults, fullRawCount)
         markStage("finalize")
 
         // Adjacent-key / structural correction （誤觸鄰鍵智慧糾錯）: run
@@ -1040,7 +1043,8 @@ class ZhuyinEngine(
     private fun buildQueryResult(
         candidates: Collection<Candidate>,
         lockedReading: String?,
-        maxResults: Int
+        maxResults: Int,
+        fullRawCount: Int = Int.MAX_VALUE
     ): QueryResult {
         val sortedAll = candidates.sortedWith(CANDIDATE_COMPARATOR)
         val readings = buildGroupedReadings(sortedAll)
@@ -1056,6 +1060,57 @@ class ZhuyinEngine(
             if (seenWords.add(cand.entry.word)) {
                 dedupedWords.add(cand)
                 if (dedupedWords.size >= maxResults) break
+            }
+        }
+        // Multi-syllable composing order (ㄩˋㄆㄢˋ must not show only
+        // 欲判): full-length candidates first (top 3), then prefix words
+        // covering leading syllables, then first-syllable single chars by
+        // frequency (預/遇/玉/育/欲), then everything else in score
+        // order. Without this, prefix completions (tier above partial)
+        // fill the 22-slot candidate bar and single chars are unreachable.
+        if (lockedReading == null && maxResults >= 8) {
+            val allDedupedMulti = ArrayList<Candidate>(finalCandidates.size)
+            val seenMulti = HashSet<String>(finalCandidates.size)
+            for (cand in finalCandidates) {
+                if (seenMulti.add(cand.entry.word)) allDedupedMulti.add(cand)
+            }
+            val fullSpan = allDedupedMulti.filter {
+                (it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE) &&
+                    it.consumedTokenCount >= fullRawCount
+            }
+            val prefixWords = allDedupedMulti.filter {
+                it.tier == MatchTier.PARTIAL_PREFIX &&
+                    it.entry.syllables.size >= 2 &&
+                    it.consumedTokenCount < fullRawCount
+            }
+            val singleChars = allDedupedMulti.filter {
+                it.tier == MatchTier.PARTIAL_PREFIX &&
+                    it.entry.syllables.size == 1 &&
+                    it.consumedTokenCount < fullRawCount
+            }.sortedByDescending { it.entry.baseFreq }
+            val isMultiSyllable = fullSpan.any { it.entry.syllables.size >= 2 } ||
+                (singleChars.isNotEmpty() && allDedupedMulti.any {
+                    it.entry.syllables.size >= 2 && it.consumedTokenCount >= fullRawCount
+                })
+            if (isMultiSyllable && (prefixWords.isNotEmpty() || singleChars.isNotEmpty())) {
+                val ordered = ArrayList<Candidate>(maxResults)
+                val used = HashSet<String>()
+                fun offer(cands: List<Candidate>, cap: Int) {
+                    var n = 0
+                    for (c in cands) {
+                        if (n >= cap || ordered.size >= maxResults) break
+                        if (used.add(c.entry.word)) { ordered.add(c); n++ }
+                    }
+                }
+                offer(fullSpan, 3)
+                offer(prefixWords, 4)
+                offer(singleChars, 15)
+                offer(allDedupedMulti, Int.MAX_VALUE)
+                return QueryResult(
+                    readings = readings,
+                    candidates = ordered,
+                    hasFirstToneMatches = sortedAll.any { it.entry.lastTone == ZhuyinTone.FIRST }
+                )
             }
         }
         // Smart Gboard / TouchPal 9-grid slot interleaving:
