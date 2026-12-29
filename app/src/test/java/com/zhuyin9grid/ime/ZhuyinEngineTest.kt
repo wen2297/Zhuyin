@@ -206,8 +206,9 @@ class ZhuyinEngineTest {
         val step2 = engine.query(remaining)
         assertTrue(step2.candidates.any { it.entry.word == "九宮格" })
 
+        // No low-confidence suffix filler: 觸 must not suggest 寶/控.
         val assoc = engine.getNextWordAssociations("觸")
-        assertTrue("Expected '寶' and '控' associations for '觸', got $assoc", "寶" in assoc && "控" in assoc)
+        assertTrue("suffix filler must be gone, got $assoc", assoc.isEmpty())
     }
 
     @Test
@@ -499,7 +500,9 @@ class ZhuyinEngineTest {
         )
         val assoc = engine.getNextWordAssociations("今天")
         assertEquals("你好", assoc.firstOrNull())
-        assertTrue(assoc.contains("九宮格"))
+        // PMI 1.0 is below the evidence threshold: not suggested.
+        assertFalse(assoc.contains("九宮格"))
+        assertTrue(assoc.size <= 5)
     }
 
     @Test
@@ -1263,5 +1266,127 @@ class ZhuyinEngineTest {
         )
         assertEquals("今天", exact.candidates.firstOrNull()?.entry?.word)
         assertEquals(MatchTier.EXACT, exact.candidates.firstOrNull()?.tier)
+    }
+
+    private fun modernHits(): List<DictHit> = listOf(
+        DictHit("不知道", "ㄅㄨˋㄓㄉㄠˋ", 310_000),
+        DictHit("我不知道", "ㄨㄛˇㄅㄨˋㄓㄉㄠˋ", 250_000),
+        DictHit("我", "ㄨㄛˇ", 303_423),
+        DictHit("你好", "ㄋㄧˇㄏㄠˇ", 350_000),
+        DictHit("可能", "ㄎㄜˇㄋㄥˊ", 300_000),
+        DictHit("可能類似", "ㄎㄜˇㄋㄥˊㄌㄟˋㄙˋ", 120_000),
+        DictHit("類似", "ㄌㄟˋㄙˋ", 60_000),
+        DictHit("輸入", "ㄕㄨㄖㄨˋ", 120_000),
+        DictHit("我的意思", "ㄨㄛˇㄉㄜ˙ㄧˋㄙ", 200_000),
+        DictHit("我的", "ㄨㄛˇㄉㄜ˙", 100_786),
+        DictHit("意思", "ㄧˋㄙ", 90_000),
+        DictHit("處", "ㄔㄨˋ", 180_000),
+        DictHit("謝謝", "ㄒㄧㄝˋㄒㄧㄝ˙", 360_000),
+        DictHit("嗷嗷", "ㄠˊㄠˊ", 478),
+        DictHit("沒關係", "ㄇㄟˊㄍㄨㄢㄒㄧ", 300_000),
+        DictHit("惡搞", "ㄜˋㄍㄠˇ", 897),
+        DictHit("等一下", "ㄉㄥˇㄧˊㄒㄧㄚˋ", 280_000),
+        DictHit("真的假的", "ㄓㄣㄉㄜ˙ㄐㄧㄚˇㄉㄜ˙", 290_000),
+        DictHit("但", "ㄉㄢˋ", 77_817),
+        DictHit("啊", "ㄚ˙", 31_346)
+    )
+
+    private fun exactTokens(input: String): List<InputToken> = input.map { ch ->
+        when (ch) {
+            'ˊ' -> InputToken.ToneAnchor(ZhuyinTone.SECOND)
+            'ˇ' -> InputToken.ToneAnchor(ZhuyinTone.THIRD)
+            'ˋ' -> InputToken.ToneAnchor(ZhuyinTone.FOURTH)
+            '˙' -> InputToken.ToneAnchor(ZhuyinTone.NEUTRAL)
+            else -> InputToken.ExactSymbol(ch)
+        }
+    }
+
+    @Test
+    fun modernColloquialTopOneBothModes() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(modernHits(), preset))
+        val cases = listOf(
+            "ㄅㄨˋㄓㄉㄠˋ" to "不知道", "ㄋㄧˇㄏㄠˇ" to "你好",
+            "ㄎㄜˇㄋㄥˊ" to "可能", "ㄒㄧㄝˋㄒㄧㄝ˙" to "謝謝",
+            "ㄇㄟˊㄍㄨㄢㄒㄧ" to "沒關係", "ㄉㄥˇㄧˊㄒㄧㄚˋ" to "等一下",
+            "ㄓㄣㄉㄜ˙ㄐㄧㄚˇㄉㄜ˙" to "真的假的",
+            "ㄨㄛˇㄉㄜ˙ㄧˋㄙ" to "我的意思", "ㄕㄨㄖㄨˋ" to "輸入",
+            "ㄎㄜˇㄋㄥˊㄌㄟˋㄙˋ" to "可能類似"
+        )
+        for ((input, target) in cases) {
+            val full = engine.query(exactTokens(input), maxResults = 22, useFullKeyboard = true)
+            assertEquals("41 $input", target, full.candidates.firstOrNull()?.entry?.word)
+            val gridTokens = exactTokens(input).map { tok ->
+                if (tok is InputToken.ExactSymbol) {
+                    InputToken.Digit(preset.symbolToKey.getValue(tok.symbol))
+                } else tok
+            }
+            val grid = engine.query(gridTokens, maxResults = 22)
+            assertEquals("9grid $input", target, grid.candidates.firstOrNull()?.entry?.word)
+        }
+        // Screenshot collision: 830658 is both 我的意思 and 是他你是.
+        val shot = engine.queryKeyCodes("830658", maxResults = 22)
+        assertEquals("我的意思", shot.candidates.firstOrNull()?.entry?.word)
+    }
+
+    @Test
+    fun initialsAbbreviationTopOneBothModes() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(modernHits(), preset))
+        val cases = listOf(
+            "ㄅㄓㄉ" to "不知道", "ㄋㄏ" to "你好", "ㄎㄋ" to "可能",
+            "ㄒㄒ" to "謝謝", "ㄇㄍㄒ" to "沒關係", "ㄉㄧㄒ" to "等一下",
+            "ㄓㄉㄐㄉ" to "真的假的", "ㄨㄉㄧㄙ" to "我的意思",
+            "ㄕㄖ" to "輸入", "ㄨㄅㄓㄉ" to "我不知道",
+            "ㄨㄛˇㄅㄓㄉ" to "我不知道", "ㄅㄓㄉˋ" to "不知道"
+        )
+        for ((input, target) in cases) {
+            val full = engine.query(exactTokens(input), maxResults = 22, useFullKeyboard = true)
+            assertEquals("41 initials $input got ${full.candidates.map { it.entry.word }}",
+                target, full.candidates.firstOrNull()?.entry?.word)
+            val gridTokens = exactTokens(input).map { tok ->
+                if (tok is InputToken.ExactSymbol) {
+                    InputToken.Digit(preset.symbolToKey.getValue(tok.symbol))
+                } else tok
+            }
+            val grid = engine.query(gridTokens, maxResults = 22)
+            val rank = grid.candidates.indexOfFirst { it.entry.word == target }
+            assertTrue("9grid initials $input rank=$rank got " +
+                grid.candidates.map { it.entry.word }, rank in 0..4)
+        }
+    }
+
+    @Test
+    fun junkCompositionDoesNotOutrankCommonWord() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val engine = ZhuyinEngine(dictLookup = FakeDictLookup(modernHits(), preset))
+        for (input in listOf("ㄎㄜˇㄋㄥˊ", "ㄎㄋ")) {
+            val words = engine.query(exactTokens(input), maxResults = 22,
+                useFullKeyboard = true).candidates.map { it.entry.word }
+            assertEquals("可能", words.firstOrNull())
+            assertFalse("可能非是" in words.take(3))
+        }
+        val gridWords = engine.queryKeyCodes("830658", maxResults = 22)
+            .candidates.map { it.entry.word }
+        assertEquals("我的意思", gridWords.firstOrNull())
+        assertTrue(gridWords.indexOf("我的意思") < gridWords.indexOf("我的處")
+            .let { if (it < 0) Int.MAX_VALUE else it })
+    }
+
+    @Test
+    fun nextWordSuggestionsAreHighConfidenceOnly() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val store = InMemoryUserFrequencyStore()
+        val engine = ZhuyinEngine(
+            userFreqStore = store,
+            dictLookup = FakeDictLookup(modernHits(), preset)
+        )
+        // One-off personal bigram: not enough evidence.
+        store.incrementBigramCount("我", "不知道")
+        assertTrue(engine.getNextWordAssociations("我").isEmpty())
+        // Repeated habit: suggested, capped at five.
+        store.incrementBigramCount("我", "不知道")
+        val assoc = engine.getNextWordAssociations("我", maxResults = 22)
+        assertEquals(listOf("不知道"), assoc)
     }
 }

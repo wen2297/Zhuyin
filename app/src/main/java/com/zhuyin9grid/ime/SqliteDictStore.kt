@@ -30,6 +30,10 @@ interface DictLookup {
     /** Initials-only （首音簡拼） lookup: one key per syllable, first symbol only. */
     fun queryByInitialsCode(code: String, limit: Int = 40): List<DictHit> = emptyList()
 
+    /** Batch initials-code lookup for compositional abbreviation decoding. */
+    fun queryByInitialsCodes(codes: Collection<String>, limit: Int = 16): Map<String, List<DictHit>> =
+        codes.associateWith { queryByInitialsCode(it, limit) }
+
     /** Corpus bigram score (capped PMI, 0 when unknown). */
     fun bigramScore(prevWord: String, nextWord: String): Double = 0.0
 
@@ -82,6 +86,13 @@ interface DictLookup {
     /** Exact-symbol initials lookup: first symbol of each syllable, e.g. ㄋㄏ -> 你好. */
     fun queryByInitialsReading(initials: String, limit: Int = 40): List<DictHit> =
         emptyList()
+
+    /** Batch exact-symbol initials lookup for compositional abbreviation decoding. */
+    fun queryByInitialsReadings(
+        initials: Collection<String>,
+        limit: Int = 16
+    ): Map<String, List<DictHit>> =
+        initials.associateWith { queryByInitialsReading(it, limit) }
     fun queryAssociations(firstChar: String, limit: Int = 15): List<String>
     fun totalCount(): Int
     fun currentMetaLayout(): String? = null
@@ -487,6 +498,15 @@ class SqliteDictStore(context: Context) : DictLookup {
         }.getOrElse { emptyList() }
         synchronized(gridQueryCache) { gridQueryCache[cacheKey] = result }
         result
+    }
+
+    override fun queryByInitialsCodes(
+        codes: Collection<String>,
+        limit: Int
+    ): Map<String, List<DictHit>> {
+        val column = activeInitialsColumn ?: return emptyMap()
+        // Same cache keys as the single-code lookup above.
+        return queryByCodesBatch(column, column, codes, limit)
     }
 
     override fun neuralScore(prevWord: String, nextWord: String): Double {
@@ -1362,6 +1382,20 @@ class SqliteDictStore(context: Context) : DictLookup {
             result
         }
 
+    override fun queryByInitialsReadings(
+        initials: Collection<String>,
+        limit: Int
+    ): Map<String, List<DictHit>> {
+        if (!initialsReadingIndexReady) {
+            ensureWordIndexAsync()
+            return emptyMap()
+        }
+        // Same cache keys as the single-reading lookup above.
+        return queryByCodesBatch(
+            INITIALS_READING_COLUMN, "initialsreading", initials, limit
+        )
+    }
+
     override fun queryAssociations(firstChar: String, limit: Int): List<String> = rwLock.read {
         queryAssociationsLocked(firstChar, limit)
     }
@@ -1576,7 +1610,7 @@ class SqliteDictStore(context: Context) : DictLookup {
         private const val META_DERIVED_VERSION = "derived_version"
         private const val DERIVED_VERSION = 2
         private const val META_SUPPLEMENTARY_VERSION = "supplementary_version"
-        private const val SUPPLEMENTARY_VERSION = 3
+        private const val SUPPLEMENTARY_VERSION = 4
         private const val PREFIX_FREQ_FLOOR = 3_000
         private val BIGRAM_ASSETS = listOf(
             "bigrams.tsv", "bigrams_2.tsv", "bigrams_3.tsv",

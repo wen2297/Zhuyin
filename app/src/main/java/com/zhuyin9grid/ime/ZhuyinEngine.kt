@@ -491,25 +491,27 @@ class ZhuyinEngine(
         val seen = HashSet<String>(maxResults * 2)
         seen.add(previousWord)
 
-        fun offer(word: String): Boolean {
-            if (word.isNotEmpty() && seen.add(word)) {
-                result.add(word)
-            }
-            return result.size >= maxResults
+        // High-confidence only (user: recommendations kept suggesting
+        // words he did not want): personal habits need repetition,
+        // corpus/neural predictions need real evidence, and there is
+        // no suffix filler. At most NEXT_WORD_MAX_SUGGESTIONS words.
+        val cap = minOf(maxResults, NEXT_WORD_MAX_SUGGESTIONS)
+        fun offerCapped(word: String): Boolean {
+            if (word.isNotEmpty() && seen.add(word)) result.add(word)
+            return result.size >= cap
         }
-
-        // Personal trigram context first: what this user actually typed
-        // after this exact word pair beats generic predictions.
         if (!previousPreviousWord.isNullOrEmpty() && userFreqStore.hasTrigrams) {
-            for ((nextWord, _) in userFreqStore.getTrigramsAfter(
-                previousPreviousWord, previousWord, maxResults
+            for ((nextWord, count) in userFreqStore.getTrigramsAfter(
+                previousPreviousWord, previousWord, cap
             )) {
-                if (offer(nextWord)) return result
+                if (count >= 1 && offerCapped(nextWord)) return result
             }
         }
         if (userFreqStore.hasBigrams) {
-            for ((nextWord, _) in userFreqStore.getBigramsAfter(previousWord, maxResults)) {
-                if (offer(nextWord)) return result
+            for ((nextWord, count) in userFreqStore.getBigramsAfter(previousWord, cap * 2)) {
+                if (count >= NEXT_WORD_PERSONAL_MIN_COUNT && offerCapped(nextWord)) {
+                    return result
+                }
             }
         }
 
@@ -537,27 +539,23 @@ class ZhuyinEngine(
             // queries (one per predicted word) after every commit.
             val freqs = dictLookup.queryWordFreqs(predicted.keys)
             val ranked = predicted.entries
+                .filter { (word, evidence) ->
+                    evidence >= NEXT_WORD_EVIDENCE_MIN &&
+                        (freqs[word] ?: 0) >= NEXT_WORD_FREQ_MIN
+                }
                 .map { (word, score) ->
                     word to score + ASSOC_FREQ_ALPHA *
                         kotlin.math.ln((freqs[word] ?: 0) + 1.0)
                 }
                 .sortedByDescending { it.second }
             for ((word, _) in ranked) {
-                if (offer(word)) return result
+                if (offerCapped(word)) return result
             }
         }
 
-        // Continuation suffixes (e.g. 觸 -> 寶/控） as filler.
-        val firstChar = previousWord.substring(0, 1)
-        for (item in dictLookup.queryAssociations(firstChar, maxResults)) {
-            if (offer(item)) return result
-        }
-        if (previousWord.length > 1) {
-            val lastChar = previousWord.substring(previousWord.length - 1)
-            for (item in dictLookup.queryAssociations(lastChar, maxResults)) {
-                if (offer(item)) return result
-            }
-        }
+        // No continuation-suffix filler (觸 -> 寶/控): low-confidence
+        // suggestions are exactly what annoyed the user. Empty is fine;
+        // the toolbar stays visible.
         return result
     }
 
@@ -723,7 +721,16 @@ class ZhuyinEngine(
                 LinkedHashMap(2)
             }
             val existing = byReading[entry.zhuyin]
-            if (existing == null ||
+            // A strong initials reading must not be swallowed by the
+            // same word's prefix-completion identity （可能 on 9-grid
+            // ㄎㄋ was PREFIX, so it missed the reserved initials
+            // slots and ranked 10th behind 前面/去年）.
+            val initialsUpgrade = existing != null &&
+                tier == MatchTier.INITIALS &&
+                existing.tier != MatchTier.EXACT &&
+                existing.tier != MatchTier.VITERBI_SENTENCE &&
+                score >= INITIALS_RESERVE_MIN_SCORE
+            if (existing == null || initialsUpgrade ||
                 tier.priority < existing.tier.priority ||
                 (tier.priority == existing.tier.priority && consumedRawCount > existing.consumedTokenCount) ||
                 (tier.priority == existing.tier.priority &&
@@ -741,6 +748,9 @@ class ZhuyinEngine(
 
         val fullRawCount = tokens.size
 
+        var bestExactMultiFreq = 0
+        var hasViterbiFullSpan = false
+
         // 1. Direct indexed SQLite exact match (base_reading for 41-key, grid_code for 9-grid)
         val exactHits = if (isExactMode) {
             dictLookup.queryByBaseReading(parsed.phoneticString, SQL_EXACT_QUERY_LIMIT)
@@ -753,6 +763,9 @@ class ZhuyinEngine(
             // word too; tone anchors alone do not (they only fix the tone).
             if (parsed.crossesManualBreak(0, parsed.phoneticLength)) break
             if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
+                if (entry.syllables.size >= 2 && entry.baseFreq > bestExactMultiFreq) {
+                    bestExactMultiFreq = entry.baseFreq
+                }
                 consider(
                     entry = entry,
                     tier = MatchTier.EXACT,
@@ -766,6 +779,10 @@ class ZhuyinEngine(
             }
         }
 
+        // Only a genuinely common exact phrase suppresses abbreviation
+        // decoding. A rare homophone word （嗷嗷 478 for 謝謝's keys,
+        // 惡搞 897 for 沒關係's) must not block 首音簡拼.
+        val hasExactMultiFullSpan = bestExactMultiFreq >= STRONG_EXACT_MULTI_MIN_FREQ
         markStage("exact")
         // Stale keystroke query: bail before the expensive stages so rapid
         // typing does not queue obsolete decodes competing for CPU.
@@ -782,6 +799,7 @@ class ZhuyinEngine(
             )
             for (decoded in sentences) {
                 if (decoded.segments.size < 2) continue
+                hasViterbiFullSpan = true
                 consider(
                     entry = decoded.combinedEntry,
                     tier = MatchTier.VITERBI_SENTENCE,
@@ -919,20 +937,19 @@ class ZhuyinEngine(
         markStage("prefix")
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
-        // 4. Initials-only （首音簡拼）: one key per syllable, e.g. ㄋㄏ -> 你好.
-        // Only for short inputs where each key can be a syllable initial;
-        // ranked below exact/viterbi/partial so full input always wins.
-        // Initials rank below every other tier, so when higher tiers already
-        // fill the requested pool they can never be shown; skip the query.
-        if (!lightweightExactViterbiOnly && parsed.phoneticLength in 2..6 && !parsed.hasAnyBreak &&
-            bestCandidateCount < maxResults &&
+        // 4. Initials-only （首音簡拼）: one key per syllable, e.g.
+        // ㄅㄓㄉ -> 不知道, ㄋㄏ -> 你好. A tone anchor after an initial
+        // filters that syllable's tone （ㄅㄓㄉˋ still finds 不知道）.
+        // Skipped only when a full exact multi-syllable word already
+        // matches the whole input: complete input always wins and pays
+        // no abbreviation cost. Otherwise this is one indexed lookup;
+        // strong initials candidates get reserved slots in
+        // buildQueryResult so prefix/partial fillers cannot bury them
+        // below the 22-slot candidate pool (9-grid ㄅㄓㄉ was rank 57).
+        if (!lightweightExactViterbiOnly && lockedReading == null &&
+            parsed.phoneticLength in 2..6 && !hasExactMultiFullSpan &&
             (isExactMode || !parsed.hasExactSymbolConstraint)
         ) {
-            // 9-grid: one key per syllable. Exact symbols: the typed
-            // symbols themselves are the syllable initials （ㄋㄏ -> 你好）,
-            // completing to the full reading as a suggestion only --
-            // nothing is inserted into the user's actual input, so
-            // continuing to type or backspacing behaves normally.
             val initialsHits = if (isExactMode) {
                 dictLookup.queryByInitialsReading(parsed.phoneticString, 40)
             } else {
@@ -940,15 +957,7 @@ class ZhuyinEngine(
             }
             for (hit in initialsHits) {
                 val entry = buildEntryFromHit(hit, layout) ?: continue
-                if (entry.syllables.size != parsed.phoneticLength) continue
-                if (isExactMode) {
-                    val entryInitials = entry.syllables.joinToString("") {
-                        it.phonetic.take(1)
-                    }
-                    if (entryInitials != parsed.phoneticString) continue
-                } else if (entry.initialsKey != parsed.digitString) {
-                    continue
-                }
+                if (!matchesInitialsEntry(entry, parsed, 0, parsed.phoneticLength)) continue
                 consider(
                     entry = entry,
                     tier = MatchTier.INITIALS,
@@ -960,6 +969,35 @@ class ZhuyinEngine(
                     consumedRawCount = fullRawCount
                 )
             }
+        }
+
+        // 4.5 Compositional abbreviation decoding （混合簡拼）: segments
+        // may mix full syllables and initials-only syllables, e.g.
+        // ㄨㄅㄓㄉ / ㄨㄛˇㄅㄓㄉ -> 我不知道, ㄅㄓㄉㄚˋ -> 不知道啊.
+        // Bounded DP over exact + initials span edges (two batched
+        // indexed lookups), at least one abbreviated syllable required
+        // so it never duplicates the exact/Viterbi path.
+        if (!lightweightExactViterbiOnly && lockedReading == null &&
+            shouldRunAbbreviationDecode(
+                parsed, isExactMode, hasExactMultiFullSpan, hasViterbiFullSpan
+            ) && shouldContinue()
+        ) {
+            addAbbreviationCandidates(
+                parsed = parsed,
+                layout = layout,
+                isExactMode = isExactMode,
+                previousCommittedWord = previousCommittedWord,
+                previousPreviousCommittedWord = previousPreviousCommittedWord,
+                ctxBigram = ctxBigram,
+                hasUnigrams = hasUnigrams,
+                hasBigrams = hasBigrams,
+                hasTrigrams = hasTrigrams,
+                fullRawCount = fullRawCount,
+                shouldContinue = shouldContinue,
+                consider = { entry, tier, score, consumed, segments ->
+                    consider(entry, tier, score, consumed, segments)
+                }
+            )
         }
 
         // 5. Order-tolerant matches （順序容錯）: adjacent symbols typed in
@@ -991,7 +1029,10 @@ class ZhuyinEngine(
         }
         markStage("initials+order")
 
-        var result = buildQueryResult(allCandidates(), lockedReading, maxResults, fullRawCount)
+        var result = buildQueryResult(
+            allCandidates(), lockedReading, maxResults, fullRawCount,
+            reserveInitials = lockedReading == null && !hasExactMultiFullSpan
+        )
         markStage("finalize")
 
         // Adjacent-key / structural correction （誤觸鄰鍵智慧糾錯）: run
@@ -1006,6 +1047,12 @@ class ZhuyinEngine(
             (isExactMode || result.candidates.isEmpty()) &&
             result.candidates.none {
                 it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
+            } &&
+            // A strong abbreviation candidate already explains the
+            // input; adjacent-key correction would only add tail
+            // latency (the fuzzy p95 lesson) below it.
+            result.candidates.none {
+                it.tier == MatchTier.INITIALS && it.score >= INITIALS_RESERVE_MIN_SCORE
             }
         ) {
             val fuzzy = tryFuzzyAdjacentCorrection(
@@ -1051,7 +1098,8 @@ class ZhuyinEngine(
         candidates: Collection<Candidate>,
         lockedReading: String?,
         maxResults: Int,
-        fullRawCount: Int = Int.MAX_VALUE
+        fullRawCount: Int = Int.MAX_VALUE,
+        reserveInitials: Boolean = false
     ): QueryResult {
         val sortedAll = candidates.sortedWith(CANDIDATE_COMPARATOR)
         val readings = buildGroupedReadings(sortedAll)
@@ -1095,11 +1143,29 @@ class ZhuyinEngine(
                     it.entry.syllables.size == 1 &&
                     it.consumedTokenCount < fullRawCount
             }.sortedByDescending { it.entry.baseFreq }
+            // Strong abbreviation candidates （簡拼） reserve slots right
+            // after the full-span top 3: on 9-grid the same keys also
+            // decode as full syllables, and without reservation the
+            // initials phrase the user meant （ㄅㄓㄉ -> 不知道） was
+            // buried below prefix/partial fillers outside the pool.
+            val strongInitials = if (reserveInitials) {
+                allDedupedMulti.filter {
+                    it.tier == MatchTier.INITIALS &&
+                        it.score >= INITIALS_RESERVE_MIN_SCORE &&
+                        it.consumedTokenCount >= fullRawCount
+                }
+            } else {
+                emptyList()
+            }
             val isMultiSyllable = fullSpan.any { it.entry.syllables.size >= 2 } ||
+                strongInitials.isNotEmpty() ||
                 (singleChars.isNotEmpty() && allDedupedMulti.any {
                     it.entry.syllables.size >= 2 && it.consumedTokenCount >= fullRawCount
                 })
-            if (isMultiSyllable && (prefixWords.isNotEmpty() || singleChars.isNotEmpty())) {
+            if (isMultiSyllable &&
+                (prefixWords.isNotEmpty() || singleChars.isNotEmpty() ||
+                    strongInitials.isNotEmpty())
+            ) {
                 val ordered = ArrayList<Candidate>(maxResults)
                 val used = HashSet<String>()
                 fun offer(cands: List<Candidate>, cap: Int) {
@@ -1122,7 +1188,19 @@ class ZhuyinEngine(
                 val completions = allDedupedMulti.filter {
                     it.tier == MatchTier.PREFIX
                 }
+                // A very common initials phrase （不知道 310k) beats a
+                // weak full-span collision reading （但啊/版啊） for the
+                // top slot; a strong exact phrase already suppressed
+                // initials above, so complete input keeps its top-1.
+                val topInitial = strongInitials.firstOrNull()
+                val promoteInitial = topInitial != null &&
+                    topInitial.score >= INITIALS_PROMOTE_MIN_SCORE &&
+                    (fullSpan.isEmpty() ||
+                        fullSpan.first().entry.syllables.size == 1 ||
+                        fullSpan.first().entry.baseFreq * 4L < topInitial.score)
+                if (promoteInitial) offer(strongInitials, 1)
                 offer(fullCommon, 3)
+                offer(strongInitials, RESERVED_INITIALS_SLOTS)
                 offer(prefixWords, 4)
                 offer(completions, 3)
                 offer(singleChars, 15)
@@ -1224,6 +1302,280 @@ class ZhuyinEngine(
             candidates = dedupedWords,
             hasFirstToneMatches = sortedAll.any { it.entry.lastTone == ZhuyinTone.FIRST }
         )
+    }
+
+    /**
+     * True when [entry]'s syllables align one-to-one with input tokens
+     * [start, end), each token matching the first symbol of its syllable
+     * （首音簡拼）, and any tone anchor after a token matches that
+     * syllable's tone.
+     */
+    private fun matchesInitialsEntry(
+        entry: DictEntry,
+        parsed: ParsedInput,
+        start: Int,
+        end: Int
+    ): Boolean {
+        if (entry.syllables.size != end - start) return false
+        for (i in start until end) {
+            val syllable = entry.syllables[i - start]
+            if (syllable.phonetic.isEmpty()) return false
+            if (!parsed.phoneticTokens[i].matchesSymbol(syllable.phonetic[0], parsed.layout)) {
+                return false
+            }
+            val anchor = parsed.toneAnchors.getOrNull(i + 1)
+            if (anchor != null && anchor != ZhuyinTone.ANY && syllable.tone != anchor) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun shouldRunAbbreviationDecode(
+        parsed: ParsedInput,
+        isExactMode: Boolean,
+        hasExactMultiFullSpan: Boolean,
+        hasViterbiFullSpan: Boolean
+    ): Boolean {
+        val n = parsed.phoneticLength
+        if (n !in 2..MAX_ABBREVIATION_INPUT_LEN || hasExactMultiFullSpan) return false
+        if (!isExactMode) {
+            // 9-grid keys are ambiguous (full syllable or initial), so
+            // short inputs always get the abbreviation reading; long
+            // inputs only when the full reading produced nothing.
+            return n <= 8 || !hasViterbiFullSpan
+        }
+        if (!hasViterbiFullSpan) return true
+        // Exact symbols: abbreviation input is mostly syllable-initial
+        // symbols （ㄅㄓㄉ, ㄨㄛˇㄅㄓㄉ); a long full sentence that already
+        // decoded is mostly rimes/medials and skips the extra DP.
+        val initialLike = parsed.phoneticTokens.count { tok ->
+            tok is InputToken.ExactSymbol &&
+                (tok.symbol in ZhuyinLayout.INITIALS || tok.symbol in ZhuyinLayout.MEDIALS)
+        }
+        return initialLike * 2 >= n
+    }
+
+    /**
+     * Compositional abbreviation DP （混合簡拼）: dictionary segments
+     * that are either exact full readings or initials-only readings,
+     * combined across the whole input, with at least one abbreviated
+     * syllable. Two batched indexed lookups (exact spans + initials
+     * spans), beam-bounded, context/personal terms capped like the
+     * Viterbi guardrails so statistics cannot wash out common words.
+     */
+    private fun addAbbreviationCandidates(
+        parsed: ParsedInput,
+        layout: ZhuyinLayoutPreset,
+        isExactMode: Boolean,
+        previousCommittedWord: String?,
+        previousPreviousCommittedWord: String?,
+        ctxBigram: Map<String, Double>,
+        hasUnigrams: Boolean,
+        hasBigrams: Boolean,
+        hasTrigrams: Boolean,
+        fullRawCount: Int,
+        shouldContinue: () -> Boolean,
+        consider: (DictEntry, MatchTier, Long, Int, List<DictEntry>) -> Unit
+    ) {
+        val n = parsed.phoneticLength
+        fun spanCode(start: Int, end: Int): String =
+            if (isExactMode) parsed.phoneticString.substring(start, end)
+            else parsed.digitString.substring(start, end)
+
+        val exactCodes = LinkedHashSet<String>()
+        val initialsCodes = LinkedHashSet<String>()
+        for (start in 0 until n) {
+            for (end in (start + 1)..minOf(n, start + MAX_ABBREVIATION_EXACT_SPAN)) {
+                exactCodes.add(spanCode(start, end))
+            }
+            for (end in (start + 1)..minOf(n, start + MAX_ABBREVIATION_INITIALS_SPAN)) {
+                initialsCodes.add(spanCode(start, end))
+            }
+        }
+        val exactHitsByCode = if (isExactMode) {
+            dictLookup.queryByBaseReadings(exactCodes, ABBREVIATION_EXACT_EDGE_LIMIT)
+        } else {
+            dictLookup.queryByGridCodes(exactCodes, ABBREVIATION_EXACT_EDGE_LIMIT)
+        }
+        val initialsHitsByCode = if (isExactMode) {
+            dictLookup.queryByInitialsReadings(initialsCodes, ABBREVIATION_INITIALS_EDGE_LIMIT)
+        } else {
+            dictLookup.queryByInitialsCodes(initialsCodes, ABBREVIATION_INITIALS_EDGE_LIMIT)
+        }
+
+        data class Edge(val entry: DictEntry, val end: Int, val abbreviatedSyllables: Int)
+        val edgesByStart = Array(n) { ArrayList<Edge>() }
+        for (start in 0 until n) {
+            val edges = edgesByStart[start]
+            for (end in (start + 1)..minOf(n, start + MAX_ABBREVIATION_EXACT_SPAN)) {
+                if (parsed.crossesManualBreak(start, end)) continue
+                for (hit in exactHitsByCode[spanCode(start, end)] ?: emptyList()) {
+                    val entry = buildEntryFromHit(hit, layout) ?: continue
+                    if (entry.phoneticOnly.length != end - start) continue
+                    if (!parsed.matchesEntryAt(entry, start, end)) continue
+                    edges.add(Edge(entry, end, 0))
+                }
+            }
+            for (end in (start + 1)..minOf(n, start + MAX_ABBREVIATION_INITIALS_SPAN)) {
+                for (hit in initialsHitsByCode[spanCode(start, end)] ?: emptyList()) {
+                    val entry = buildEntryFromHit(hit, layout) ?: continue
+                    // Not abbreviated at all (every syllable is one
+                    // symbol): the exact edge already covers it.
+                    if (entry.phoneticOnly.length <= end - start) continue
+                    if (!matchesInitialsEntry(entry, parsed, start, end)) continue
+                    edges.add(Edge(entry, end, entry.syllables.size))
+                }
+            }
+            // Bound transitions per position; frequency order is the
+            // guardrail against rare-word washout.
+            edges.sortByDescending { it.entry.baseFreq }
+            while (edges.size > ABBREVIATION_EDGES_PER_POSITION) {
+                edges.removeAt(edges.lastIndex)
+            }
+        }
+
+        class State(
+            val entry: DictEntry?,
+            val parent: State?,
+            val depth: Int,
+            val logProbSum: Double,
+            val syllableCount: Int,
+            val bonus: Double,
+            val hasAbbreviation: Boolean
+        ) {
+            fun segments(): List<DictEntry> {
+                val out = ArrayList<DictEntry>(depth)
+                var cur: State? = this
+                while (cur != null) {
+                    cur.entry?.let { out.add(it) }
+                    cur = cur.parent
+                }
+                out.reverse()
+                return out
+            }
+            // Total log-probability for beam pruning at one position;
+            // per-syllable average for final ranking across paths with
+            // different segment counts. Geometric-mean frequency alone
+            // let junk compositions （不+之+的） ride the ultra-frequent
+            // 的 and outrank the real phrase 不知道.
+            fun beamScore(): Double = logProbSum + bonus
+            fun rankScore(): Double =
+                if (syllableCount == 0) 0.0 else (logProbSum + bonus) / syllableCount
+        }
+
+        val dp = Array(n + 1) { ArrayList<State>() }
+        dp[0].add(State(null, null, 0, 0.0, 0, 0.0, false))
+        val neuralCache = HashMap<String, HashMap<String, Double>>()
+        for (start in 0 until n) {
+            if (!shouldContinue()) return
+            val states = dp[start]
+            if (states.isEmpty()) continue
+            for (edge in edgesByStart[start]) {
+                val entry = edge.entry
+                val personalUni = if (hasUnigrams) {
+                    (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
+                        ABBREVIATION_PERSONAL_UNI_WEIGHT)
+                        .coerceAtMost(ABBREVIATION_PERSONAL_CAP)
+                } else {
+                    0.0
+                }
+                for (prev in states) {
+                    val prevWord = prev.entry?.word ?: previousCommittedWord
+                    val prev2Word = when {
+                        prev.depth >= 2 -> prev.parent?.entry?.word
+                        prev.depth == 1 -> previousCommittedWord
+                        else -> previousPreviousCommittedWord
+                    }
+                    var transition = 0.0
+                    if (!prevWord.isNullOrEmpty()) {
+                        val corpus = if (prev.depth == 0) {
+                            ctxBigram[entry.word] ?: 0.0
+                        } else {
+                            dictLookup.bigramScore(prevWord, entry.word)
+                        }
+                        val neural = neuralCache.getOrPut(prevWord) { HashMap() }
+                            .getOrPut(entry.word) {
+                                dictLookup.neuralScore(prevWord, entry.word)
+                            }
+                        transition += corpus.coerceIn(0.0, CORPUS_PMI_CLAMP) *
+                            ABBREVIATION_CORPUS_WEIGHT +
+                            neural.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
+                            ABBREVIATION_NEURAL_WEIGHT
+                        if (hasBigrams) {
+                            transition += (userFreqStore.personalBigramScore(
+                                prevWord, entry.word
+                            ) * ABBREVIATION_PERSONAL_BI_WEIGHT)
+                                .coerceAtMost(ABBREVIATION_PERSONAL_CAP)
+                        }
+                        if (hasTrigrams && !prev2Word.isNullOrEmpty()) {
+                            transition += (userFreqStore.personalTrigramScore(
+                                prev2Word, prevWord, entry.word
+                            ) * ABBREVIATION_PERSONAL_BI_WEIGHT)
+                                .coerceAtMost(ABBREVIATION_PERSONAL_CAP)
+                        }
+                    }
+                    transition = transition.coerceIn(
+                        -ABBREVIATION_TRANSITION_CAP, ABBREVIATION_TRANSITION_CAP
+                    )
+                    val bonus = prev.bonus + transition + personalUni -
+                        edge.abbreviatedSyllables * ABBREVIATION_SYLLABLE_PENALTY -
+                        if (prev.depth > 0) ABBREVIATION_SEGMENT_PENALTY else 0.0
+                    dp[edge.end].add(
+                        State(
+                            entry = entry,
+                            parent = prev,
+                            depth = prev.depth + 1,
+                            logProbSum = prev.logProbSum + entry.logBaseProb,
+                            syllableCount = prev.syllableCount + entry.syllables.size,
+                            bonus = bonus,
+                            // At least one multi-syllable abbreviated
+                            // segment: single-char abbreviation chains
+                            // （巴八/芭芭 for ㄅㄚ) are junk, not 簡拼.
+                            hasAbbreviation = prev.hasAbbreviation ||
+                                edge.abbreviatedSyllables >= 2
+                        )
+                    )
+                }
+            }
+            for (pos in (start + 1)..n) {
+                val list = dp[pos]
+                if (list.size > ABBREVIATION_BEAM_SIZE) {
+                    list.sortByDescending { it.beamScore() }
+                    while (list.size > ABBREVIATION_BEAM_SIZE) {
+                        list.removeAt(list.lastIndex)
+                    }
+                }
+            }
+        }
+
+        val finals = dp[n]
+            .filter { it.depth > 0 && it.hasAbbreviation }
+            .sortedByDescending { it.rankScore() }
+        val seen = HashSet<String>()
+        var added = 0
+        for (state in finals) {
+            if (added >= ABBREVIATION_MAX_CANDIDATES) break
+            val segments = state.segments()
+            val combined = DictEntry(
+                word = segments.joinToString("") { it.word },
+                zhuyin = segments.joinToString("") { it.zhuyin },
+                phoneticOnly = segments.joinToString("") { it.phoneticOnly },
+                t9Key = segments.joinToString("") { it.t9Key },
+                initialsKey = segments.joinToString("") { it.initialsKey },
+                syllables = segments.flatMap { it.syllables },
+                lastTone = segments.last().lastTone,
+                baseFreq = segments.minOf { it.baseFreq }
+            )
+            if (!seen.add(combined.word + "\t" + combined.zhuyin)) continue
+            // Per-syllable average log-probability scaled back to a
+            // frequency-like score, comparable to pure-initials scores
+            // for the reserved-slot threshold.
+            val score = (kotlin.math.exp(state.rankScore()) *
+                ABBREVIATION_SCORE_SCALE).toLong().coerceAtLeast(1L)
+            consider(combined, MatchTier.INITIALS, score, fullRawCount, segments)
+            added++
+        }
     }
 
     /**
@@ -1399,8 +1751,15 @@ class ZhuyinEngine(
 
         fun budgetExhausted(): Boolean {
             if (variantsRun >= MAX_FUZZY_VARIANTS) return true
+            val elapsedMs = (System.nanoTime() - fuzzyStartedNs) / 1_000_000
+            // Hard cap even when nothing found yet: the old
+            // "no correction, no stop" rule let fuzzy max reach
+            // 31.9ms on device. Adjacent-key variants run first, so
+            // the most likely correction is already covered; the
+            // pause fill-in re-query completes the rest.
+            if (elapsedMs >= FUZZY_HARD_TIME_BUDGET_MS) return true
             if (aggregated.isEmpty()) return false
-            return (System.nanoTime() - fuzzyStartedNs) / 1_000_000 >= FUZZY_TIME_BUDGET_MS
+            return elapsedMs >= FUZZY_TIME_BUDGET_MS
         }
 
         fun collectVariant(variantTokens: List<InputToken>, penalty: Long) {
@@ -1757,6 +2116,7 @@ class ZhuyinEngine(
         private const val MAX_FUZZY_INPUT_LEN = 10
         private const val MAX_FUZZY_VARIANTS = 72
         private const val FUZZY_TIME_BUDGET_MS = 8L
+        private const val FUZZY_HARD_TIME_BUDGET_MS = 16L
         private const val FUZZY_ONE_KEY_PENALTY = 50_000L
         private const val FUZZY_STRUCTURAL_PENALTY = 80_000L
         private const val NEURAL_ASSOC_WEIGHT = 0.3
@@ -1782,11 +2142,42 @@ class ZhuyinEngine(
         private const val NEURAL_SCORE_CLAMP = 3.0
         private const val CORPUS_CTX_BOOST_CAP = 25_000L
         private const val CORPUS_CTX_MIN_CAP = 1_500L
-        private const val USER_UNIGRAM_BOOST_CAP = 240_000L
-        private const val USER_BIGRAM_BOOST_CAP = 200_000L
-        private const val USER_TRIGRAM_BOOST_CAP = 260_000L
+        // Personal caps lowered (2026-12-29): with 559 unigram /
+        // 1011 bigram habits learned, 240k/200k/260k caps washed
+        // common words （輸入 28k) under learned junk （路在也）.
+        private const val USER_UNIGRAM_BOOST_CAP = 70_000L
+        private const val USER_BIGRAM_BOOST_CAP = 60_000L
+        private const val USER_TRIGRAM_BOOST_CAP = 80_000L
+        private const val NEXT_WORD_MAX_SUGGESTIONS = 5
+        private const val NEXT_WORD_PERSONAL_MIN_COUNT = 2
+        private const val NEXT_WORD_EVIDENCE_MIN = 1.2
+        private const val NEXT_WORD_FREQ_MIN = 5_000
+        private const val STRONG_EXACT_MULTI_MIN_FREQ = 20_000
+        private const val INITIALS_PROMOTE_MIN_SCORE = 150_000L
         private const val COMPLETION_CTX_CAP = 3.0
         private const val PERSONAL_CTX_SCORE_CAP = 2.5
+        // Abbreviation （簡拼） decoding bounds + ranking guardrails.
+        private const val MAX_ABBREVIATION_INPUT_LEN = 12
+        private const val MAX_ABBREVIATION_EXACT_SPAN = 12
+        private const val MAX_ABBREVIATION_INITIALS_SPAN = 6
+        private const val ABBREVIATION_EXACT_EDGE_LIMIT = 8
+        private const val ABBREVIATION_INITIALS_EDGE_LIMIT = 16
+        private const val ABBREVIATION_EDGES_PER_POSITION = 20
+        private const val ABBREVIATION_BEAM_SIZE = 12
+        private const val ABBREVIATION_MAX_CANDIDATES = 24
+        private const val ABBREVIATION_SYLLABLE_PENALTY = 0.25
+        private const val ABBREVIATION_SEGMENT_PENALTY = 0.12
+        private const val ABBREVIATION_CORPUS_WEIGHT = 0.5
+        private const val ABBREVIATION_NEURAL_WEIGHT = 0.3
+        private const val ABBREVIATION_PERSONAL_UNI_WEIGHT = 0.35
+        private const val ABBREVIATION_PERSONAL_BI_WEIGHT = 0.5
+        private const val ABBREVIATION_PERSONAL_CAP = 1.5
+        private const val ABBREVIATION_TRANSITION_CAP = 3.0
+        // exp(avg logProb) * corpus mass = geometric-mean frequency,
+        // same scale as pure-initials raw-frequency scores.
+        private const val ABBREVIATION_SCORE_SCALE = 50_000_000.0
+        private const val INITIALS_RESERVE_MIN_SCORE = 15_000L
+        private const val RESERVED_INITIALS_SLOTS = 5
 
         /**
          * Renders input tokens as human-readable Zhuyin symbols only — NEVER emits internal

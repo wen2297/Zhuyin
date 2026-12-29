@@ -243,6 +243,7 @@ class ViterbiDecoder(
             lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
         }
         val neuralScoreCache = HashMap<String, HashMap<String, Double>>()
+        val bigramScoreCache = HashMap<String, HashMap<String, Double>>()
 
         for (start in 0 until n) {
             // Rapid typing: a stale decode aborts between positions
@@ -250,6 +251,10 @@ class ViterbiDecoder(
             if (!shouldContinue()) return emptyList()
             val states = dp[start]
             if (states.isEmpty()) continue
+            if (states.size > beamSize) {
+                states.sortByDescending { it.score }
+                while (states.size > beamSize) states.removeAt(states.lastIndex)
+            }
             val maxEnd = minOf(n, start + maxEdgeLen)
 
             for (end in (start + 1)..maxEnd) {
@@ -282,7 +287,7 @@ class ViterbiDecoder(
                     } else {
                         0.0
                     }
-                    val nodeScore = entry.logBaseProb + wordLenBonus + unigramBoost
+                    val nodeScore = entry.logBaseProb + wordLenBonus
 
                     val target = dp[end]
                     for (prev in states) {
@@ -296,17 +301,23 @@ class ViterbiDecoder(
                             else -> previousPreviousCommittedWord
                         }
                         var bigramBoost = 0.0
+                        // Total personal influence per transition is
+                        // capped as a whole: uni+bi+tri each capped at
+                        // 6.0 let learned junk add up to +18 log units
+                        // and wash out common words （輸入 -> 路在也）.
+                        var personalBoost = unigramBoost
                         if (!prevWord.isNullOrEmpty()) {
                             if (userFreqStore.hasBigrams) {
-                                bigramBoost += (userFreqStore.personalBigramScore(
+                                personalBoost += (userFreqStore.personalBigramScore(
                                     prevWord, entry.word
                                 ) * USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                             }
                             if (!prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
-                                bigramBoost += (userFreqStore.personalTrigramScore(
+                                personalBoost += (userFreqStore.personalTrigramScore(
                                     prev2Word, prevWord, entry.word
                                 ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                             }
+                            bigramBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
                             // Guardrails: corpus/model terms are clamped so
                             // big-data statistics rerank plausible segments
                             // without washing out common-word readings.
@@ -314,14 +325,19 @@ class ViterbiDecoder(
                             // (no SQL, no key-string allocation per
                             // transition); only the neural dot product is
                             // cached, keyed without building a pair string.
-                            bigramBoost += lookup.bigramScore(prevWord, entry.word)
-                                .coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT
+                            bigramBoost += bigramScoreCache
+                                .getOrPut(prevWord) { HashMap() }
+                                .getOrPut(entry.word) {
+                                    lookup.bigramScore(prevWord, entry.word)
+                                }.coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT
                             bigramBoost += neuralScoreCache
                                 .getOrPut(prevWord) { HashMap() }
                                 .getOrPut(entry.word) {
                                     lookup.neuralScore(prevWord, entry.word)
                                 }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
                                 NEURAL_WEIGHT
+                        } else {
+                            bigramBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
                         }
                         target.add(
                             BeamState(entry, prev, prev.depth + 1, prev.score + nodeScore + bigramBoost)
@@ -332,11 +348,14 @@ class ViterbiDecoder(
                 }
             }
 
-            // Prune reachable forward states at each step to bound runtime and memory
+            // Bound forward lists without re-sorting every position on
+            // every step (viterbi tail): only trim lists that grew
+            // well past the beam; each position is pruned to beamSize
+            // once, when it becomes the current start.
             val pruneEnd = minOf(n, start + maxEdgeLen)
             for (pos in (start + 1)..pruneEnd) {
                 val list = dp[pos]
-                if (list.size > beamSize) {
+                if (list.size > beamSize * 4) {
                     list.sortByDescending { it.score }
                     while (list.size > beamSize) list.removeAt(list.lastIndex)
                 }
@@ -401,5 +420,6 @@ class ViterbiDecoder(
         private const val CORPUS_PMI_CLAMP = 4.0
         private const val NEURAL_SCORE_CLAMP = 3.0
         private const val PERSONAL_SCORE_CAP = 6.0
+        private const val PERSONAL_TOTAL_CAP = 4.0
     }
 }
