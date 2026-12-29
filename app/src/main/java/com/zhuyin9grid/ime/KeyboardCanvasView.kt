@@ -330,16 +330,21 @@ class KeyboardCanvasView @JvmOverloads constructor(
         val textToDraw = labelOverride ?: key.label
         textPaint.color = textColor
         textPaint.textSize = spToPx(if (labelOverride != null) 12.5f else key.textSizeSp)
-        val fm = textPaint.fontMetrics
         val hasSub = labelOverride == null && !key.subLabel.isNullOrEmpty()
+        // 20-key phonetic keys: bold primary; single-symbol keys (ㄦ/ㄖ/ㄥ) match.
+        val big20Bold = isBig20Mode && labelOverride == null &&
+            key.role == KeyRole.PRIMARY && (hasSub || textToDraw.length == 1)
+        textPaint.typeface = if (big20Bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        val fm = textPaint.fontMetrics
         if (isBig20Mode && hasSub) {
-            // 20-key two-symbol keys: primary centered in the upper half,
-            // secondary centered directly below it in the lower half.
+            // 20-key two-symbol keys: bold primary centered in the upper half,
+            // regular calm-blue secondary centered directly below it.
             val primaryCenterY = r.top + r.height() * 0.36f + topOffset
             val primaryBaselineY = primaryCenterY - (fm.ascent + fm.descent) / 2f
             canvas.drawText(textToDraw, r.centerX(), primaryBaselineY, textPaint)
             subTextPaint.textAlign = Paint.Align.CENTER
-            subTextPaint.color = (textColor and 0x00FFFFFF) or (0xC7 shl 24)
+            subTextPaint.typeface = Typeface.DEFAULT
+            subTextPaint.color = if (palette.isLight) 0xFF2B5F9E.toInt() else 0xFF82B1FF.toInt()
             subTextPaint.textSize = spToPx(key.textSizeSp * 0.62f)
             val sfm = subTextPaint.fontMetrics
             val secondaryCenterY = r.top + r.height() * 0.76f + topOffset
@@ -360,6 +365,9 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 canvas.drawText(key.subLabel!!, subX, subY, subTextPaint)
             }
         }
+        // Reset shared paints so other modes/keys are unaffected.
+        textPaint.typeface = Typeface.DEFAULT
+        subTextPaint.typeface = Typeface.DEFAULT
     }
 
     override fun onDraw(canvas: Canvas) {

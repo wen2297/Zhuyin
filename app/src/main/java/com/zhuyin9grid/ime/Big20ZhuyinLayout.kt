@@ -6,18 +6,19 @@ package com.zhuyin9grid.ime
  * symbols with zero duplicates and zero omissions.
  *
  * Grid layout:
- * - Row 1: ㄅㄚ | ㄉㄞ | ㄍㄐ | ㄓㄧ | ㄗㄢ | ˊ
- * - Row 2: ㄆㄛ | ㄊㄟ | ㄎㄑ | ㄔㄨ | ㄘㄣ | ˇ
- * - Row 3: ㄇㄜ | ㄋㄠ | ㄏㄒ | ㄕㄩ | ㄙㄤ | ˋ
- * - Row 4: ㄈㄝ | ㄌㄡ | ㄦ   | ㄖ   | ㄥ   | ˙
- * - Row 5: ?123 | 。， | 中/英 | 一聲 / 空白 | ⌫ | ↵
+ * - Row 1: ㄅㄚ | ㄉㄞ | ㄍㄐ | ㄓㄧ | ㄗㄢ | ⌫
+ * - Row 2: ㄆㄛ | ㄊㄟ | ㄎㄑ | ㄔㄨ | ㄘㄣ | ˊ
+ * - Row 3: ㄇㄜ | ㄋㄠ | ㄏㄒ | ㄕㄩ | ㄙㄤ | ˇ
+ * - Row 4: ㄈㄝ | ㄌㄡ | ㄦ   | ㄖ   | ㄥ   | ˋ
+ * - Row 5: ?123 | 。， | 中/英 | 一聲 / 空白 | ˙ | ↵
  */
 object Big20ZhuyinLayout {
 
     data class KeyCell(
         val keyCode: Char,
         val symbols: String,
-        val tone: ZhuyinTone? = null
+        val tone: ZhuyinTone? = null,
+        val isBackspace: Boolean = false
     ) {
         val isToneKey: Boolean get() = tone != null
         val primarySymbol: Char get() = symbols[0]
@@ -30,7 +31,7 @@ object Big20ZhuyinLayout {
         KeyCell('2', "ㄍㄐ"),
         KeyCell('3', "ㄓㄧ"),
         KeyCell('4', "ㄗㄢ"),
-        KeyCell('ˊ', "ˊ", ZhuyinTone.SECOND)
+        KeyCell('⌫', "⌫", isBackspace = true)
     )
 
     val ROW_2: List<KeyCell> = listOf(
@@ -39,7 +40,7 @@ object Big20ZhuyinLayout {
         KeyCell('7', "ㄎㄑ"),
         KeyCell('8', "ㄔㄨ"),
         KeyCell('9', "ㄘㄣ"),
-        KeyCell('ˇ', "ˇ", ZhuyinTone.THIRD)
+        KeyCell('ˊ', "ˊ", ZhuyinTone.SECOND)
     )
 
     val ROW_3: List<KeyCell> = listOf(
@@ -48,7 +49,7 @@ object Big20ZhuyinLayout {
         KeyCell('C', "ㄏㄒ"),
         KeyCell('D', "ㄕㄩ"),
         KeyCell('E', "ㄙㄤ"),
-        KeyCell('ˋ', "ˋ", ZhuyinTone.FOURTH)
+        KeyCell('ˇ', "ˇ", ZhuyinTone.THIRD)
     )
 
     val ROW_4: List<KeyCell> = listOf(
@@ -57,15 +58,18 @@ object Big20ZhuyinLayout {
         KeyCell('H', "ㄦ"),
         KeyCell('I', "ㄖ"),
         KeyCell('J', "ㄥ"),
-        KeyCell('˙', "˙", ZhuyinTone.NEUTRAL)
+        KeyCell('ˋ', "ˋ", ZhuyinTone.FOURTH)
     )
+
+    /** Neutral tone lives in Row 5 Col 5 (between Space and Enter), built by the service bottom row. */
+    val NEUTRAL_TONE_CELL: KeyCell = KeyCell('˙', "˙", ZhuyinTone.NEUTRAL)
 
     val ROWS: List<List<KeyCell>> = listOf(ROW_1, ROW_2, ROW_3, ROW_4)
 
     val ALL_PHONETIC_SLOTS: List<KeySlotSpec> = buildList(20) {
         for (row in ROWS) {
             for (cell in row) {
-                if (!cell.isToneKey) {
+                if (!cell.isToneKey && !cell.isBackspace) {
                     add(KeySlotSpec(cell.keyCode, cell.symbols))
                 }
             }

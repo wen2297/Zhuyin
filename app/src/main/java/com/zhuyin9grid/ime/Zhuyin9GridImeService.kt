@@ -3174,24 +3174,26 @@ class Zhuyin9GridImeService : InputMethodService() {
                 val left = c * (keyW + gapX)
                 result.add(
                     KeyboardCanvasView.CanvasKey(
-                        id = cell.keyCode.toString(),
-                        label = cell.primarySymbol.toString(),
-                        subLabel = cell.secondarySymbol?.toString(),
+                        id = if (cell.isBackspace) CANVAS_ID_BACK else cell.keyCode.toString(),
+                        label = if (cell.isBackspace) "" else cell.primarySymbol.toString(),
+                        subLabel = if (cell.isBackspace) null else cell.secondarySymbol?.toString(),
                         rect = android.graphics.RectF(left, top, left + keyW, bottom),
-                        role = if (cell.isToneKey) {
+                        role = if (cell.isToneKey || cell.isBackspace) {
                             KeyboardCanvasView.KeyRole.FUNCTION
                         } else {
                             KeyboardCanvasView.KeyRole.PRIMARY
                         },
                         textSizeSp = if (cell.isToneKey) 17.5f else 18.5f,
-                        flickSymbols = if (cell.symbols.length >= 2) cell.symbols else null,
-                        isCalibratable = !cell.isToneKey
+                        flickSymbols = if (!cell.isBackspace && cell.symbols.length >= 2) cell.symbols else null,
+                        iconRes = if (cell.isBackspace) R.drawable.ic_backspace else 0,
+                        isRepeatable = cell.isBackspace,
+                        isCalibratable = !cell.isToneKey && !cell.isBackspace
                     )
                 )
             }
         }
 
-        // Row 5 (Bottom): ?123 | 。， | 中/英 | 一聲 / 空白 | ⌫ | ↵
+        // Row 5 (Bottom): ?123 | 。， | 中/英 | 一聲 / 空白 | ˙ | ↵
         val bTop = 4 * (rowH + gapY)
         val bBottom = (bTop + rowH).coerceAtMost(heightPx.toFloat())
         val bottomGap = dpFloat(4)
@@ -3217,7 +3219,11 @@ class Zhuyin9GridImeService : InputMethodService() {
             Triple(CANVAS_ID_PUNCT, "。，", KeyboardCanvasView.KeyRole.FUNCTION),
             Triple(CANVAS_ID_LANG, getString(R.string.key_mode_zh_en), KeyboardCanvasView.KeyRole.FUNCTION),
             Triple(CANVAS_ID_SPACE, spaceLabel, spaceRole),
-            Triple(CANVAS_ID_BACK, "", KeyboardCanvasView.KeyRole.FUNCTION),
+            Triple(
+                Big20ZhuyinLayout.NEUTRAL_TONE_CELL.keyCode.toString(),
+                Big20ZhuyinLayout.NEUTRAL_TONE_CELL.primarySymbol.toString(),
+                KeyboardCanvasView.KeyRole.FUNCTION
+            ),
             Triple(CANVAS_ID_ENTER, "", KeyboardCanvasView.KeyRole.ACCENT)
         )
         var cursorX = 0f
@@ -3230,15 +3236,14 @@ class Zhuyin9GridImeService : InputMethodService() {
                     label = label,
                     rect = android.graphics.RectF(cursorX, bTop, cursorX + w, bBottom),
                     role = role,
-                    textSizeSp = if (id == CANVAS_ID_LANG) 13f else 13.5f,
+                    textSizeSp = when {
+                        id == CANVAS_ID_LANG -> 13f
+                        id == Big20ZhuyinLayout.NEUTRAL_TONE_CELL.keyCode.toString() -> 17.5f
+                        else -> 13.5f
+                    },
                     isSpacebar = (id == CANVAS_ID_SPACE),
                     flickSymbols = if (id == CANVAS_ID_PUNCT) "？。！、" else null,
-                    iconRes = when (id) {
-                        CANVAS_ID_BACK -> R.drawable.ic_backspace
-                        CANVAS_ID_ENTER -> enterIcon
-                        else -> 0
-                    },
-                    isRepeatable = (id == CANVAS_ID_BACK)
+                    iconRes = if (id == CANVAS_ID_ENTER) enterIcon else 0
                 )
             )
             cursorX += w + bottomGap

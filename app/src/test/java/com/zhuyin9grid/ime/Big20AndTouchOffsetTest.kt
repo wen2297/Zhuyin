@@ -34,14 +34,56 @@ class Big20AndTouchOffsetTest {
                 ZhuyinLayoutPreset.isValidKeyCode(slot.keyCode)
             )
         }
-        // Verify all 4 tone keys are present in column 5
-        val tones = Big20ZhuyinLayout.ROWS.mapNotNull { it.last().tone }.toSet()
+        // Tones ˊˇˋ sit in rows 2-4 col 6; neutral ˙ lives in row 5 (NEUTRAL_TONE_CELL)
+        val tones = Big20ZhuyinLayout.ROWS.mapNotNull { it.last().tone }.toSet() +
+            Big20ZhuyinLayout.NEUTRAL_TONE_CELL.tone!!
         assertEquals(
             setOf(ZhuyinTone.SECOND, ZhuyinTone.THIRD, ZhuyinTone.FOURTH, ZhuyinTone.NEUTRAL),
             tones
         )
         // Verify NINE_GRID_PRESETS excludes BIG_20_INTUITIVE
         assertFalse(ZhuyinLayoutPreset.NINE_GRID_PRESETS.contains(ZhuyinLayoutPreset.BIG_20_INTUITIVE))
+    }
+
+    @Test
+    fun big20LayoutInvariantsBackspaceTopRightAndTonePositions() {
+        val rows = Big20ZhuyinLayout.ROWS
+        // 4 phonetic rows x 6 keys; row 5 is built by the service (6 keys incl. neutral tone)
+        assertEquals(4, rows.size)
+        for (row in rows) assertEquals(6, row.size)
+        // Backspace exactly once, at row 1 col 6 (0,5)
+        val backspaces = rows.flatMapIndexed { r, row ->
+            row.mapIndexedNotNull { c, cell -> if (cell.isBackspace) r to c else null }
+        }
+        assertEquals(listOf(0 to 5), backspaces)
+        // Each tone exactly once at its specified position
+        val tonePositions = rows.flatMapIndexed { r, row ->
+            row.mapIndexedNotNull { c, cell -> cell.tone?.let { it to (r to c) } }
+        }.toMap() + (Big20ZhuyinLayout.NEUTRAL_TONE_CELL.tone!! to (4 to 4))
+        assertEquals(
+            mapOf(
+                ZhuyinTone.SECOND to (1 to 5),
+                ZhuyinTone.THIRD to (2 to 5),
+                ZhuyinTone.FOURTH to (3 to 5),
+                ZhuyinTone.NEUTRAL to (4 to 4)
+            ),
+            tonePositions
+        )
+        // Symbol pairings unchanged, enumerated exhaustively
+        assertEquals(
+            listOf(
+                "ㄅㄚ", "ㄉㄞ", "ㄍㄐ", "ㄓㄧ", "ㄗㄢ",
+                "ㄆㄛ", "ㄊㄟ", "ㄎㄑ", "ㄔㄨ", "ㄘㄣ",
+                "ㄇㄜ", "ㄋㄠ", "ㄏㄒ", "ㄕㄩ", "ㄙㄤ",
+                "ㄈㄝ", "ㄌㄡ", "ㄦ", "ㄖ", "ㄥ"
+            ),
+            Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.map { it.symbols }
+        )
+        // No duplicate keyCodes among phonetic keys; backspace/tone codes disjoint from them
+        val phoneticCodes = Big20ZhuyinLayout.ALL_PHONETIC_SLOTS.map { it.keyCode }
+        assertEquals(phoneticCodes.size, phoneticCodes.toSet().size)
+        assertFalse('⌫' in phoneticCodes)
+        for (tone in listOf('ˊ', 'ˇ', 'ˋ', '˙')) assertFalse(tone in phoneticCodes)
     }
 
     @Test
