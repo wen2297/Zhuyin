@@ -515,7 +515,13 @@ class Zhuyin9GridImeService : InputMethodService() {
                 engine.setLayout(initialLayout)
                 prefs.dictLoadedCount = dictStore.totalCount()
                 prefs.dictLastError = dictStore.lastError
-                val desired = prefs.layoutPreset
+                // Must be the effective decoder layout, not the saved
+                // nine-grid preset: in 21-key mode comparing against the
+                // preset always mismatches and rebuildEngineIndexAsync
+                // would switch the decoder (and dict column) back to the
+                // nine-grid layout, making 21-key codes like 'K' (ㄖ/ㄥ)
+                // decode to nothing.
+                val desired = effectiveDecoderLayout()
                 if (engine.currentLayout != desired) {
                     rebuildEngineIndexAsync(desired)
                 } else if (inputTokens.isNotEmpty()) {
@@ -601,11 +607,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun effectiveDecoderLayout(): ZhuyinLayoutPreset =
-        if (prefs.inputKeyboardMode == InputKeyboardMode.BIG_20) {
-            ZhuyinLayoutPreset.BIG_20_INTUITIVE
-        } else {
-            activeLayoutPreset
-        }
+        ZhuyinEngineHolder.effectiveDecoderLayout(
+            prefs.inputKeyboardMode, activeLayoutPreset
+        )
 
     private fun applyLayoutPresetLive(newPreset: ZhuyinLayoutPreset) {
         if (newPreset == activeLayoutPreset && engine.currentLayout == effectiveDecoderLayout()) {
@@ -622,7 +626,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         lastClearedTokens = emptyList()
         clearComposingState(updateConnection = true)
         bindMainGridSlots(newPreset)
-        rebuildEngineIndexAsync(newPreset)
+        // Rebuild the effective decoder layout: in 21-key mode a nine-grid
+        // preset change must not rebind the decoder/dict column to that
+        // preset (21-key codes would stop decoding).
+        rebuildEngineIndexAsync(effectiveDecoderLayout())
         rootView?.requestLayout()
     }
 

@@ -69,10 +69,30 @@ object ZhuyinEngineHolder {
             val userStore = getUserStore(appCtx)
             return ZhuyinEngine(
                 userFreqStore = userStore,
-                initialLayout = prefs.layoutPreset,
+                initialLayout = effectiveDecoderLayout(
+                    prefs.inputKeyboardMode, prefs.layoutPreset
+                ),
                 dictLookup = dictStore
             ).also { engineInstance = it }
         }
+    }
+
+    /**
+     * The layout the decoder must use for [mode]. In 21-key (BIG_20) mode
+     * this is always [ZhuyinLayoutPreset.BIG_20_INTUITIVE], regardless of
+     * the saved nine-grid [nineGridPreset]: decoding 21-key codes (incl.
+     * the 21st key 'K' = ㄖ/ㄥ) with a nine-grid layout matches nothing
+     * and surfaces as raw primary symbols with no candidates. Every code
+     * path that (re)binds the engine or the dict grid column must go
+     * through here instead of using the nine-grid preset directly.
+     */
+    fun effectiveDecoderLayout(
+        mode: InputKeyboardMode,
+        nineGridPreset: ZhuyinLayoutPreset
+    ): ZhuyinLayoutPreset = if (mode == InputKeyboardMode.BIG_20) {
+        ZhuyinLayoutPreset.BIG_20_INTUITIVE
+    } else {
+        nineGridPreset
     }
 
     /**
@@ -80,9 +100,14 @@ object ZhuyinEngineHolder {
      */
     fun layoutMetaId(preset: ZhuyinLayoutPreset): String = when (preset) {
         ZhuyinLayoutPreset.HTC_TOUCHPAL_11 -> "HTC_11"
-        // 21-key pairing change: new meta id forces a fresh dict encoding column;
-        // the old 20-key column is abandoned, prefValue stays "big_20_intuitive".
-        ZhuyinLayoutPreset.BIG_20_INTUITIVE -> "BIG_21_V2"
+        // 21-key pairing change: new meta id forces a fresh dict encoding
+        // column; old columns are abandoned, prefValue stays
+        // "big_20_intuitive". V3 (2026-12-29): the first 21-key build
+        // could leave devices with a grid_code_big_21_v2 column created
+        // while the decoder was mis-bound to the nine-grid preset, so
+        // force one clean rebuild under a new column name. Personal
+        // learning (user_lexicon.json) is untouched.
+        ZhuyinLayoutPreset.BIG_20_INTUITIVE -> "BIG_21_V3"
         else -> preset.prefValue.uppercase()
     }
 }
