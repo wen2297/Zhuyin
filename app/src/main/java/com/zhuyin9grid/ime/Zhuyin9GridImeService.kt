@@ -3039,7 +3039,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         canvasFullZhuyin?.let { canvas ->
             val mode = prefs.inputKeyboardMode
-            canvas.isBig20Mode = (mode == InputKeyboardMode.BIG_20)
             canvas.canvasModeTag = mode.badgeLabel
             canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
             canvas.rebuildLayout()
@@ -3067,7 +3066,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
         canvas.touchOffsetCalibrator = touchOffsetCalibrator
         canvas.learningAllowedProvider = { learningAllowed }
-        canvas.isBig20Mode = (initKbMode == InputKeyboardMode.BIG_20)
         canvas.canvasModeTag = initKbMode.badgeLabel
         canvas.spacebarSwipeMode = prefs.spacebarSwipeMode
         canvas.spacebarSwitchTargetLabel = getString(R.string.key_switch_to_en)
@@ -3080,11 +3078,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                         commitComposingTopIfNeeded()
                         switchMode(KeyboardMode.SYMBOLS)
                     }
-                    CANVAS_ID_PUNCT, CANVAS_ID_PUNCT_COMMA -> {
+                    CANVAS_ID_PUNCT -> {
                         commitComposingTopIfNeeded { commitPlainText("，") }
-                    }
-                    CANVAS_ID_PUNCT_PERIOD -> {
-                        commitComposingTopIfNeeded { commitPlainText("。") }
                     }
                     CANVAS_ID_LANG -> {
                         commitComposingTopIfNeeded()
@@ -3098,11 +3093,6 @@ class Zhuyin9GridImeService : InputMethodService() {
                         val tone = FullZhuyinLayout.TONE_CHAR_TO_ENUM[ch]
                         when {
                             tone != null -> onToneKeyTapped(tone)
-                            prefs.inputKeyboardMode == InputKeyboardMode.BIG_20 -> {
-                                if (ZhuyinLayoutPreset.isValidKeyCode(ch)) {
-                                    onKeyCodeTapped(ch)
-                                }
-                            }
                             ZhuyinLayout.isZhuyinSymbol(ch) -> onExactSymbolChosen(ch)
                         }
                     }
@@ -3152,117 +3142,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
 
         canvas.setLayoutProvider { widthPx, heightPx ->
-            if (prefs.inputKeyboardMode == InputKeyboardMode.BIG_20) {
-                computeBig20ZhuyinCanvasKeys(widthPx, heightPx)
-            } else {
-                computeFullZhuyinCanvasKeys(widthPx, heightPx)
-            }
+            computeFullZhuyinCanvasKeys(widthPx, heightPx)
         }
         canvas.rebuildLayout()
         fullZhuyinRows.add(canvas)
         updateEnterKeyIcons()
-    }
-
-    private fun computeBig20ZhuyinCanvasKeys(
-        widthPx: Int,
-        heightPx: Int
-    ): List<KeyboardCanvasView.CanvasKey> {
-        if (widthPx <= 0 || heightPx <= 0) return emptyList()
-        val gapX = dpFloat(4)
-        val gapY = dpFloat(5)
-        val rowH = ((heightPx - gapY * 4f) / 5f).coerceAtLeast(1f)
-        val result = ArrayList<KeyboardCanvasView.CanvasKey>(30)
-
-        for (r in Big20ZhuyinLayout.ROWS.indices) {
-            val rowCells = Big20ZhuyinLayout.ROWS[r]
-            val top = r * (rowH + gapY)
-            val bottom = top + rowH
-            val totalGap = gapX * (rowCells.size - 1)
-            val keyW = (widthPx - totalGap) / rowCells.size.toFloat()
-            for (c in rowCells.indices) {
-                val cell = rowCells[c]
-                val left = c * (keyW + gapX)
-                result.add(
-                    KeyboardCanvasView.CanvasKey(
-                        id = when {
-                            cell.isBackspace -> CANVAS_ID_BACK
-                            cell.punctuation == "，" -> CANVAS_ID_PUNCT_COMMA
-                            cell.punctuation == "。" -> CANVAS_ID_PUNCT_PERIOD
-                            else -> cell.keyCode.toString()
-                        },
-                        label = if (cell.isBackspace) "" else cell.primarySymbol.toString(),
-                        subLabel = if (cell.isBackspace || cell.isPunctuationKey) {
-                            null
-                        } else {
-                            cell.secondarySymbol?.toString()
-                        },
-                        rect = android.graphics.RectF(left, top, left + keyW, bottom),
-                        role = if (cell.isToneKey || cell.isBackspace || cell.isPunctuationKey) {
-                            KeyboardCanvasView.KeyRole.FUNCTION
-                        } else {
-                            KeyboardCanvasView.KeyRole.PRIMARY
-                        },
-                        textSizeSp = if (cell.isToneKey || cell.isPunctuationKey) 17.5f else 18.5f,
-                        flickSymbols = if (!cell.isBackspace && !cell.isPunctuationKey &&
-                            cell.symbols.length >= 2
-                        ) {
-                            cell.symbols
-                        } else {
-                            null
-                        },
-                        iconRes = if (cell.isBackspace) R.drawable.ic_backspace else 0,
-                        isRepeatable = cell.isBackspace,
-                        isCalibratable = !cell.isToneKey && !cell.isBackspace && !cell.isPunctuationKey
-                    )
-                )
-            }
-        }
-
-        // Row 5 (Bottom): ?123 | 中/英 | 一聲 / 空白 (extra wide) | ↵
-        val bTop = 4 * (rowH + gapY)
-        val bBottom = (bTop + rowH).coerceAtMost(heightPx.toFloat())
-        val bottomGap = dpFloat(4)
-        val weights = floatArrayOf(1.2f, 1.2f, 3.2f, 1.4f)
-        val weightSum = weights.sum()
-        val availW = (widthPx - bottomGap * (weights.size - 1)).coerceAtLeast(1f)
-        val enterIcon = currentEnterIconRes()
-        val composing = inputTokens.isNotEmpty()
-        val trailingTone = trailingToneAnchor()
-        val spaceLabel = when {
-            !composing -> getString(R.string.key_space)
-            trailingTone == ZhuyinTone.FIRST -> getString(R.string.key_confirm_top)
-            else -> getString(R.string.key_first_tone)
-        }
-        val spaceRole = if (composing && trailingTone == ZhuyinTone.FIRST) {
-            KeyboardCanvasView.KeyRole.SELECTED
-        } else {
-            KeyboardCanvasView.KeyRole.PRIMARY
-        }
-
-        val bottomSpecs = listOf(
-            Triple(CANVAS_ID_123, getString(R.string.key_mode_num_q), KeyboardCanvasView.KeyRole.FUNCTION),
-            Triple(CANVAS_ID_LANG, getString(R.string.key_mode_zh_en), KeyboardCanvasView.KeyRole.FUNCTION),
-            Triple(CANVAS_ID_SPACE, spaceLabel, spaceRole),
-            Triple(CANVAS_ID_ENTER, "", KeyboardCanvasView.KeyRole.ACCENT)
-        )
-        var cursorX = 0f
-        for (i in bottomSpecs.indices) {
-            val (id, label, role) = bottomSpecs[i]
-            val w = availW * (weights[i] / weightSum)
-            result.add(
-                KeyboardCanvasView.CanvasKey(
-                    id = id,
-                    label = label,
-                    rect = android.graphics.RectF(cursorX, bTop, cursorX + w, bBottom),
-                    role = role,
-                    textSizeSp = if (id == CANVAS_ID_LANG) 13f else 13.5f,
-                    isSpacebar = (id == CANVAS_ID_SPACE),
-                    iconRes = if (id == CANVAS_ID_ENTER) enterIcon else 0
-                )
-            )
-            cursorX += w + bottomGap
-        }
-        return result
     }
 
     private fun computeFullZhuyinCanvasKeys(
@@ -5032,8 +4916,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         private const val SPACE_SCRUB_HOLD_MS = 260L
         private const val CANVAS_ID_123 = "__123__"
         private const val CANVAS_ID_PUNCT = "__punct__"
-        private const val CANVAS_ID_PUNCT_COMMA = "__punct_comma__"
-        private const val CANVAS_ID_PUNCT_PERIOD = "__punct_period__"
         private const val CANVAS_ID_LANG = "__lang__"
         private const val CANVAS_ID_SPACE = "__space__"
         private const val CANVAS_ID_BACK = "__back__"

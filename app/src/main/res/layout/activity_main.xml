@@ -524,7 +524,7 @@
                     android:text="@string/btn_reset_touch_offset"
                     android:textSize="12sp" />
 
-                <!-- 輸入模式三選一：九宮格 / 20 鍵直覺大鍵盤 / 41 鍵全鍵盤 -->
+                <!-- 輸入模式二選一：九宮格 / 41 鍵全鍵盤 -->
                 <TextView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -558,14 +558,6 @@
                         android:text="@string/input_mode_9grid"
                         android:textSize="12sp" />
 
-                    <com.google.android.material.button.MaterialButton
-                        android:id="@+id/btn_mode_big20"
-                        style="?attr/materialButtonOutlinedStyle"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="@string/input_mode_big20"
-                        android:textSize="12sp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btn_mode_41full"

@@ -45,18 +45,18 @@ enum class SpacebarSwipeMode(val prefValue: String) {
 
 enum class InputKeyboardMode(val prefValue: String, val badgeLabel: String) {
     NINE_GRID("nine_grid", "9格"),
-    BIG_20("big_20", "21鍵"),
     FULL_41("full_41", "41鍵");
 
     fun next(): InputKeyboardMode = when (this) {
-        NINE_GRID -> BIG_20
-        BIG_20 -> FULL_41
+        NINE_GRID -> FULL_41
         FULL_41 -> NINE_GRID
     }
 
     companion object {
         val DEFAULT: InputKeyboardMode = NINE_GRID
 
+        // Legacy values (e.g. removed "big_20" 20/21-key mode) fall back
+        // to nine-grid instead of crashing.
         fun fromPrefValue(value: String?): InputKeyboardMode =
             entries.firstOrNull { it.prefValue == value } ?: DEFAULT
     }

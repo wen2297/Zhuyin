@@ -8,7 +8,7 @@ import kotlin.math.abs
 
 /**
  * Pure-JVM per-key thumb touch-offset estimator using exponential moving average (EMA).
- * Tracks `(offsetX, offsetY)` in dp keyed by `"$modeKey:$keyId"` (e.g. `"20鍵:0"`).
+ * Tracks `(offsetX, offsetY)` in dp keyed by `"$modeKey:$keyId"` (e.g. `"41鍵:0"`).
  */
 class TouchOffsetModel(
     private val alpha: Float = ALPHA,

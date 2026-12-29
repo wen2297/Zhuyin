@@ -1,7 +1,7 @@
 package com.zhuyin9grid.ime
 
 /**
- * Defines all 5 supported 9-grid Zhuyin keypad groupings (4 low-collision mixed
+ * Defines all 6 supported 9-grid Zhuyin keypad groupings (4 low-collision mixed
  * initial/final layouts inspired by SwiftKey / HTC / TouchPal / Samsung / 0c,
  * plus the traditional 10-group layout).
  *
@@ -134,19 +134,10 @@ enum class ZhuyinLayoutPreset(
             KeySlotSpec('0', "ㄧㄨㄩㄦ"),
             null
         )
-    ),
-    BIG_20_INTUITIVE(
-        prefValue = "big_20_intuitive",
-        displayName = "21 鍵直覺大鍵盤（粗拇指推薦）",
-        subtitle = "7×4 聲母上・韻母下 · 零撞音率 98.6% · 上滑精準出第二符",
-        gridSlots = Big20ZhuyinLayout.ALL_PHONETIC_SLOTS
     );
 
     val isElevenKeyLayout: Boolean
         get() = gridSlots.size == 11 && gridSlots.getOrNull(10) != null
-
-    val isBig20Layout: Boolean
-        get() = this == BIG_20_INTUITIVE
 
     val keyToSymbols: Map<Char, String> = linkedMapOf<Char, String>().apply {
         for (slot in gridSlots) {
@@ -207,11 +198,10 @@ enum class ZhuyinLayoutPreset(
 
         fun keyCodeToBranchIndex(code: Char): Int = when (code) {
             in '0'..'9' -> code - '0'
-            in 'A'..'K' -> 10 + (code - 'A')
-            in 'a'..'k' -> 10 + (code - 'a')
+            code == 'A' || code == 'a' -> 10
             else -> -1
         }
 
-        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 21
+        fun isValidKeyCode(code: Char): Boolean = keyCodeToBranchIndex(code) in 0 until 11
     }
 }

@@ -965,22 +965,10 @@ class ZhuyinEngineTest {
         assertTrue("Expected 先在 ($idxXianZai) before 先載 ($idxZaiLoadJunk) in $words", idxXianZai in 0 until idxZaiLoadJunk)
     }
 
-    /**
-     * Regression (2026-12-29, device): in 21-key mode tapping [ㄖ/ㄥ] then
-     * [ㄑ/ㄨ] showed raw "ㄖㄑ" with no candidates. Root cause was the IME
-     * service switching the decoder back to the saved nine-grid preset after
-     * startup, so key code 'K' (21st key) matched nothing in that layout's
-     * dict column. The decoder layout must be derived from the keyboard
-     * mode, never from the nine-grid preset alone.
-     */
+    /** Decoder layout is always the saved nine-grid preset, both modes. */
     @Test
-    fun effectiveDecoderLayoutIgnoresNineGridPresetInBig20Mode() {
+    fun effectiveDecoderLayoutAlwaysUsesNineGridPreset() {
         for (preset in ZhuyinLayoutPreset.entries) {
-            assertEquals(
-                "BIG_20 mode must always decode with the 21-key layout (preset=$preset)",
-                ZhuyinLayoutPreset.BIG_20_INTUITIVE,
-                ZhuyinEngineHolder.effectiveDecoderLayout(InputKeyboardMode.BIG_20, preset)
-            )
             assertEquals(
                 preset,
                 ZhuyinEngineHolder.effectiveDecoderLayout(InputKeyboardMode.NINE_GRID, preset)
@@ -993,8 +981,8 @@ class ZhuyinEngineTest {
     }
 
     @Test
-    fun big21KeyDecodesRuAndOther21stKeySyllablesThroughEngine() {
-        val preset = ZhuyinLayoutPreset.BIG_20_INTUITIVE
+    fun nineGridDecodesRuAndOtherSyllablesThroughEngine() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
         val hits = listOf(
             DictHit("如", "ㄖㄨˊ", 300_000),
             DictHit("入", "ㄖㄨˋ", 290_000),
@@ -1011,9 +999,7 @@ class ZhuyinEngineTest {
             initialLayout = preset,
             dictLookup = FakeDictLookup(hits, preset)
         )
-        // [ㄖ/ㄥ] (key K, the 21st key) + [ㄑ/ㄨ] (key 9) must decode ㄖㄨ
-        assertEquals("K9", preset.encodeZhuyin("ㄖㄨ"))
-        val ru = engine.queryKeyCodes("K9")
+        val ru = engine.queryKeyCodes(preset.encodeZhuyin("ㄖㄨ"))
         assertTrue("ㄖㄨ readings must not be empty: ${ru.readings}", ru.readings.isNotEmpty())
         assertTrue(
             "Expected ㄖㄨˊ reading, got ${ru.readings}",
@@ -1021,19 +1007,16 @@ class ZhuyinEngineTest {
         )
         val ruWords = ru.candidates.map { it.entry.word }.toSet()
         assertTrue("Expected 如/入/乳 in $ruWords", ruWords.containsAll(setOf("如", "入", "乳")))
-        // Tone-2 filter on the same keys
-        val ru2 = engine.queryKeyCodes("K9", toneFilter = ZhuyinTone.SECOND)
+        val ru2 = engine.queryKeyCodes(
+            preset.encodeZhuyin("ㄖㄨ"), toneFilter = ZhuyinTone.SECOND
+        )
         assertTrue(
             "Expected 如 for ㄖㄨˊ, got ${ru2.candidates.map { it.entry.word }}",
             ru2.candidates.any { it.entry.word == "如" }
         )
-        // Other syllables touching the 21st key / same-key double press.
-        // ㄓㄦ is not a syllable itself; its keys (ㄓ/ㄦ + ㄖ/ㄥ) must still
-        // reach ㄦ-initial readings via the secondary symbol, checked by
-        // encoding ㄦ alone below.
         for ((reading, word) in listOf(
             "ㄖㄥ" to "仍", "ㄍㄥ" to "更", "ㄐㄧ" to "機",
-            "ㄒㄩ" to "需", "ㄓㄨ" to "朱"
+            "ㄒㄩ" to "需", "ㄓㄨ" to "朱", "ㄦ" to "兒"
         )) {
             val code = preset.encodeZhuyin(reading)
             val res = engine.queryKeyCodes(code)
@@ -1043,52 +1026,47 @@ class ZhuyinEngineTest {
                     res.readings.any { it.startsWith(reading) }
             )
         }
-        val er = engine.queryKeyCodes(preset.encodeZhuyin("ㄦ"))
-        assertTrue(
-            "ㄦ (secondary of ㄓ/ㄦ key) must decode, readings=${er.readings}",
-            er.candidates.any { it.entry.word == "兒" } ||
-                er.readings.any { it.startsWith("ㄦ") }
-        )
     }
 
     /**
      * Property test: every valid toneless syllable (ValidSyllables.ALL,
-     * 416 in Taiwan Mandarin) encoded to its 21-key code sequence must
-     * decode back through the real engine path to a result containing the
-     * original syllable. 0 failures allowed.
+     * 416 in Taiwan Mandarin), encoded under EACH of the 6 nine-grid
+     * presets, must decode back through the real engine path to a result
+     * containing the original syllable. 0 failures allowed.
      */
     @Test
-    fun big21KeyDecodesEveryValidSyllableThroughEngine() {
-        val preset = ZhuyinLayoutPreset.BIG_20_INTUITIVE
+    fun nineGridDecodesEveryValidSyllableThroughEngine() {
         val syllables = ValidSyllables.ALL
         assertEquals(
             "ValidSyllables count changed; update the 416-syllable claim",
             416, syllables.size
         )
-        // One dict row per syllable so the engine has a real hit to return.
-        // Word must be a single character: splitSyllables uses the word's
-        // code-point count as the syllable count.
-        val hits = syllables.mapIndexed { i, syl -> DictHit("字", syl, 100_000 - i) }
-        val engine = ZhuyinEngine(
-            userFreqStore = InMemoryUserFrequencyStore(),
-            initialLayout = preset,
-            dictLookup = FakeDictLookup(hits, preset)
-        )
-        val failures = mutableListOf<String>()
-        for (syl in syllables) {
-            val code = preset.encodeZhuyin(syl)
-            if (code.length != syl.length) {
-                failures.add("$syl encoded to '$code' (length mismatch)")
-                continue
+        for (preset in ZhuyinLayoutPreset.NINE_GRID_PRESETS) {
+            // One dict row per syllable so the engine has a real hit.
+            // Word must be a single character: splitSyllables uses the
+            // word's code-point count as the syllable count.
+            val hits = syllables.mapIndexed { i, syl -> DictHit("字", syl, 100_000 - i) }
+            val engine = ZhuyinEngine(
+                userFreqStore = InMemoryUserFrequencyStore(),
+                initialLayout = preset,
+                dictLookup = FakeDictLookup(hits, preset)
+            )
+            val failures = mutableListOf<String>()
+            for (syl in syllables) {
+                val code = preset.encodeZhuyin(syl)
+                if (code.length != syl.length) {
+                    failures.add("$syl encoded to '$code' (length mismatch)")
+                    continue
+                }
+                val res = engine.queryKeyCodes(code, maxResults = 400)
+                val decoded = res.readings.any { it == syl } ||
+                    res.candidates.any { it.entry.phoneticOnly == syl }
+                if (!decoded) failures.add("$syl (code $code) readings=${res.readings.take(5)}")
             }
-            val res = engine.queryKeyCodes(code, maxResults = 80)
-            val decoded = res.readings.any { it == syl } ||
-                res.candidates.any { it.entry.phoneticOnly == syl }
-            if (!decoded) failures.add("$syl (code $code) readings=${res.readings.take(5)}")
+            assertTrue(
+                "$preset decode failures (${failures.size}/${syllables.size}): ${failures.take(20)}",
+                failures.isEmpty()
+            )
         }
-        assertTrue(
-            "21-key decode failures (${failures.size}/${syllables.size}): ${failures.take(20)}",
-            failures.isEmpty()
-        )
     }
 }

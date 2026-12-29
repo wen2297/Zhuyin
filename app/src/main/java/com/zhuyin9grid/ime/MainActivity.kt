@@ -311,14 +311,12 @@ class MainActivity : AppCompatActivity() {
         toggleInputMode = modeToggle
         val initialModeId = when (prefs.inputKeyboardMode) {
             InputKeyboardMode.NINE_GRID -> R.id.btn_mode_9grid
-            InputKeyboardMode.BIG_20 -> R.id.btn_mode_big20
             InputKeyboardMode.FULL_41 -> R.id.btn_mode_41full
         }
         modeToggle.check(initialModeId)
         modeToggle.addOnButtonCheckedListener { _, checkedId, isChecked ->
             if (!isChecked) return@addOnButtonCheckedListener
             prefs.inputKeyboardMode = when (checkedId) {
-                R.id.btn_mode_big20 -> InputKeyboardMode.BIG_20
                 R.id.btn_mode_41full -> InputKeyboardMode.FULL_41
                 else -> InputKeyboardMode.NINE_GRID
             }
@@ -593,7 +591,6 @@ class MainActivity : AppCompatActivity() {
         toggleInputMode?.check(
             when (prefs.inputKeyboardMode) {
                 InputKeyboardMode.NINE_GRID -> R.id.btn_mode_9grid
-                InputKeyboardMode.BIG_20 -> R.id.btn_mode_big20
                 InputKeyboardMode.FULL_41 -> R.id.btn_mode_41full
             }
         )

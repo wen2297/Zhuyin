@@ -66,7 +66,6 @@ class KeyboardCanvasView @JvmOverloads constructor(
     var touchOffsetCalibrator: TouchOffsetCalibrator? = null
     var learningAllowedProvider: () -> Boolean = { true }
     var canvasModeTag: String = InputKeyboardMode.FULL_41.badgeLabel
-    var isBig20Mode: Boolean = false
     var spacebarSwipeMode: SpacebarSwipeMode = SpacebarSwipeMode.DEFAULT
     var spacebarSwitchTargetLabel: String = "⇄ 切換英文"
     var predictedNextKeyIds: Set<String> = emptySet()
@@ -88,7 +87,6 @@ class KeyboardCanvasView @JvmOverloads constructor(
     private val density = resources.displayMetrics.density
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val flickThresholdPx = 26f * density
-    private val big20UpFlickThresholdPx = 18f * density
     private val scrubStepPx = 12f * density
     private val langSwitchThresholdPx = 28f * density
     private val adaptiveMarginPx = 4f * density
@@ -331,39 +329,19 @@ class KeyboardCanvasView @JvmOverloads constructor(
         textPaint.color = textColor
         textPaint.textSize = spToPx(if (labelOverride != null) 12.5f else key.textSizeSp)
         val hasSub = labelOverride == null && !key.subLabel.isNullOrEmpty()
-        // 20-key phonetic keys: bold primary; single-symbol keys (ㄦ/ㄖ/ㄥ) match.
-        val big20Bold = isBig20Mode && labelOverride == null &&
-            key.role == KeyRole.PRIMARY && (hasSub || textToDraw.length == 1)
-        textPaint.typeface = if (big20Bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
         val fm = textPaint.fontMetrics
-        if (isBig20Mode && hasSub) {
-            // 20-key two-symbol keys: bold primary centered in the upper half,
-            // regular calm-blue secondary centered directly below it.
-            val primaryCenterY = r.top + r.height() * 0.36f + topOffset
-            val primaryBaselineY = primaryCenterY - (fm.ascent + fm.descent) / 2f
-            canvas.drawText(textToDraw, r.centerX(), primaryBaselineY, textPaint)
-            subTextPaint.textAlign = Paint.Align.CENTER
-            subTextPaint.typeface = Typeface.DEFAULT
-            subTextPaint.color = if (palette.isLight) 0xFF2B5F9E.toInt() else 0xFF82B1FF.toInt()
-            subTextPaint.textSize = spToPx(key.textSizeSp * 0.62f)
+        val mainX = if (hasSub) r.centerX() - 4f * density else r.centerX()
+        val mainY = if (hasSub) r.centerY() + 2f * density + topOffset else r.centerY() + topOffset
+        val baseline = mainY - (fm.ascent + fm.descent) * 0.5f
+        canvas.drawText(textToDraw, mainX, baseline, textPaint)
+        if (hasSub) {
+            subTextPaint.textAlign = Paint.Align.RIGHT
+            subTextPaint.color = palette.keyPrimarySubText
+            subTextPaint.textSize = spToPx((key.textSizeSp * 0.66f).coerceIn(11f, 14f))
             val sfm = subTextPaint.fontMetrics
-            val secondaryCenterY = r.top + r.height() * 0.76f + topOffset
-            val secondaryBaselineY = secondaryCenterY - (sfm.ascent + sfm.descent) / 2f
-            canvas.drawText(key.subLabel!!, r.centerX(), secondaryBaselineY, subTextPaint)
-        } else {
-            val mainX = if (hasSub) r.centerX() - 4f * density else r.centerX()
-            val mainY = if (hasSub) r.centerY() + 2f * density + topOffset else r.centerY() + topOffset
-            val baseline = mainY - (fm.ascent + fm.descent) * 0.5f
-            canvas.drawText(textToDraw, mainX, baseline, textPaint)
-            if (hasSub) {
-                subTextPaint.textAlign = Paint.Align.RIGHT
-                subTextPaint.color = palette.keyPrimarySubText
-                subTextPaint.textSize = spToPx((key.textSizeSp * 0.66f).coerceIn(11f, 14f))
-                val sfm = subTextPaint.fontMetrics
-                val subX = r.right - 7f * density
-                val subY = r.top + 5f * density + topOffset - sfm.ascent
-                canvas.drawText(key.subLabel!!, subX, subY, subTextPaint)
-            }
+            val subX = r.right - 7f * density
+            val subY = r.top + 5f * density + topOffset - sfm.ascent
+            canvas.drawText(key.subLabel!!, subX, subY, subTextPaint)
         }
         // Reset shared paints so other modes/keys are unaffected.
         textPaint.typeface = Typeface.DEFAULT
@@ -396,7 +374,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
             )
             val dir = state.flickDirection
             val syms = state.key.flickSymbols
-            val symIdx = if (isBig20Mode && dir == ZhuyinLayout.FlickDirection.UP) 1 else dir?.symbolIndex ?: -1
+            val symIdx = dir?.symbolIndex ?: -1
             if (dir != null && syms != null && symIdx in syms.indices) {
                 val previewSym = syms[symIdx].toString()
                 val bubbleW = 40f * density
@@ -546,14 +524,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             }
                         }
                     } else if (!state.key.flickSymbols.isNullOrEmpty() && !state.longPressFired) {
-                        val newDir = if (isBig20Mode) {
-                            // Pure upward flick (> 18dp) emits the key's secondary symbol
-                            if (dyTotal <= -big20UpFlickThresholdPx && kotlin.math.abs(dyTotal) >= kotlin.math.abs(dxTotal) * 0.85f) {
-                                ZhuyinLayout.FlickDirection.UP
-                            } else {
-                                null
-                            }
-                        } else {
+                        val newDir = run {
                             val distSq = dxTotal * dxTotal + dyTotal * dyTotal
                             if (distSq >= flickThresholdPx * flickThresholdPx) {
                                 if (kotlin.math.abs(dxTotal) >= kotlin.math.abs(dyTotal)) {
@@ -564,6 +535,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                             } else {
                                 null
                             }
+                        }
                         }
                         if (newDir != state.flickDirection) {
                             state.flickDirection = newDir
@@ -594,7 +566,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
                 } else if (!state.longPressFired && !state.repeatStarted) {
                     val dir = state.flickDirection
                     val syms = state.key.flickSymbols
-                    val symIdx = if (isBig20Mode && dir == ZhuyinLayout.FlickDirection.UP) 1 else dir?.symbolIndex ?: -1
+                    val symIdx = dir?.symbolIndex ?: -1
                     if (dir != null && syms != null && symIdx in syms.indices) {
                         listener?.onKeyFlick(state.key, dir, syms[symIdx])
                     } else {
