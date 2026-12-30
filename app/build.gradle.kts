@@ -1,3 +1,4 @@
+import java.util.Base64
 import java.util.Properties
 
 plugins {
@@ -52,48 +53,55 @@ android {
     }
 
     signingConfigs {
-        val keystorePath = configValue("ZHUYIN_KEYSTORE_PATH", "keystore.path")
-            ?: "keystore/local-dev.jks"
-        val localKeystore = rootProject.file(keystorePath)
-        if (localKeystore.exists()) {
-            val storePass = configValue("ZHUYIN_KEYSTORE_PASS", "keystore.password")
-            val alias = configValue("ZHUYIN_KEY_ALIAS", "keystore.alias")
-            val keyPass = configValue("ZHUYIN_KEY_PASS", "keystore.keyPassword")
-            if (storePass == null || alias == null || keyPass == null) {
-                throw GradleException(
-                    "Keystore found at $keystorePath but signing credentials are missing. " +
-                        "Set ZHUYIN_KEYSTORE_PASS / ZHUYIN_KEY_ALIAS / ZHUYIN_KEY_PASS " +
-                        "environment variables, or keystore.password / keystore.alias / " +
-                        "keystore.keyPassword in local.properties. " +
-                        "Passwords must never be hard-coded in build.gradle.kts."
-                )
-            }
-            create("localDev") {
-                storeFile = localKeystore
-                storePassword = storePass
-                keyAlias = alias
-                keyPassword = keyPass
+        val ciKeystoreB64 = System.getenv("SIGNING_KEYSTORE_BASE64")?.trim()?.takeIf { it.isNotEmpty() }
+        val ciStorePass = System.getenv("SIGNING_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+        val ciKeyAlias = System.getenv("SIGNING_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+        val ciKeyPass = System.getenv("SIGNING_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+
+        if (ciKeystoreB64 != null && ciStorePass != null && ciKeyAlias != null && ciKeyPass != null) {
+            val decodedKeystore = layout.buildDirectory.file("signing/ci-release.jks").get().asFile
+            decodedKeystore.parentFile?.mkdirs()
+            decodedKeystore.writeBytes(Base64.getMimeDecoder().decode(ciKeystoreB64))
+            create("release") {
+                storeFile = decodedKeystore
+                storePassword = ciStorePass
+                keyAlias = ciKeyAlias
+                keyPassword = ciKeyPass
             }
         } else {
-            logger.warn(
-                "WARNING: no signing keystore at $keystorePath. " +
-                    "Debug builds use the default debug key; release builds will be UNSIGNED " +
-                    "and cannot be installed until a keystore and credentials are configured " +
-                    "(see NOTICE/README signing section)."
-            )
+            val keystorePath = configValue("ZHUYIN_KEYSTORE_PATH", "keystore.path")
+                ?: "keystore/local-dev.jks"
+            val localKeystore = rootProject.file(keystorePath)
+            if (localKeystore.exists()) {
+                val storePass = configValue("ZHUYIN_KEYSTORE_PASS", "keystore.password")
+                val alias = configValue("ZHUYIN_KEY_ALIAS", "keystore.alias")
+                val keyPass = configValue("ZHUYIN_KEY_PASS", "keystore.keyPassword")
+                if (storePass == null || alias == null || keyPass == null) {
+                    throw GradleException(
+                        "Keystore found at $keystorePath but signing credentials are missing. " +
+                            "Set ZHUYIN_KEYSTORE_PASS / ZHUYIN_KEY_ALIAS / ZHUYIN_KEY_PASS " +
+                            "environment variables, or keystore.password / keystore.alias / " +
+                            "keystore.keyPassword in local.properties. " +
+                            "Passwords must never be hard-coded in build.gradle.kts."
+                    )
+                }
+                create("localDev") {
+                    storeFile = localKeystore
+                    storePassword = storePass
+                    keyAlias = alias
+                    keyPassword = keyPass
+                }
+            } else {
+                logger.warn(
+                    "INFO: SIGNING_KEYSTORE_BASE64 / local keystore not configured; " +
+                        "release build will gracefully fall back to debug signingConfig " +
+                        "while keeping full R8 optimization and resource shrinking enabled."
+                )
+            }
         }
     }
 
     buildTypes {
-        // The Releases APK is built by CI as assembleDebug (the workflow
-        // file cannot be changed from here), so the debug build type IS
-        // the shipped build. A stock debuggable, unoptimized debug build
-        // is measurably slower on device (ART debuggable mode, no R8
-        // inlining/shrinking) and was a real part of the typing lag, so
-        // ship an optimized build under the debug variant name. Signing
-        // is unchanged (localDev keystore if present, otherwise the
-        // default debug key), so install/upgrade behaviour does not
-        // change with this.
         debug {
             isDebuggable = false
             isMinifyEnabled = true
@@ -108,16 +116,16 @@ android {
             }
         }
         release {
+            isDebuggable = false
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            val localDev = signingConfigs.findByName("localDev")
-            if (localDev != null) {
-                signingConfig = localDev
-            }
+            signingConfig = signingConfigs.findByName("release")
+                ?: signingConfigs.findByName("localDev")
+                ?: signingConfigs.getByName("debug")
         }
     }
 

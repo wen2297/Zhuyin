@@ -32,6 +32,16 @@ later (LGPL-3.0-or-later)** 授權，完整條款見 [LICENSE](LICENSE)
 - 本專案的使用方式：僅取詞頻數字對既有詞條加權，未整包收錄
   essay.txt 原文。
 
+### McBopomofo（小麥注音）詞庫
+
+- 來源：<https://github.com/openvanilla/McBopomofo> 的
+  `Source/Data/BPMFMappings.txt` 與 `Source/Data/phrase.occ`
+- 著作權：Copyright (c) 2011 and onwards OpenVanilla Project / McBopomofo contributors
+- 授權：**MIT License**（<https://opensource.org/licenses/MIT>）
+- 本專案的使用方式：透過 `scripts/merge_mcbopomofo.py` 以「小麥優先補缺＋
+  台灣詞頻校準」模式併入 `app/src/main/assets/zhuyin_dict.db`，補齊原詞庫缺漏的
+  台灣繁體詞彙並校準低估詞頻，同時保留既有詞庫條目與權重尺度。
+
 ### 語料 bigram（assets/bigrams.tsv）
 
 兩部分合併（取較高分，`scripts/build_bigram.py` 可重現建置流程）：
@@ -94,9 +104,9 @@ int8 量化約 1.5 MB），由 `scripts/train_neural_model.py` 離線訓練，
 
 ## 簽章說明
 
-Release 簽章金鑰與密碼不存放在本倉庫。建置時由環境變數
+Release 簽章金鑰與密碼絕不存放在本倉庫。CI 透過環境變數／GitHub Secrets
+`SIGNING_KEYSTORE_BASE64`、`SIGNING_STORE_PASSWORD`、`SIGNING_KEY_ALIAS`、
+`SIGNING_KEY_PASSWORD` 還原正式金鑰簽署 R8 最佳化 Release APK；本機亦可透過
 `ZHUYIN_KEYSTORE_PATH` / `ZHUYIN_KEYSTORE_PASS` / `ZHUYIN_KEY_ALIAS` /
-`ZHUYIN_KEY_PASS`，或 git-ignored 的 `local.properties`
-（`keystore.path` / `keystore.password` / `keystore.alias` /
-`keystore.keyPassword`）提供。未設定時 debug build 使用預設 debug
-金鑰，release build 產出未簽章 APK 並在建置 log 警告。
+`ZHUYIN_KEY_PASS` 或 git-ignored 的 `local.properties` 提供。若環境未設定上述
+正式簽章變數，Release 建置將優雅降級以 debug signingConfig 簽章並保留完整 R8 最佳化。

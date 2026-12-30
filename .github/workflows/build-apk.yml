@@ -1,4 +1,4 @@
-name: Build Android Debug APK
+name: Build Android Release APK
 
 permissions:
   contents: write
@@ -16,12 +16,14 @@ on:
   workflow_dispatch:
 
 jobs:
-  build-debug-apk:
+  build-release-apk:
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -35,53 +37,88 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run unit tests, lint, and assemble Debug APK
+      - name: Detect signing mode
+        id: signing_mode
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          if [ -n "$SIGNING_KEYSTORE_BASE64" ] && [ -n "$SIGNING_STORE_PASSWORD" ] && [ -n "$SIGNING_KEY_ALIAS" ] && [ -n "$SIGNING_KEY_PASSWORD" ]; then
+            echo "mode=release-keystore" >> "$GITHUB_OUTPUT"
+            echo "note=已使用固定正式金鑰完成簽章並啟用 R8 Release 最佳化。" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=debug-fallback" >> "$GITHUB_OUTPUT"
+            echo "note=已啟用 R8 Release 最佳化；設定四項 GitHub Secrets 後即自動切換為固定正式金鑰簽名。" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run unit tests (Debug & Release), lint, and assemble Release APK
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
         run: |
           set -o pipefail
-          ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace 2>&1 | tee gradle-build.log || {
+          ./gradlew testDebugUnitTest testReleaseUnitTest lintDebug assembleRelease --stacktrace 2>&1 | tee gradle-build.log || {
             ERR=$(grep -E "(^e: |FAILURE:|What went wrong:|Execution failed|Missing class|Error:|Exception:|FAILED)" gradle-build.log | tail -n 25 | tr '\n' ' ')
             echo "::error title=Gradle failure::${ERR}"
             exit 1
           }
 
-      - name: Verify merged manifest has zero INTERNET permission and APK has zero onnxruntime
+      - name: Verify merged release manifest, APK signature, and privacy invariants
         run: |
-          MERGED="app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"
+          MERGED="app/build/intermediates/merged_manifests/release/processReleaseManifest/AndroidManifest.xml"
           if grep -q 'android.permission.INTERNET' "$MERGED"; then
-            echo "ERROR: android.permission.INTERNET leaked into merged manifest!"
+            echo "ERROR: android.permission.INTERNET leaked into merged release manifest!"
             exit 1
           fi
-          APK="app/build/outputs/apk/debug/app-debug.apk"
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Expected signed release APK at $APK"
+            exit 1
+          fi
           if unzip -l "$APK" | grep -qiE "onnxruntime|assets/reranker"; then
             echo "ERROR: onnxruntime or reranker assets found in APK!"
             exit 1
           fi
-          echo "Verified: zero INTERNET permission, zero onnxruntime/reranker in APK."
+          APKSIGNER=$(find "${ANDROID_HOME:-$ANDROID_SDK_ROOT}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK"
+          else
+            unzip -l "$APK" | grep -qE "META-INF/.*\.(RSA|DSA|EC)" || {
+              echo "ERROR: Release APK is unsigned!"
+              exit 1
+            }
+          fi
+          echo "Verified: signed R8 Release APK, zero INTERNET permission, zero onnxruntime/reranker."
           ls -lh "$APK"
 
-      - name: Rename Debug APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk Zhuyin9GridIME-debug.apk
+      - name: Rename Release APK
+        run: cp app/build/outputs/apk/release/app-release.apk Zhuyin9GridIME-release.apk
 
-      - name: Upload Debug APK artifact
+      - name: Upload Release APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Zhuyin9GridIME-debug-apk
-          path: Zhuyin9GridIME-debug.apk
+          name: Zhuyin9GridIME-release-apk
+          path: Zhuyin9GridIME-release.apk
           if-no-files-found: error
 
-      - name: Publish Debug APK to GitHub Releases
+      - name: Publish Release APK to GitHub Releases
         if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
           target_commitish: ${{ github.sha }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Zhuyin9GridIME {0}', github.ref_name) || 'Zhuyin9GridIME Latest Debug Build' }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Zhuyin9GridIME {0}', github.ref_name) || 'Zhuyin9GridIME Latest Release Build' }}
           body: |
-            自動編譯產出的「九宮格注音輸入法 (Zhuyin9GridIME)」Debug APK，可直接下載安裝於 Android 8.0+ 手機。
+            自動編譯產出的「九宮格注音輸入法 (Zhuyin9GridIME)」R8 最佳化 Release APK，可直接下載安裝於 Android 8.0+ 手機。
 
+            - 簽章與最佳化：${{ steps.signing_mode.outputs.note }}
             - 分支／標籤：`${{ github.ref_name }}`
             - Commit：`${{ github.sha }}`
-            - 驗證狀態：`testDebugUnitTest`、`lintDebug`、`assembleDebug` 皆已通過
-          files: Zhuyin9GridIME-debug.apk
+            - 驗證狀態：`testDebugUnitTest`、`testReleaseUnitTest`、`lintDebug`、`assembleRelease` 與 APK 簽章驗證皆已通過
+          files: Zhuyin9GridIME-release.apk
           make_latest: true
           overwrite_files: true

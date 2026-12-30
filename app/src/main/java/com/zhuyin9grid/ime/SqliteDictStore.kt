@@ -1612,7 +1612,7 @@ class SqliteDictStore(context: Context) : DictLookup {
     companion object {
         private const val TAG = "SqliteDictStore"
         const val DB_NAME = "zhuyin_dict.db"
-        const val DICT_DB_VERSION = 1
+        const val DICT_DB_VERSION = 2
         private const val COPY_BUFFER_BYTES = 8192
         private const val DERIVED_CHUNK_SIZE = 4000
         private const val SUPPLEMENTARY_CHUNK_SIZE = 400
