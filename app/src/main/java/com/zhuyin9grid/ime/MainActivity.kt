@@ -17,6 +17,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.RadioGroup
 import android.widget.ScrollView
@@ -162,6 +163,7 @@ class MainActivity : AppCompatActivity() {
         setupLayoutPresetSection()
         setupLexiconBackupSection()
         setupDiagnosticsSection()
+        setupAdvancedSection()
 
         btnEnableIme.setOnClickListener {
             startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
@@ -248,6 +250,18 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.latency_cleared, Toast.LENGTH_SHORT).show()
         }
         refreshLatencyReport()
+    }
+
+    private fun setupAdvancedSection() {
+        val container = findViewById<LinearLayout>(R.id.container_advanced_expanded)
+        val arrow = findViewById<ImageView>(R.id.iv_advanced_arrow)
+        findViewById<LinearLayout>(R.id.row_advanced_header).setOnClickListener {
+            val expand = container.visibility != View.VISIBLE
+            container.visibility = if (expand) View.VISIBLE else View.GONE
+            arrow.setImageResource(
+                if (expand) R.drawable.ic_expand_less else R.drawable.ic_expand_more
+            )
+        }
     }
 
     private fun refreshLatencyReport() {

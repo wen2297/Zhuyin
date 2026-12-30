@@ -141,6 +141,9 @@
     <string name="cd_switch_lang">切換中英文</string>
     <string name="cd_action_enter">換行或送出</string>
     <string name="cd_clear_or_punct">清除或標點</string>
+    <string name="section_advanced_diagnostics">進階與診斷</string>
+    <string name="section_advanced_diagnostics_summary">低頻微調與延遲診斷，點按展開</string>
+    <string name="cd_toggle_advanced_section">展開或收合進階與診斷</string>
     <string name="section_latency">延遲診斷</string>
     <string name="pref_latency_title">記錄延遲數字</string>
     <string name="pref_latency_summary">只記錄查詢、渲染、啟動等毫秒數字，不記錄輸入內容；存在記憶體，程序重啟清空、不上傳</string>

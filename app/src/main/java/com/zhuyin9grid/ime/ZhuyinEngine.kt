@@ -2698,7 +2698,6 @@ class ZhuyinEngine(
         private const val ASSOC_FREQ_ALPHA = 0.4
         private const val CORPUS_CTX_WEIGHT = 20_000.0
         private const val COMPLETION_REMAINING_KEY_PENALTY = 0.15
-        private const val MAX_COMPLETION_CANDIDATES = 24
         private const val MAX_SAFE_COMPLETIONS = 2
         // Strict everyday-word floor for mid-typing completions:
         // 不知道 310k / 不好意思 320k / 沒關係 300k / 現在是 4.1k pass,
