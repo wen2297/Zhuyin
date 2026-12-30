@@ -183,7 +183,6 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private var barComposingStrip: HorizontalScrollView? = null
     private var containerComposingReadings: LinearLayout? = null
-    private var containerComposingReadingsRow2: LinearLayout? = null
     private var barTopIdle: View? = null
     private var barTopComposing: View? = null
     private var btnEmojiToggle: ImageView? = null
@@ -297,10 +296,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     private val candidateDividerPool = mutableListOf<View>()
     private var emptyCandidateHintView: TextView? = null
     private var resetFilterChipView: TextView? = null
-    private val readingChipPool = mutableListOf<TextView>()
-    private val readingChipPoolRow2 = mutableListOf<TextView>()
-    private val lastReadingTextsRow2 = ArrayList<String?>(READING_POOL_SIZE)
-    private val lastReadingStatesRow2 = ArrayList<Int>(READING_POOL_SIZE)
+    private var primaryReadingChipView: TextView? = null
 
     // State caches to skip redundant background/drawable rebuilds on rapid typing
     private var lastSideComposing: Boolean? = null
@@ -332,8 +328,8 @@ class Zhuyin9GridImeService : InputMethodService() {
     // text/typeface/visibility when the value actually changed.
     private val lastCandidateTexts = arrayOfNulls<String>(CANDIDATE_POOL_SIZE)
     private val lastCandidateBold = BooleanArray(CANDIDATE_POOL_SIZE)
-    private val lastReadingTexts = ArrayList<String?>(READING_POOL_SIZE)
-    private val lastReadingStates = ArrayList<Int>(READING_POOL_SIZE)
+    private var lastPrimaryReadingText: String? = null
+    private var lastPrimaryReadingState: Int = -1
     private var lastReadingThemeBg: Int = 0
     private var lastExpandedGridSignature: String? = null
 
@@ -1211,7 +1207,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         keyboardBody = view.findViewById(R.id.keyboard_body)
         barComposingStrip = view.findViewById(R.id.bar_composing_strip)
         containerComposingReadings = view.findViewById(R.id.container_composing_readings)
-        containerComposingReadingsRow2 = view.findViewById(R.id.container_composing_readings_row2)
         barTopIdle = view.findViewById(R.id.bar_top_idle)
         barTopComposing = view.findViewById(R.id.bar_top_composing)
         btnEmojiToggle = view.findViewById(R.id.btn_emoji_toggle)
@@ -1337,10 +1332,12 @@ class Zhuyin9GridImeService : InputMethodService() {
         emptyCandidateHintView = emptyTv
         candidatesBox.addView(emptyTv)
 
+        val hairlinePx = maxOf(1, (0.75f * resources.displayMetrics.density).toInt())
         for (i in 0 until CANDIDATE_POOL_SIZE) {
             if (i > 0) {
                 val div = View(ctx).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(22)).apply {
+                    alpha = 0.55f
+                    layoutParams = LinearLayout.LayoutParams(hairlinePx, dp(16)).apply {
                         gravity = Gravity.CENTER_VERTICAL
                     }
                     visibility = View.GONE
@@ -1354,12 +1351,16 @@ class Zhuyin9GridImeService : InputMethodService() {
                 isFocusable = true
                 maxLines = 1
                 includeFontPadding = false
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 21f)
-                setPadding(dp(17), 0, dp(17), 0)
+                minWidth = dp(38)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setPadding(dp(10), dp(4), dp(10), dp(4))
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
+                    dp(36)
+                ).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (i == 0) marginEnd = dp(2)
+                }
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener {
@@ -1393,13 +1394,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         readingsBox.removeAllViews()
         composingCharPool.clear()
         composingCharDivider = null
-        readingChipPool.clear()
-        lastReadingTexts.clear()
-        lastReadingStates.clear()
-        readingChipPoolRow2.clear()
-        lastReadingTextsRow2.clear()
-        lastReadingStatesRow2.clear()
-        containerComposingReadingsRow2?.removeAllViews()
+        primaryReadingChipView = null
+        lastPrimaryReadingText = null
+        lastPrimaryReadingState = -1
         lastReadingThemeBg = 0
 
         val resetChip = TextView(ctx).apply {
@@ -1408,12 +1405,12 @@ class Zhuyin9GridImeService : InputMethodService() {
             isClickable = true
             isFocusable = true
             includeFontPadding = false
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(11), dp(4), dp(11), dp(4))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(30)
-            ).apply { marginEnd = dp(8) }
+                dp(24)
+            ).apply { marginEnd = dp(6) }
             visibility = View.GONE
             attachCrispDownHaptic(this)
             setOnClickListener { onClearToneOrReadingFilter() }
@@ -1421,33 +1418,33 @@ class Zhuyin9GridImeService : InputMethodService() {
         resetFilterChipView = resetChip
         readingsBox.addView(resetChip)
 
-        for (i in 0 until READING_POOL_SIZE) {
-            val chip = TextView(ctx).apply {
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                includeFontPadding = false
-                maxLines = 1
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                setPadding(dp(11), dp(4), dp(11), dp(4))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(30)
-                ).apply { marginEnd = dp(6) }
-                visibility = View.GONE
-                attachCrispDownHaptic(this)
-                setOnClickListener { v ->
-                    val reading = v.getTag(R.id.container_composing_readings) as? String
-                        ?: return@setOnClickListener
-                    lockedReading = if (lockedReading == reading) null else reading
+        val primaryChip = TextView(ctx).apply {
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            includeFontPadding = false
+            maxLines = 1
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(24)
+            )
+            visibility = View.GONE
+            attachCrispDownHaptic(this)
+            setOnClickListener {
+                if (lastQueryResult.readings.size > 1) {
+                    isCandidatesExpanded = !isCandidatesExpanded
+                    if (!isCandidatesExpanded) expandedToneFilter = ZhuyinTone.ANY
+                    renderTopBarsAndCandidates()
+                } else if (lockedReading != null) {
+                    lockedReading = null
                     scheduleCandidatesRefresh()
                 }
             }
-            readingChipPool.add(chip)
-            lastReadingTexts.add(null)
-            lastReadingStates.add(-1)
-            readingsBox.addView(chip)
         }
+        primaryReadingChipView = primaryChip
+        readingsBox.addView(primaryChip)
     }
 
     private fun currentPalette(): KeyboardThemePalette {
@@ -1522,17 +1519,22 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         // Pooled candidate & reading views styling
         emptyCandidateHintView?.setTextColor(palette.keyPrimarySubText)
-        val candCorner = dpFloat(10)
+        cachedDrawableThemeBg = 0
+        cachedChipDrawable = null
+        cachedToolbarDrawable = null
+        cachedLockedChipDrawable = null
+        lastCandidateBold.fill(false)
+        val plainCandCorner = dpFloat(6)
         for (tv in candidateTextPool) {
             tv.setTextColor(palette.keyPrimaryText)
-            tv.background = palette.buildToolbarButtonDrawable(false, candCorner)
+            tv.background = palette.buildCandidatePlainDrawable(plainCandCorner)
         }
         for (div in candidateDividerPool) {
             div.setBackgroundColor(palette.dividerColor)
         }
         resetFilterChipView?.apply {
             setTextColor(palette.keySelectedText)
-            background = palette.buildChipDrawable(false, dpFloat(10))
+            background = palette.buildCandidateHighlightDrawable(dpFloat(8))
         }
 
         // Main 3x3 + Row 4 Zhuyin primary keys
@@ -4802,7 +4804,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val showAssociations = !isComposing && currentMode == KeyboardMode.ZHUYIN && nextWordAssociations.isNotEmpty()
         val showCandidateBar = isComposing || showAssociations
 
-        // Floating 34dp composing preview strip (INVISIBLE when idle, never GONE,
+        // Floating 30dp single-line composing preview strip (INVISIBLE when idle, never GONE,
         // so IME window height and host-app layout never jump vertically).
         val stripVis = if (isComposing) View.VISIBLE else View.INVISIBLE
         if (barComposingStrip?.visibility != stripVis) {
@@ -4813,8 +4815,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         if (isComposing) {
             renderComposingPreviewStrip(ctx, palette)
-        } else {
-            setVisibilityIfChanged(containerComposingReadingsRow2, View.GONE)
         }
 
         // Single 44dp top bar toggles cleanly between Idle toolbar and Composing / Association bar
@@ -4927,12 +4927,11 @@ class Zhuyin9GridImeService : InputMethodService() {
             cachedToolbarDrawable = null
             cachedLockedChipDrawable = null
         }
-        val corner = dpFloat(10)
         return if (selected) {
-            cachedChipDrawable ?: palette.buildChipDrawable(false, corner)
+            cachedChipDrawable ?: palette.buildCandidateHighlightDrawable(dpFloat(8))
                 .also { cachedChipDrawable = it }
         } else {
-            cachedToolbarDrawable ?: palette.buildToolbarButtonDrawable(false, corner)
+            cachedToolbarDrawable ?: palette.buildCandidatePlainDrawable(dpFloat(6))
                 .also { cachedToolbarDrawable = it }
         }
     }
@@ -4965,7 +4964,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val hasFilter = lockedReading != null || trailingToneAnchor() != ZhuyinTone.ANY
         setVisibilityIfChanged(resetFilterChipView, if (hasFilter) View.VISIBLE else View.GONE)
 
-        // In-place composing tap-to-edit ("組字列點字就地改"): render interactive
+        // In-place composing tap-to-edit ("組字列點字就地改"): render compact
         // per-character chips when a multi-char composing sentence is active.
         val readingsBoxForChars = containerComposingReadings
         val topSentence = lastQueryResult.candidates.firstOrNull()?.takeIf {
@@ -4984,12 +4983,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                     isFocusable = true
                     includeFontPadding = false
                     maxLines = 1
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+                    setPadding(dp(5), dp(2), dp(5), dp(2))
                     layoutParams = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(28)
-                    ).apply { marginEnd = dp(2) }
+                        dp(24)
+                    ).apply { marginEnd = dp(1) }
                     attachCrispDownHaptic(this)
                     setOnClickListener {
                         val sent = activeEditSentence ?: lastQueryResult.candidates.firstOrNull()
@@ -5008,7 +5007,11 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
             if (composingCharDivider == null) {
                 val div = View(ctx).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(16)).apply {
+                    alpha = 0.55f
+                    layoutParams = LinearLayout.LayoutParams(
+                        maxOf(1, (0.75f * resources.displayMetrics.density).toInt()),
+                        dp(14)
+                    ).apply {
                         marginStart = dp(4)
                         marginEnd = dp(6)
                     }
@@ -5037,123 +5040,51 @@ class Zhuyin9GridImeService : InputMethodService() {
             setVisibilityIfChanged(composingCharDivider, View.GONE)
         }
 
+        // Single-line streamlined reading strip: show ONLY the active primary
+        // reading in understated secondary color (never auto-expand into 2 rows).
+        // When multiple readings exist, append a subtle ▾ hint; tapping opens
+        // the reading switcher inside the expanded candidate panel.
         val readings = overrideReadings
             ?: lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
-        val estimatedSyllables = maxOf(
-            lastQueryResult.candidates.firstOrNull()?.entry?.syllables?.size ?: 0,
-            readings.firstOrNull()?.count { it == 'ˊ' || it == 'ˇ' || it == 'ˋ' || it == '˙' || it == 'ˉ' } ?: 0,
-            if ((readings.firstOrNull()?.length ?: 0) >= 6) 3 else 0
-        )
-        val (row1Readings, row2Readings) = BopomofoStripLayoutHelper.partitionBopomofoStrip(
-            readings = readings,
-            syllableCount = estimatedSyllables
-        )
-        val isTwoRow = row2Readings.isNotEmpty()
+        val primaryReading = lockedReading ?: readings.firstOrNull().orEmpty()
+        val hasAlternatives = readings.size > 1
+        val displayReading = if (hasAlternatives && primaryReading.isNotEmpty()) {
+            "$primaryReading ▾"
+        } else {
+            primaryReading
+        }
         val themeChanged = lastReadingThemeBg != palette.keyboardBg
         if (themeChanged) {
             lastReadingThemeBg = palette.keyboardBg
         }
 
-        fun bindReadingRow(
-            box: LinearLayout?,
-            pool: MutableList<TextView>,
-            lastTexts: MutableList<String?>,
-            lastStates: MutableList<Int>,
-            rowReadings: List<String>,
-            isRow1: Boolean
-        ) {
-            if (box == null) return
-            val chipHeightDp = if (isTwoRow) 28 else 30
-            val chipTextSp = if (isTwoRow) 14f else 15.5f
-            while (pool.size < rowReadings.size) {
-                val chip = TextView(ctx).apply {
-                    gravity = Gravity.CENTER
-                    isClickable = true
-                    isFocusable = true
-                    includeFontPadding = false
-                    maxLines = 1
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, chipTextSp)
-                    setPadding(dp(10), dp(2), dp(10), dp(2))
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        dp(chipHeightDp)
-                    ).apply { marginEnd = dp(6) }
-                    visibility = View.GONE
-                    attachCrispDownHaptic(this)
-                    setOnClickListener { v ->
-                        val reading = v.getTag(R.id.container_composing_readings) as? String
-                            ?: return@setOnClickListener
-                        lockedReading = if (lockedReading == reading) null else reading
-                        scheduleCandidatesRefresh()
+        primaryReadingChipView?.let { chip ->
+            if (displayReading.isNotEmpty()) {
+                val isLocked = lockedReading != null
+                val stateCode = (if (isLocked) 2 else 0) + (if (hasAlternatives) 1 else 0)
+                if (themeChanged || lastPrimaryReadingText != displayReading || lastPrimaryReadingState != stateCode) {
+                    lastPrimaryReadingText = displayReading
+                    lastPrimaryReadingState = stateCode
+                    chip.text = displayReading
+                    chip.setTypeface(null, if (isLocked) Typeface.BOLD else Typeface.NORMAL)
+                    chip.setTextColor(
+                        if (isLocked) palette.keyAccentText else palette.keyPrimarySubText
+                    )
+                    chip.background = if (isLocked) {
+                        cachedLockedChipDrawable(palette)
+                    } else if (hasAlternatives) {
+                        palette.buildCandidatePlainDrawable(dpFloat(6))
+                    } else {
+                        null
                     }
                 }
-                pool.add(chip)
-                lastTexts.add(null)
-                lastStates.add(-1)
-                box.addView(chip)
-            }
-
-            for (i in 0 until pool.size) {
-                val chip = pool[i]
-                if (i < rowReadings.size) {
-                    val reading = rowReadings[i]
-                    val isLocked = reading == lockedReading
-                    val isActive = isLocked || (lockedReading == null && isRow1 && i == 0)
-                    val stateCode = (if (isLocked) 2 else if (isActive) 1 else 0) + (if (isTwoRow) 10 else 0)
-                    if (themeChanged || lastTexts[i] != reading || lastStates[i] != stateCode) {
-                        lastTexts[i] = reading
-                        lastStates[i] = stateCode
-                        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, chipTextSp)
-                        val lp = chip.layoutParams
-                        if (lp != null && lp.height != dp(chipHeightDp)) {
-                            lp.height = dp(chipHeightDp)
-                            chip.layoutParams = lp
-                        }
-                        chip.setTag(R.id.container_composing_readings, reading)
-                        chip.text = reading
-                        chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
-                        chip.setTextColor(
-                            when {
-                                isLocked -> palette.keyAccentText
-                                isActive -> palette.keyPrimaryText
-                                else -> palette.keyPrimarySubText
-                            }
-                        )
-                        chip.background = if (isLocked) {
-                            cachedLockedChipDrawable(palette)
-                        } else {
-                            null
-                        }
-                    }
-                    setVisibilityIfChanged(chip, View.VISIBLE)
-                } else {
-                    setVisibilityIfChanged(chip, View.GONE)
-                }
+                setVisibilityIfChanged(chip, View.VISIBLE)
+            } else {
+                setVisibilityIfChanged(chip, View.GONE)
             }
         }
 
-        bindReadingRow(
-            box = containerComposingReadings,
-            pool = readingChipPool,
-            lastTexts = lastReadingTexts,
-            lastStates = lastReadingStates,
-            rowReadings = row1Readings,
-            isRow1 = true
-        )
-        setVisibilityIfChanged(containerComposingReadingsRow2, if (isTwoRow) View.VISIBLE else View.GONE)
-        bindReadingRow(
-            box = containerComposingReadingsRow2,
-            pool = readingChipPoolRow2,
-            lastTexts = lastReadingTextsRow2,
-            lastStates = lastReadingStatesRow2,
-            rowReadings = row2Readings,
-            isRow1 = false
-        )
-
-        // Long composing (5+ syllables): anchor to the RIGHT end so the
-        // trailing Bopomofo being edited/deleted is always visible; the
-        // strip itself stays VISIBLE whenever composing is non-empty.
-        val scrollKey = readings.joinToString("|") + "#" + inputTokens.size + "#" + isTwoRow
+        val scrollKey = displayReading + "#" + inputTokens.size
         if (scrollKey != lastStripScrollKey) {
             lastStripScrollKey = scrollKey
             barComposingStrip?.let { strip ->
@@ -5168,10 +5099,13 @@ class Zhuyin9GridImeService : InputMethodService() {
         val isEditing = activeEditIndex != null && editPositionCandidates.isNotEmpty()
         val sourceList = if (isEditing) editPositionCandidates else lastQueryResult.candidates
 
+        val availableReadings = if (isEditing) emptyList() else lastQueryResult.readings
         val signature = buildString {
             append(palette.keyboardBg)
             append('#').append(expandedToneFilter.ordinal)
             append('#').append(if (isEditing) activeEditIndex else -1)
+            append('#').append(lockedReading.orEmpty())
+            for (r in availableReadings) append(',').append(r)
             for (cand in sourceList) append('|').append(cand.entry.word)
         }
         if (signature == lastExpandedGridSignature && box.childCount > 0) return
@@ -5249,6 +5183,66 @@ class Zhuyin9GridImeService : InputMethodService() {
                 )
             }
             box.addView(header)
+        }
+
+        // 1b. Optional Alternative Readings Selector (kept inside expanded panel so the top bar stays 1 clean line)
+        if (availableReadings.size > 1) {
+            addSectionHeader(getString(R.string.expanded_section_readings), topMarginDp = 2)
+            val readingScroll = HorizontalScrollView(ctx).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(4) }
+            }
+            val readingRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            val readingPillCorner = dpFloat(10)
+            for ((rIdx, reading) in availableReadings.withIndex()) {
+                val isLocked = reading == lockedReading
+                val isActive = isLocked || (lockedReading == null && rIdx == 0)
+                val pill = TextView(ctx).apply {
+                    text = reading
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    maxLines = 1
+                    includeFontPadding = false
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+                    setTextColor(
+                        when {
+                            isLocked -> palette.keyAccentText
+                            isActive -> palette.keySelectedText
+                            else -> palette.keyPrimarySubText
+                        }
+                    )
+                    background = when {
+                        isLocked -> palette.buildChipDrawable(true, readingPillCorner)
+                        isActive -> palette.buildCandidateHighlightDrawable(readingPillCorner)
+                        else -> palette.buildCandidatePlainDrawable(readingPillCorner)
+                    }
+                    setPadding(dp(10), dp(4), dp(10), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(30)
+                    ).apply { marginEnd = dp(6) }
+                    attachCrispDownHaptic(this)
+                    setOnClickListener {
+                        lockedReading = if (lockedReading == reading) null else reading
+                        scheduleCandidatesRefresh(forceFullQuery = true)
+                    }
+                }
+                readingRow.addView(pill)
+            }
+            readingScroll.addView(readingRow)
+            box.addView(readingScroll)
         }
 
         fun bindCandidateInteractions(cell: TextView, cand: Candidate) {
@@ -5707,7 +5701,6 @@ class Zhuyin9GridImeService : InputMethodService() {
         private val PREFETCH_TONES = listOf(
             ZhuyinTone.SECOND, ZhuyinTone.THIRD, ZhuyinTone.FOURTH, ZhuyinTone.NEUTRAL
         )
-        private const val READING_POOL_SIZE = 32
         private const val REPEAT_DELETE_INITIAL_DELAY_MS = 420L
         private const val REPEAT_DELETE_INTERVAL_MS = 70L
         private const val DICTIONARY_LOAD_FALLBACK_MS = 500L

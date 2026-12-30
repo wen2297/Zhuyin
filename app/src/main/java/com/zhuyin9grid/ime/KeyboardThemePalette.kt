@@ -129,6 +129,42 @@ data class KeyboardThemePalette(
         return RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask)
     }
 
+    /**
+     * Soft borderless highlight for the default (#1) candidate in the compact
+     * candidate row: subtle tinted background, no heavy capsule stroke.
+     */
+    fun buildCandidateHighlightDrawable(cornerPx: Float): Drawable {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerPx
+            setColor(toolbarActiveBg)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerPx
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask)
+    }
+
+    /**
+     * Clean transparent background with crisp touch ripple for candidates #2+
+     * separated by hairline vertical dividers.
+     */
+    fun buildCandidatePlainDrawable(cornerPx: Float): Drawable {
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerPx
+            setColor(Color.TRANSPARENT)
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerPx
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(rippleColor), bg, mask)
+    }
+
     fun buildChipDrawable(selected: Boolean, cornerPx: Float): Drawable {
         // Capsule chip: radius well past half the chip height, so the ends
         // are fully rounded regardless of the corner the caller passes in.
