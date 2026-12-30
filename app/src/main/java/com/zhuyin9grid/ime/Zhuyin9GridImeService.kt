@@ -4535,8 +4535,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         lastQueryResult = result
 
         val composingPreview = when {
-            lockedReading != null -> lockedReading!!
             isFullKeyboardMode -> buildRawTokenDisplay()
+            lockedReading != null -> lockedReading!!
             result.readings.isNotEmpty() -> result.readings.first()
             else -> buildRawTokenDisplay()
         }

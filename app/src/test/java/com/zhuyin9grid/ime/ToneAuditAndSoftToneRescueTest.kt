@@ -83,23 +83,80 @@ class ToneAuditAndSoftToneRescueTest {
     }
 
     @Test
-    fun tonelessDanShunChangDuNeDecodesCleanlyToTop1() {
+    fun tonelessDanShunChangDuNeDecodesCleanlyToTop1WithRealDbFrequencies() {
+        // Uses exact raw frequencies from zhuyin_dict.db (without needing 順暢度 in DB)
         val dict = FakeLookup(
             listOf(
-                DictHit("但", "ㄉㄢˋ", 85_000),
-                DictHit("但是", "ㄉㄢˋㄕˋ", 98_000),
-                DictHit("問", "ㄨㄣˋ", 45_000),
-                DictHit("順暢", "ㄕㄨㄣˋㄔㄤˋ", 64_000),
-                DictHit("順暢度", "ㄕㄨㄣˋㄔㄤˋㄉㄨˋ", 52_000),
-                DictHit("長度", "ㄔㄤˊㄉㄨˋ", 35_000),
-                DictHit("度", "ㄉㄨˋ", 42_000),
-                DictHit("呢", "ㄋㄜ˙", 75_000)
+                DictHit("但", "ㄉㄢˋ", 77_817),
+                DictHit("但是", "ㄉㄢˋㄕˋ", 277_116),
+                DictHit("問", "ㄨㄣˋ", 21_246),
+                DictHit("順", "ㄕㄨㄣˋ", 7_373),
+                DictHit("順暢", "ㄕㄨㄣˋㄔㄤˋ", 1_937), // boosted to 64_000 by ModernTaiwanLexicon
+                DictHit("長度", "ㄔㄤˊㄉㄨˋ", 5_271),
+                DictHit("度", "ㄉㄨˋ", 22_847),
+                DictHit("呢", "ㄋㄜ˙", 46_402)
             )
         )
+        val tokens = exactTokens("ㄉㄢㄕㄨㄣㄔㄤㄉㄨㄋㄜ")
+        val composingText = ZhuyinEngine.formatSafeZhuyinPreview(tokens, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
+        assertEquals("ㄉㄢㄕㄨㄣㄔㄤㄉㄨㄋㄜ", composingText)
+        for (tone in listOf('ˊ', 'ˇ', 'ˋ', '˙')) {
+            assertFalse("Composing text must contain zero auto-inserted tones, got $composingText", tone in composingText)
+        }
+
         val engine = ZhuyinEngine(dictLookup = dict)
-        val res = engine.query(exactTokens("ㄉㄢㄕㄨㄣㄔㄤㄉㄨㄋㄜ"), useFullKeyboard = true).candidates
+        val res = engine.query(tokens, useFullKeyboard = true).candidates
         assertTrue(res.isNotEmpty())
-        assertEquals("但順暢度呢", res.first().entry.word)
+        val top = res.first()
+        assertEquals("但順暢度呢", top.entry.word)
+        // Verify ㄕㄨㄣ was kept as one syllable (NOT split into ㄕ + ㄨㄣ)
+        assertTrue(
+            "Expected syllable ㄕㄨㄣ in ${top.entry.syllables.map { it.phonetic }}",
+            top.entry.syllables.any { it.phonetic == "ㄕㄨㄣ" }
+        )
+    }
+
+    @Test
+    fun tonelessJinTianTianQiHasZeroAutoTonesAndRanksTop1() {
+        val dict = FakeLookup(
+            listOf(
+                DictHit("今天", "ㄐㄧㄣㄊㄧㄢ", 95_000),
+                DictHit("天氣", "ㄊㄧㄢㄑㄧˋ", 88_000),
+                DictHit("今", "ㄐㄧㄣ", 25_000),
+                DictHit("天", "ㄊㄧㄢ", 80_000),
+                DictHit("氣", "ㄑㄧˋ", 20_000)
+            )
+        )
+        val tokens = exactTokens("ㄐㄧㄣㄊㄧㄢㄊㄧㄢㄑㄧ")
+        val composingText = ZhuyinEngine.formatSafeZhuyinPreview(tokens, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
+        assertEquals("ㄐㄧㄣㄊㄧㄢㄊㄧㄢㄑㄧ", composingText)
+        for (tone in listOf('ˊ', 'ˇ', 'ˋ', '˙')) {
+            assertFalse("Composing text must contain zero auto-inserted tones", tone in composingText)
+        }
+
+        val engine = ZhuyinEngine(dictLookup = dict)
+        val res = engine.query(tokens, useFullKeyboard = true).candidates
+        assertEquals("今天天氣", res.first().entry.word)
+    }
+
+    @Test
+    fun explicitPartialToneMuQianKeepsOnlyTypedToneAndRanksTop1() {
+        val dict = FakeLookup(
+            listOf(
+                DictHit("目前", "ㄇㄨˋㄑㄧㄢˊ", 92_000),
+                DictHit("木", "ㄇㄨˋ", 40_000),
+                DictHit("前", "ㄑㄧㄢˊ", 60_000)
+            )
+        )
+        val tokens = exactTokens("ㄇㄨㄑㄧㄢˊ")
+        val composingText = ZhuyinEngine.formatSafeZhuyinPreview(tokens, ZhuyinLayoutPreset.HTC_TOUCHPAL_11)
+        assertEquals("ㄇㄨㄑㄧㄢˊ", composingText)
+        assertEquals(1, composingText.count { it == 'ˊ' })
+        assertFalse("Must NOT auto-insert ˋ on ㄇㄨ", 'ˋ' in composingText)
+
+        val engine = ZhuyinEngine(dictLookup = dict)
+        val res = engine.query(tokens, useFullKeyboard = true).candidates
+        assertEquals("目前", res.first().entry.word)
     }
 
     @Test
