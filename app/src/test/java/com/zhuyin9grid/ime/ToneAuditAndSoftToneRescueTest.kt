@@ -18,7 +18,8 @@ class ToneAuditAndSoftToneRescueTest {
 
     private class FakeLookup(
         rows: List<DictHit>,
-        private val layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        private val layout: ZhuyinLayoutPreset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11,
+        private val bigrams: Map<Pair<String, String>, Double> = emptyMap()
     ) : DictLookup {
         private val entries = rows.map { hit ->
             val base = hit.reading.filter { it !in "ˊˇˋ˙ˉ" }
@@ -32,6 +33,8 @@ class ToneAuditAndSoftToneRescueTest {
             entries.filter { it.second == baseReading }.take(limit).map { it.first }
 
         override fun queryAssociations(firstChar: String, limit: Int): List<String> = emptyList()
+        override fun bigramScore(prevWord: String, nextWord: String): Double =
+            bigrams[prevWord to nextWord] ?: 0.0
         override fun totalCount(): Int = entries.size
         override fun currentMetaLayout(): String = ZhuyinEngineHolder.layoutMetaId(layout)
     }
@@ -84,9 +87,10 @@ class ToneAuditAndSoftToneRescueTest {
 
     @Test
     fun tonelessDanShunChangDuNeDecodesCleanlyToTop1WithRealDbFrequencies() {
-        // Uses exact raw frequencies from zhuyin_dict.db (without needing 順暢度 in DB)
+        // Uses exact raw frequencies from zhuyin_dict.db PLUS realistic competing bigrams
+        // on the split path (但是->問, 問->長度) that previously pushed 但是問長度呢 to #1
         val dict = FakeLookup(
-            listOf(
+            rows = listOf(
                 DictHit("但", "ㄉㄢˋ", 77_817),
                 DictHit("但是", "ㄉㄢˋㄕˋ", 277_116),
                 DictHit("問", "ㄨㄣˋ", 21_246),
@@ -94,7 +98,15 @@ class ToneAuditAndSoftToneRescueTest {
                 DictHit("順暢", "ㄕㄨㄣˋㄔㄤˋ", 1_937), // boosted to 64_000 by ModernTaiwanLexicon
                 DictHit("長度", "ㄔㄤˊㄉㄨˋ", 5_271),
                 DictHit("度", "ㄉㄨˋ", 22_847),
-                DictHit("呢", "ㄋㄜ˙", 46_402)
+                DictHit("呢", "ㄋㄜ˙", 46_402),
+                // Safeguard words
+                DictHit("答應", "ㄉㄚㄧㄥˋ", 45_000),
+                DictHit("沒關係", "ㄇㄟˊㄍㄨㄢㄒㄧ", 105_000),
+                DictHit("今天", "ㄐㄧㄣㄊㄧㄢ", 112_000)
+            ),
+            bigrams = mapOf(
+                ("但是" to "問") to 1.8,
+                ("問" to "長度") to 1.2
             )
         )
         val tokens = exactTokens("ㄉㄢㄕㄨㄣㄔㄤㄉㄨㄋㄜ")
@@ -114,6 +126,10 @@ class ToneAuditAndSoftToneRescueTest {
             "Expected syllable ㄕㄨㄣ in ${top.entry.syllables.map { it.phonetic }}",
             top.entry.syllables.any { it.phonetic == "ㄕㄨㄣ" }
         )
+        // Verify legitimate multi-syllable words are completely unaffected
+        assertEquals("答應", engine.query(exactTokens("ㄉㄚㄧㄥˋ"), useFullKeyboard = true).candidates.first().entry.word)
+        assertEquals("沒關係", engine.query(exactTokens("ㄇㄟㄍㄨㄢㄒㄧ"), useFullKeyboard = true).candidates.first().entry.word)
+        assertEquals("今天", engine.query(exactTokens("ㄐㄧㄣㄊㄧㄢ"), useFullKeyboard = true).candidates.first().entry.word)
     }
 
     @Test

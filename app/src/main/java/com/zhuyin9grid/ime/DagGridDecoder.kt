@@ -282,10 +282,15 @@ class DagGridDecoder(
             } else {
                 0.0
             }
+            val syllablePenalty = if (exactMode && !isOverride) {
+                entry.syllables.size * EXACT_MODE_SYLLABLE_PENALTY
+            } else {
+                0.0
+            }
             val nodeScore = if (isOverride) {
                 UnifiedLogProb.OVERRIDE_SCORE
             } else {
-                entry.logBaseProb + spatialPenalty - demotion
+                entry.logBaseProb + spatialPenalty + syllablePenalty - demotion
             }
             val target = dp[end]
             for (prev in states) {
@@ -810,6 +815,7 @@ class DagGridDecoder(
         private const val CONTEXT_WINDOW_WEIGHT = 0.45
         private const val OUT_OF_ORDER_PENALTY = -0.8
         private const val SOFT_TONE_PENALTY = -2.2
+        private const val EXACT_MODE_SYLLABLE_PENALTY = -3.0
     }
 }
 
