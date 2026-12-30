@@ -35,8 +35,31 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
+      - name: Cache 0c D512-Q4 ONNX reranker model
+        uses: actions/cache@v4
+        with:
+          path: app/src/main/assets/reranker
+          key: reranker-0c-d512-q4-d210680
+
+      - name: Fetch 0c D512-Q4 ONNX reranker model
+        run: python3 scripts/fetch_reranker_q4.py
+
+      - name: Verify 0c D512-Q4 official reference cases
+        run: |
+          python3 -m pip install --quiet onnxruntime numpy
+          python3 scripts/verify_reranker_q4.py
+
       - name: Run unit tests, lint, and assemble Debug APK
         run: ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace
+
+      - name: Verify merged manifest has zero INTERNET permission
+        run: |
+          MERGED="app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"
+          if grep -q 'android.permission.INTERNET' "$MERGED"; then
+            echo "ERROR: android.permission.INTERNET leaked into merged manifest!"
+            exit 1
+          fi
+          echo "Verified: zero INTERNET permission in merged manifest."
 
       - name: Rename Debug APK
         run: cp app/build/outputs/apk/debug/app-debug.apk Zhuyin9GridIME-debug.apk

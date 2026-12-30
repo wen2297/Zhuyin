@@ -86,10 +86,17 @@ int8 量化約 1.5 MB），由 `scripts/train_neural_model.py` 離線訓練，
 
 ## 其他第三方元件
 
+- **0c D512 選字模型 (`Funmula/0c-sequence-d512`, `q4/`)**：
+  - 來源：<https://huggingface.co/Funmula/0c-sequence-d512>（4-bit 量化 `q4/` 目錄）
+  - 著作權：Funmula Corp Limited
+  - 授權：**MIT License**
+  - 使用方式：建置時打包為離線資產，於裝置端 CPU 執行第二階段候選詞重排，不連網、不傳送任何輸入內容。
+- **ONNX Runtime (`com.microsoft.onnxruntime:onnxruntime-android`)**：
+  - 來源：<https://github.com/microsoft/onnxruntime>
+  - 授權：**MIT License**
 - AndroidX、Material Components、Kotlin Coroutines：Apache License 2.0
 - Google ML Kit Translate：Google ML Kit 服務條款
-  （<https://developers.google.com/ml-kit/terms>）；翻譯模型於裝置端
-  下載執行，輸入法本身不傳送打字內容至伺服器。
+  （<https://developers.google.com/ml-kit/terms>）；輸入法本身不具 `INTERNET` 權限，打字內容不傳送至伺服器。
 
 ## 簽章說明
 

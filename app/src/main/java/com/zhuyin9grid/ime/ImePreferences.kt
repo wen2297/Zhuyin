@@ -239,6 +239,13 @@ class ImePreferences(context: Context) {
             prefs.edit().putString(KEY_DICT_LAST_ERROR, value).apply()
         }
 
+    var enableNeuralReranker: Boolean
+        get() = prefs.getBoolean(KEY_ENABLE_NEURAL_RERANKER, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_NEURAL_RERANKER, value).apply()
+            requestGoogleCloudBackup()
+        }
+
     fun registerOnPreferenceChangeListener(
         listener: SharedPreferences.OnSharedPreferenceChangeListener
     ) {
@@ -263,6 +270,7 @@ class ImePreferences(context: Context) {
         const val KEY_INPUT_KEYBOARD_MODE = "input_keyboard_mode"
         const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
         const val KEY_ENABLE_41KEY_ABBREVIATION = "enable_41key_abbreviation"
+        const val KEY_ENABLE_NEURAL_RERANKER = "enable_neural_reranker"
         const val KEY_SWIPE_INPUT = "swipe_input_enabled"
         const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"

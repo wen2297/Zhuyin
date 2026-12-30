@@ -12,3 +12,4 @@
 *.keystore
 keystore/
 __pycache__/
+app/src/main/assets/reranker/
