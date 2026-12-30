@@ -821,7 +821,8 @@ class ZhuyinEngine(
          * nor writes the shared query cache, so variant results cannot
          * evict real keystroke queries.
          */
-        lightweightExactViterbiOnly: Boolean = false
+        lightweightExactViterbiOnly: Boolean = false,
+        enable41KeyAbbreviation: Boolean = true
     ): QueryResult {
         if (tokens.isEmpty() || !isLoaded) {
             return QueryResult(emptyList(), emptyList(), hasFirstToneMatches = false)
@@ -842,7 +843,8 @@ class ZhuyinEngine(
             enableFuzzyCorrection = effectiveFuzzy,
             useFullKeyboard = useFullKeyboard,
             previousPreviousCommittedWord = previousPreviousCommittedWord,
-            prevContext = prevContext
+            prevContext = prevContext,
+            enable41KeyAbbreviation = enable41KeyAbbreviation
         )
         if (!lightweightExactViterbiOnly) synchronized(cacheLock) {
             queryCache[cacheKey]?.let { return it }
@@ -869,7 +871,8 @@ class ZhuyinEngine(
                     enableFuzzyCorrection = !effectiveFuzzy,
                     useFullKeyboard = useFullKeyboard,
                     previousPreviousCommittedWord = previousPreviousCommittedWord,
-                    prevContext = prevContext
+                    prevContext = prevContext,
+                    enable41KeyAbbreviation = enable41KeyAbbreviation
                 )
                 val alt = queryCache[altKey]
                 if (alt != null && alt.candidates.isNotEmpty() && !alt.isFuzzyCorrected) {
@@ -1292,14 +1295,11 @@ class ZhuyinEngine(
         // complete syllables （ㄊㄅ -> 台北， ㄅㄓㄉ -> 不知道）, never for
         // ㄊㄚ which is already a complete syllable.
         if (!lightweightExactViterbiOnly && lockedReading == null &&
+            enable41KeyAbbreviation && isExactMode &&
             parsed.phoneticLength in 2..6 && !hasExactMultiFullSpan &&
-            isExactMode && !isLegalCompleteSyllableSequence(parsed)
+            !isSingleValidFullSyllable(parsed)
         ) {
-            val initialsHits = if (isExactMode) {
-                dictLookup.queryByInitialsReading(parsed.phoneticString, 40)
-            } else {
-                dictLookup.queryByInitialsCode(parsed.digitString, 40)
-            }
+            val initialsHits = dictLookup.queryByInitialsReading(parsed.phoneticString, 40)
             for (hit in initialsHits) {
                 val entry = buildEntryFromHit(hit, layout) ?: continue
                 if (!matchesInitialsEntry(entry, parsed, 0, parsed.phoneticLength)) continue
@@ -1323,6 +1323,7 @@ class ZhuyinEngine(
         // indexed lookups), at least one abbreviated syllable required
         // so it never duplicates the exact/Viterbi path.
         if (!lightweightExactViterbiOnly && lockedReading == null &&
+            enable41KeyAbbreviation &&
             shouldRunAbbreviationDecode(
                 parsed, isExactMode, hasExactMultiFullSpan, hasViterbiFullSpan
             ) && shouldContinue()
@@ -1377,7 +1378,8 @@ class ZhuyinEngine(
         var result = reorderWithSafeCompletions(
             buildQueryResult(
                 allCandidates(), lockedReading, maxResults, fullRawCount,
-                reserveInitials = lockedReading == null && !hasExactMultiFullSpan && isExactMode
+                reserveInitials = lockedReading == null && !hasExactMultiFullSpan &&
+                    isExactMode && enable41KeyAbbreviation
             ),
             fullRawCount
         )
@@ -1609,15 +1611,12 @@ class ZhuyinEngine(
                 // top slot; a strong exact phrase already suppressed
                 // initials above, so complete input keeps its top-1.
                 val topInitial = strongInitials.firstOrNull()
-                // Never promote over a common exact candidate: on 9-grid
-                // ㄊㄚ (30) is also 台北's initials and ㄉㄜ (06) is also
-                // 電腦/必買's initials, and the old single-syllable
-                // shortcut put those phrases above 他/的. Promotion is
-                // only for weak collision readings （但啊-class).
+                // Never promote over any valid exact/DAG full-syllable candidate:
+                // abbreviation candidates are only promoted to #1 when the input
+                // has no full-syllable match (pure abbreviation like ㄋㄏ / ㄆˊㄧ / ㄅㄓㄉ).
                 val promoteInitial = topInitial != null &&
                     topInitial.score >= INITIALS_PROMOTE_MIN_SCORE &&
-                    (fullSpan.isEmpty() ||
-                        fullSpan.first().entry.baseFreq * 4L < topInitial.score)
+                    fullSpan.isEmpty()
                 if (promoteInitial) offer(strongInitials, 1)
                 offer(fullCommon, 3)
                 offer(strongInitials, RESERVED_INITIALS_SLOTS)
@@ -1751,7 +1750,7 @@ class ZhuyinEngine(
         return true
     }
 
-    /** True when exact-symbol input segments fully into legal syllables. */
+    /** True when exact-symbol input segments fully into legal syllables without crossing hard breaks. */
     private fun isLegalCompleteSyllableSequence(parsed: ParsedInput): Boolean {
         val str = parsed.phoneticString
         if (str.isEmpty() || str.length != parsed.phoneticLength) return false
@@ -1761,12 +1760,24 @@ class ZhuyinEngine(
             if (!reachable[i]) continue
             for (len in 1..3) {
                 val end = i + len
-                if (end <= str.length && str.substring(i, end) in ValidSyllables.ALL) {
+                if (end <= str.length &&
+                    !parsed.crossesHardBreak(i, end) &&
+                    str.substring(i, end) in ValidSyllables.ALL
+                ) {
                     reachable[end] = true
                 }
             }
         }
         return reachable[str.length]
+    }
+
+    /** True when exact-symbol input is a single valid complete syllable (e.g. ㄊㄚ, ㄉㄜ). */
+    private fun isSingleValidFullSyllable(parsed: ParsedInput): Boolean {
+        val str = parsed.phoneticString
+        return parsed.phoneticLength in 1..3 &&
+            str.length == parsed.phoneticLength &&
+            !parsed.crossesHardBreak(0, parsed.phoneticLength) &&
+            str in ValidSyllables.ALL
     }
 
     private fun shouldRunAbbreviationDecode(
@@ -1908,7 +1919,12 @@ class ZhuyinEngine(
             if (states.isEmpty()) continue
             for (edge in edgesByStart[start]) {
                 val entry = edge.entry
-                val personalUni = if (hasUnigrams) {
+                val demotion = if (userFreqStore.hasDemotions) {
+                    userFreqStore.demotionPenalty(entry.word)
+                } else {
+                    0.0
+                }
+                val personalUni = if (demotion <= 0.0 && hasUnigrams) {
                     (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
                         ABBREVIATION_PERSONAL_UNI_WEIGHT)
                         .coerceAtMost(ABBREVIATION_PERSONAL_CAP)
@@ -1937,13 +1953,13 @@ class ZhuyinEngine(
                             ABBREVIATION_CORPUS_WEIGHT +
                             neural.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
                             ABBREVIATION_NEURAL_WEIGHT
-                        if (hasBigrams) {
+                        if (demotion <= 0.0 && hasBigrams) {
                             transition += (userFreqStore.personalBigramScore(
                                 prevWord, entry.word
                             ) * ABBREVIATION_PERSONAL_BI_WEIGHT)
                                 .coerceAtMost(ABBREVIATION_PERSONAL_CAP)
                         }
-                        if (hasTrigrams && !prev2Word.isNullOrEmpty()) {
+                        if (demotion <= 0.0 && hasTrigrams && !prev2Word.isNullOrEmpty()) {
                             transition += (userFreqStore.personalTrigramScore(
                                 prev2Word, prevWord, entry.word
                             ) * ABBREVIATION_PERSONAL_BI_WEIGHT)
@@ -1953,7 +1969,7 @@ class ZhuyinEngine(
                     transition = transition.coerceIn(
                         -ABBREVIATION_TRANSITION_CAP, ABBREVIATION_TRANSITION_CAP
                     )
-                    val bonus = prev.bonus + transition + personalUni -
+                    val bonus = prev.bonus + transition + personalUni - demotion -
                         edge.abbreviatedSyllables * ABBREVIATION_SYLLABLE_PENALTY -
                         if (prev.depth > 0) ABBREVIATION_SEGMENT_PENALTY else 0.0
                     dp[edge.end].add(
@@ -2428,7 +2444,8 @@ class ZhuyinEngine(
         enableFuzzyCorrection: Boolean,
         useFullKeyboard: Boolean,
         previousPreviousCommittedWord: String? = null,
-        prevContext: String = ""
+        prevContext: String = "",
+        enable41KeyAbbreviation: Boolean = true
     ): String {
         val sb = StringBuilder(48)
         sb.append(layout.ordinal).append('|')
@@ -2455,6 +2472,7 @@ class ZhuyinEngine(
             .append('|').append(if (autoSegment) '1' else '0')
             .append('|').append(if (enableFuzzyCorrection) '1' else '0')
             .append('|').append(if (useFullKeyboard) '1' else '0')
+            .append('|').append(if (enable41KeyAbbreviation) '1' else '0')
         val ovs = getNodeOverrides()
         if (ovs.isNotEmpty()) {
             sb.append('|')

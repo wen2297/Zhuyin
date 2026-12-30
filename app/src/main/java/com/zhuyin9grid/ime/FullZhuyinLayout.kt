@@ -141,7 +141,7 @@ object SpatialSoftKeyResolver {
     private const val MAX_NEIGHBOR_DIST_FACTOR = 0.95
     private const val ADJACENT_ROW_Y_FACTOR = 1.35f
     private const val PENALTY_BASE = 1.8
-    private const val PENALTY_SLOPE = 3.5
+    private const val PENALTY_SLOPE = 3.2
 
     fun resolve(
         keys: List<KeyBounds>,

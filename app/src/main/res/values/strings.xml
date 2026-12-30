@@ -152,4 +152,11 @@
     <string name="cand_action_demote">降頻隱藏</string>
     <string name="cand_action_delete_user">刪除自訂詞</string>
     <string name="cand_action_cancel">取消</string>
+    <string name="pref_41key_abbr_title">41 鍵聲母縮寫（超注音式）</string>
+    <string name="pref_41key_abbr_summary">僅 41 鍵模式生效，可輸入聲母縮寫與聲調過濾（如 ㄋㄏ→你好、ㄆˊㄧ→朋友、ㄅㄓㄉ→不知道）；九宮格不啟用</string>
+    <string name="expanded_section_phrases">詞組</string>
+    <string name="expanded_section_single_chars">單字</string>
+    <string name="expanded_tone_all">不限</string>
+    <string name="expanded_tone_first">一聲</string>
+    <string name="cd_collapse_candidates">收合候選字盤</string>
 </resources>

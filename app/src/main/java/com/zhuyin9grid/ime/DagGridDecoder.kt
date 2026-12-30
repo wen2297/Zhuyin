@@ -631,3 +631,44 @@ class DagGridDecoder(
         private const val CORPUS_NEURAL_TOTAL_CAP = 3.0
     }
 }
+
+/**
+ * Partitioned candidate lists for the thick-thumb expanded candidate grid:
+ * multi-character phrases in [phrases] and single characters in [singleChars].
+ */
+data class CategorizedCandidates(
+    val phrases: List<Candidate>,
+    val singleChars: List<Candidate>
+)
+
+/**
+ * Pure-JVM helper for the expanded candidate grid: filters candidates by an optional
+ * quick tone pill (matching the first syllable's tone) and partitions them into
+ * Phrase (`word.codePointCount >= 2`) and Single-Char (`word.codePointCount == 1`)
+ * sections while preserving ranking order and deduplicating by word.
+ */
+object ExpandedCandidateHelper {
+    fun partitionAndFilter(
+        candidates: List<Candidate>,
+        toneFilter: ZhuyinTone = ZhuyinTone.ANY
+    ): CategorizedCandidates {
+        if (candidates.isEmpty()) return CategorizedCandidates(emptyList(), emptyList())
+        val phrases = ArrayList<Candidate>()
+        val singleChars = ArrayList<Candidate>()
+        val seen = HashSet<String>(candidates.size * 2)
+        for (cand in candidates) {
+            if (toneFilter != ZhuyinTone.ANY) {
+                val firstTone = cand.entry.syllables.firstOrNull()?.tone
+                if (firstTone != toneFilter) continue
+            }
+            val word = cand.entry.word
+            if (word.isEmpty() || !seen.add(word)) continue
+            if (word.codePointCount(0, word.length) >= 2) {
+                phrases.add(cand)
+            } else {
+                singleChars.add(cand)
+            }
+        }
+        return CategorizedCandidates(phrases = phrases, singleChars = singleChars)
+    }
+}

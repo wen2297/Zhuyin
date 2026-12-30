@@ -117,6 +117,13 @@ class ImePreferences(context: Context) {
         get() = prefs.getBoolean(KEY_FUZZY_CORRECTION, true)
         set(value) = prefs.edit().putBoolean(KEY_FUZZY_CORRECTION, value).apply()
 
+    var enable41KeyAbbreviation: Boolean
+        get() = prefs.getBoolean(KEY_ENABLE_41KEY_ABBREVIATION, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_ENABLE_41KEY_ABBREVIATION, value).apply()
+            requestGoogleCloudBackup()
+        }
+
     var swipeInputEnabled: Boolean
         get() = prefs.getBoolean(KEY_SWIPE_INPUT, true)
         set(value) = prefs.edit().putBoolean(KEY_SWIPE_INPUT, value).apply()
@@ -255,6 +262,7 @@ class ImePreferences(context: Context) {
         const val KEY_USE_FULL_KEYBOARD = "use_full_keyboard"
         const val KEY_INPUT_KEYBOARD_MODE = "input_keyboard_mode"
         const val KEY_FUZZY_CORRECTION = "fuzzy_correction_enabled"
+        const val KEY_ENABLE_41KEY_ABBREVIATION = "enable_41key_abbreviation"
         const val KEY_SWIPE_INPUT = "swipe_input_enabled"
         const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"

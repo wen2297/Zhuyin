@@ -313,6 +313,12 @@ class MainActivity : AppCompatActivity() {
             prefs.undoCommitOnBackspace = isChecked
         }
 
+        val switch41KeyAbbr = findViewById<MaterialSwitch>(R.id.switch_41key_abbreviation)
+        switch41KeyAbbr.isChecked = prefs.enable41KeyAbbreviation
+        switch41KeyAbbr.setOnCheckedChangeListener { _, isChecked ->
+            prefs.enable41KeyAbbreviation = isChecked
+        }
+
         val switchNextWordAssoc = findViewById<MaterialSwitch>(R.id.switch_next_word_assoc)
         switchNextWordAssoc.isChecked = prefs.showNextWordAssociations
         switchNextWordAssoc.setOnCheckedChangeListener { _, isChecked ->

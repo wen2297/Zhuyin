@@ -145,7 +145,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotAutoSeg: Boolean,
         val snapshotFuzzy: Boolean,
         val snapshotFullKb: Boolean,
-        val deferFuzzy: Boolean
+        val deferFuzzy: Boolean,
+        val snapshotAbbr41: Boolean = true
     )
 
     private val cachedTextBeforeCursor = StringBuilder(MAX_CACHED_CONTEXT_CHARS)
@@ -234,8 +235,12 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private var scrollCandidates: HorizontalScrollView? = null
     private var containerCandidates: LinearLayout? = null
-    private var panelExpandedCandidates: ScrollView? = null
+    private var panelExpandedCandidates: LinearLayout? = null
+    private var scrollExpandedCandidates: ScrollView? = null
+    private var containerExpandedTones: LinearLayout? = null
+    private var btnCollapseExpanded: ImageView? = null
     private var containerExpandedCandidates: LinearLayout? = null
+    private var expandedToneFilter: ZhuyinTone = ZhuyinTone.ANY
 
     private var panelZhuyin: LinearLayout? = null
     private var panelFullZhuyin: LinearLayout? = null
@@ -454,6 +459,14 @@ class Zhuyin9GridImeService : InputMethodService() {
                 ImePreferences.KEY_USE_FULL_KEYBOARD -> {
                     mainHandler.post {
                         applyFullKeyboardToggleLive()
+                    }
+                }
+
+                ImePreferences.KEY_ENABLE_41KEY_ABBREVIATION -> {
+                    mainHandler.post {
+                        if (inputTokens.isNotEmpty()) {
+                            scheduleCandidatesRefresh(forceFullQuery = true)
+                        }
                     }
                 }
 
@@ -1212,6 +1225,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         scrollCandidates = view.findViewById(R.id.scroll_candidates)
         containerCandidates = view.findViewById(R.id.container_candidates)
         panelExpandedCandidates = view.findViewById(R.id.panel_expanded_candidates)
+        scrollExpandedCandidates = view.findViewById(R.id.scroll_expanded_candidates)
+        containerExpandedTones = view.findViewById(R.id.container_expanded_tones)
+        btnCollapseExpanded = view.findViewById(R.id.btn_collapse_expanded)
         containerExpandedCandidates = view.findViewById(R.id.container_expanded_candidates)
 
         panelZhuyin = view.findViewById(R.id.panel_zhuyin)
@@ -1455,6 +1471,10 @@ class Zhuyin9GridImeService : InputMethodService() {
             imageTintList = ColorStateList.valueOf(
                 if (isCandidatesExpanded) palette.toolbarActiveTint else palette.toolbarIconTint
             )
+        }
+        btnCollapseExpanded?.apply {
+            background = palette.buildToolbarButtonDrawable(false, iconBtnCorner)
+            imageTintList = ColorStateList.valueOf(palette.toolbarIconTint)
         }
         barCandidateAction?.setBackgroundColor(palette.keyboardBg)
         tvCandActionWord?.setTextColor(palette.keyPrimaryText)
@@ -1735,11 +1755,22 @@ class Zhuyin9GridImeService : InputMethodService() {
                 dismissCandidateActionBar()
                 if (inputTokens.isEmpty()) return@setOnClickListener
                 isCandidatesExpanded = !isCandidatesExpanded
+                expandedToneFilter = ZhuyinTone.ANY
                 if (isCandidatesExpanded) {
                     ensureQueryUpToDate(maxResults = 80) { renderTopBarsAndCandidates() }
                 } else {
                     renderTopBarsAndCandidates()
                 }
+            }
+        }
+
+        btnCollapseExpanded?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener {
+                dismissCandidateActionBar()
+                isCandidatesExpanded = false
+                expandedToneFilter = ZhuyinTone.ANY
+                renderTopBarsAndCandidates()
             }
         }
 
@@ -4178,6 +4209,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
+        val snapshotAbbr41 = prefs.enable41KeyAbbreviation
         val gen = ++queryGeneration
         isQueryPending = true
         queryJob?.cancel()
@@ -4203,7 +4235,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 snapshotAutoSeg = snapshotAutoSeg,
                 snapshotFuzzy = snapshotFuzzy,
                 snapshotFullKb = snapshotFullKb,
-                deferFuzzy = deferFuzzy
+                deferFuzzy = deferFuzzy,
+                snapshotAbbr41 = snapshotAbbr41
             )
         )
     }
@@ -4235,7 +4268,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                                 if (req.gen == queryGeneration) applyQueryResult(partial)
                             }
                         },
-                        onStageTiming = LatencyRecorder::recordEngineStage
+                        onStageTiming = LatencyRecorder::recordEngineStage,
+                        enable41KeyAbbreviation = req.snapshotAbbr41
                     )
                     mergeCustomPhraseCandidates(base, req.snapshotTokens)
                 }
@@ -4259,7 +4293,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                     snapshotPrev2 = req.snapshotPrev2,
                     snapshotPrevContext = req.snapshotPrevContext,
                     snapshotAutoSeg = req.snapshotAutoSeg,
-                    snapshotFullKb = req.snapshotFullKb
+                    snapshotFullKb = req.snapshotFullKb,
+                    snapshotAbbr41 = req.snapshotAbbr41
                 )
                 scheduleFuzzyFollowUp = req.deferFuzzy && result.candidates.none {
                     it.tier == MatchTier.EXACT || it.tier == MatchTier.VITERBI_SENTENCE
@@ -4307,7 +4342,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         snapshotPrev2: String?,
         snapshotPrevContext: String,
         snapshotAutoSeg: Boolean,
-        snapshotFullKb: Boolean
+        snapshotFullKb: Boolean,
+        snapshotAbbr41: Boolean = true
     ) {
         if (snapshotTokens.size < 2) return
         val nextTokens: List<InputToken> = if (snapshotFullKb) {
@@ -4367,7 +4403,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                         useFullKeyboard = snapshotFullKb,
                         previousPreviousCommittedWord = snapshotPrev2,
                         prevContext = snapshotPrevContext,
-                        shouldContinue = { gen == queryGeneration }
+                        shouldContinue = { gen == queryGeneration },
+                        enable41KeyAbbreviation = snapshotAbbr41
                     )
                 }
             }
@@ -4401,6 +4438,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
+        val snapshotAbbr41 = prefs.enable41KeyAbbreviation
         queryJob?.cancel()
         val gen = ++queryGeneration
         isQueryPending = true
@@ -4416,7 +4454,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                     enableFuzzyCorrection = snapshotFuzzy,
                     useFullKeyboard = snapshotFullKb,
                     previousPreviousCommittedWord = snapshotPrev2,
-                    prevContext = snapshotPrevContext
+                    prevContext = snapshotPrevContext,
+                    enable41KeyAbbreviation = snapshotAbbr41
                 )
                 mergeCustomPhraseCandidates(base, snapshotTokens)
             }
@@ -4691,6 +4730,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         inputTokens.clear()
         lockedReading = null
         isCandidatesExpanded = false
+        expandedToneFilter = ZhuyinTone.ANY
         activeEditIndex = null
         activeEditSentence = null
         editPositionCandidates = emptyList()
@@ -5051,18 +5091,61 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun renderExpandedCandidateGrid(ctx: Context, palette: KeyboardThemePalette) {
         val box = containerExpandedCandidates ?: return
-        val list = lastQueryResult.candidates
-        // Rebuilding every cell (removeAllViews + ~80 TextViews + drawables)
-        // on each render while expanded was a guaranteed frame drop; skip
-        // when the candidate words and theme are unchanged.
+        val toneBox = containerExpandedTones
+        val isEditing = activeEditIndex != null && editPositionCandidates.isNotEmpty()
+        val sourceList = if (isEditing) editPositionCandidates else lastQueryResult.candidates
+
         val signature = buildString {
             append(palette.keyboardBg)
-            for (cand in list) append('|').append(cand.entry.word)
+            append('#').append(expandedToneFilter.ordinal)
+            append('#').append(if (isEditing) activeEditIndex else -1)
+            for (cand in sourceList) append('|').append(cand.entry.word)
         }
         if (signature == lastExpandedGridSignature && box.childCount > 0) return
         lastExpandedGridSignature = signature
-        // Recycle existing cells into the pool instead of dropping ~80
-        // TextViews (and their drawables) for GC on every rebuild.
+
+        // 1. Top Tone Quick-Filter Pills: 不限 | 一聲 | ˊ | ˇ | ˋ | ˙
+        if (toneBox != null) {
+            toneBox.removeAllViews()
+            val tonePills = listOf(
+                ZhuyinTone.ANY to getString(R.string.expanded_tone_all),
+                ZhuyinTone.FIRST to getString(R.string.expanded_tone_first),
+                ZhuyinTone.SECOND to "ˊ",
+                ZhuyinTone.THIRD to "ˇ",
+                ZhuyinTone.FOURTH to "ˋ",
+                ZhuyinTone.NEUTRAL to "˙"
+            )
+            val pillCorner = dpFloat(14)
+            for ((tone, label) in tonePills) {
+                val selected = expandedToneFilter == tone
+                val pill = TextView(ctx).apply {
+                    text = label
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    maxLines = 1
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    setTypeface(null, if (selected) android.graphics.Typeface.BOLD else android.graphics.Typeface.NORMAL)
+                    setTextColor(if (selected) palette.keySelectedText else palette.keyPrimaryText)
+                    background = palette.buildChipDrawable(selected, pillCorner)
+                    setPadding(dp(12), dp(4), dp(12), dp(4))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(32)
+                    ).apply { marginEnd = dp(6) }
+                    attachCrispDownHaptic(this)
+                    setOnClickListener {
+                        if (expandedToneFilter != tone) {
+                            expandedToneFilter = tone
+                            renderExpandedCandidateGrid(ctx, palette)
+                        }
+                    }
+                }
+                toneBox.addView(pill)
+            }
+        }
+
+        // Recycle existing tile TextViews into the pool
         for (r in 0 until box.childCount) {
             val rowView = box.getChildAt(r) as? LinearLayout ?: continue
             for (c in 0 until rowView.childCount) {
@@ -5070,54 +5153,135 @@ class Zhuyin9GridImeService : InputMethodService() {
             }
         }
         box.removeAllViews()
-        val cols = 4
+
+        val categorized = ExpandedCandidateHelper.partitionAndFilter(sourceList, expandedToneFilter)
         val corner = dpFloat(KEY_CORNER_DP)
         val shadow = dp(KEY_SHADOW_DP)
-        var idx = 0
-        while (idx < list.size) {
-            val row = LinearLayout(ctx).apply {
+
+        fun obtainTile(): TextView =
+            if (expandedCellPool.isEmpty()) TextView(ctx)
+            else expandedCellPool.removeAt(expandedCellPool.lastIndex).apply {
+                (parent as? ViewGroup)?.removeView(this)
+            }
+
+        fun addSectionHeader(title: String, topMarginDp: Int) {
+            val header = TextView(ctx).apply {
+                text = title
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(palette.keyPrimarySubText)
+                setPadding(dp(4), dp(topMarginDp), dp(4), dp(4))
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+            box.addView(header)
+        }
+
+        fun bindCandidateInteractions(cell: TextView, cand: Candidate) {
+            attachCrispDownHaptic(cell)
+            cell.setOnClickListener {
+                dismissCandidateActionBar()
+                if (activeEditIndex != null) {
+                    isCandidatesExpanded = false
+                    expandedToneFilter = ZhuyinTone.ANY
+                    applyInPlaceNodeOverride(cand)
+                } else {
+                    expandedToneFilter = ZhuyinTone.ANY
+                    commitCandidate(cand)
+                }
+            }
+            cell.setOnLongClickListener {
+                performKeyTapHaptic(cell)
+                showCandidateActionBar(cand.entry.word)
+                true
+            }
+        }
+
+        // 2. Section 1: Phrases (詞組) — wrapped rounded pills, minHeight 46dp, horizontal padding 14dp
+        if (categorized.phrases.isNotEmpty()) {
+            addSectionHeader(getString(R.string.expanded_section_phrases), topMarginDp = 2)
+            val availWidthPx = (resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(240))
+            val gapPx = dp(6)
+            val padH = dp(14)
+            var currentRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(52)
-                ).apply { bottomMargin = dp(5) }
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
             }
-            for (c in 0 until cols) {
-                val cand = list.getOrNull(idx + c)
-                if (cand != null) {
-                    val cell = (if (expandedCellPool.isEmpty()) TextView(ctx)
-                        else expandedCellPool.removeAt(expandedCellPool.lastIndex)).apply {
-                        (parent as? ViewGroup)?.removeView(this)
-                        text = cand.entry.word
-                        gravity = Gravity.CENTER
-                        isClickable = true
-                        isFocusable = true
-                        maxLines = 1
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
-                        setTextColor(palette.keyPrimaryText)
-                        background = palette.buildPrimaryKeyDrawable(corner, shadow)
+            var rowUsedPx = 0
+            for (cand in categorized.phrases) {
+                val cell = obtainTile().apply {
+                    text = cand.entry.word
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    maxLines = 1
+                    minHeight = dp(46)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                    setTextColor(palette.keyPrimaryText)
+                    setPadding(padH, dp(6), padH, dp(6))
+                    background = palette.buildPrimaryKeyDrawable(corner, shadow)
+                }
+                bindCandidateInteractions(cell, cand)
+                val estWidth = (cell.paint.measureText(cand.entry.word).toInt() + padH * 2 + dp(4))
+                    .coerceAtLeast(dp(64))
+                if (rowUsedPx > 0 && rowUsedPx + gapPx + estWidth > availWidthPx) {
+                    box.addView(currentRow)
+                    currentRow = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
                         layoutParams = LinearLayout.LayoutParams(
-                            0,
                             ViewGroup.LayoutParams.MATCH_PARENT,
-                            1f
-                        ).apply {
-                            if (c < cols - 1) marginEnd = dp(5)
-                        }
-                        attachCrispDownHaptic(this)
-                        setOnClickListener {
-                            dismissCandidateActionBar()
-                            commitCandidate(cand)
-                        }
-                        setOnLongClickListener {
-                            performKeyTapHaptic(this)
-                            showCandidateActionBar(cand.entry.word)
-                            true
-                        }
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        ).apply { bottomMargin = dp(6) }
                     }
-                    row.addView(cell)
-                } else {
-                    row.addView(
-                        View(ctx).apply {
+                    rowUsedPx = 0
+                }
+                cell.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(46)
+                ).apply { marginEnd = gapPx }
+                currentRow.addView(cell)
+                rowUsedPx += (if (rowUsedPx > 0) gapPx else 0) + estWidth
+            }
+            if (currentRow.childCount > 0) {
+                box.addView(currentRow)
+            }
+        }
+
+        // 3. Section 2: Single Characters (單字) — 5-col (6-col on wide screens), minHeight 48dp
+        if (categorized.singleChars.isNotEmpty()) {
+            addSectionHeader(
+                getString(R.string.expanded_section_single_chars),
+                topMarginDp = if (categorized.phrases.isNotEmpty()) 4 else 2
+            )
+            val cols = if (resources.configuration.screenWidthDp >= 440) 6 else 5
+            val list = categorized.singleChars
+            var idx = 0
+            while (idx < list.size) {
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        dp(48)
+                    ).apply { bottomMargin = dp(5) }
+                }
+                for (c in 0 until cols) {
+                    val cand = list.getOrNull(idx + c)
+                    if (cand != null) {
+                        val cell = obtainTile().apply {
+                            text = cand.entry.word
+                            gravity = Gravity.CENTER
+                            isClickable = true
+                            isFocusable = true
+                            maxLines = 1
+                            minHeight = dp(48)
+                            setPadding(0, 0, 0, 0)
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                            setTextColor(palette.keyPrimaryText)
+                            background = palette.buildPrimaryKeyDrawable(corner, shadow)
                             layoutParams = LinearLayout.LayoutParams(
                                 0,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -5126,13 +5290,28 @@ class Zhuyin9GridImeService : InputMethodService() {
                                 if (c < cols - 1) marginEnd = dp(5)
                             }
                         }
-                    )
+                        bindCandidateInteractions(cell, cand)
+                        row.addView(cell)
+                    } else {
+                        row.addView(
+                            View(ctx).apply {
+                                layoutParams = LinearLayout.LayoutParams(
+                                    0,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    1f
+                                ).apply {
+                                    if (c < cols - 1) marginEnd = dp(5)
+                                }
+                            }
+                        )
+                    }
                 }
+                box.addView(row)
+                idx += cols
             }
-            box.addView(row)
-            idx += cols
         }
-        panelExpandedCandidates?.scrollTo(0, 0)
+
+        scrollExpandedCandidates?.scrollTo(0, 0)
     }
 
     /**
@@ -5177,8 +5356,12 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun applyInPlaceNodeOverride(optionIndex: Int) {
-        val editIdx = activeEditIndex ?: return
         val chosen = editPositionCandidates.getOrNull(optionIndex) ?: return
+        applyInPlaceNodeOverride(chosen)
+    }
+
+    private fun applyInPlaceNodeOverride(chosen: Candidate) {
+        val editIdx = activeEditIndex ?: return
         val sentence = activeEditSentence ?: lastQueryResult.candidates.firstOrNull() ?: return
         val applied = engine.overrideNode(
             charIndex = editIdx,

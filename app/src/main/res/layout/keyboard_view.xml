@@ -469,22 +469,69 @@
             android:textSize="13.5sp" />
     </LinearLayout>
 
-    <!-- Expanded Multi-Row Candidate Grid (toggled by top chevron) -->
-    <ScrollView
+    <!-- Expanded Categorized Candidate Grid (toggled by top chevron) -->
+    <LinearLayout
         android:id="@+id/panel_expanded_candidates"
         android:layout_width="match_parent"
         android:layout_height="232dp"
-        android:scrollbars="vertical"
+        android:orientation="vertical"
         android:visibility="gone">
 
         <LinearLayout
-            android:id="@+id/container_expanded_candidates"
+            android:id="@+id/row_expanded_tone_bar"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:orientation="vertical"
-            android:paddingTop="2dp"
-            android:paddingBottom="4dp" />
-    </ScrollView>
+            android:layout_height="40dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingStart="4dp"
+            android:paddingEnd="2dp">
+
+            <HorizontalScrollView
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:fadingEdgeLength="10dp"
+                android:fillViewport="true"
+                android:requiresFadingEdge="horizontal"
+                android:scrollbars="none">
+
+                <LinearLayout
+                    android:id="@+id/container_expanded_tones"
+                    android:layout_width="wrap_content"
+                    android:layout_height="match_parent"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal" />
+            </HorizontalScrollView>
+
+            <ImageView
+                android:id="@+id/btn_collapse_expanded"
+                android:layout_width="36dp"
+                android:layout_height="36dp"
+                android:layout_marginStart="4dp"
+                android:clickable="true"
+                android:contentDescription="@string/cd_collapse_candidates"
+                android:focusable="true"
+                android:padding="7dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_expand_less" />
+        </LinearLayout>
+
+        <ScrollView
+            android:id="@+id/scroll_expanded_candidates"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:scrollbars="vertical">
+
+            <LinearLayout
+                android:id="@+id/container_expanded_candidates"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:paddingTop="2dp"
+                android:paddingBottom="6dp" />
+        </ScrollView>
+    </LinearLayout>
 
     <!-- Main 4-Row x 5-Column Gboard-Style 9-Grid Zhuyin Panel (Single-Line Compact Typography) -->
     <LinearLayout
