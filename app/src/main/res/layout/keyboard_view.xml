@@ -8,15 +8,16 @@
     android:focusable="false"
     android:orientation="vertical">
 
-    <!-- 34dp Floating Composing Preview & Reading Filter Strip
+    <!-- Floating Bopomofo Reading / Tone Filter Strip
          ALWAYS laid out (INVISIBLE when idle, never GONE) so the IME window
          and host app NEVER resize or jump vertically when composing starts/ends.
-         onComputeInsets pins contentTopInsets/visibleTopInsets to keyboard_body
-         and passes idle touches straight through to the app behind this band. -->
+         Expands to 2 compact rows ONLY for 3+ syllable inputs with 2+ readings;
+         the Chinese candidate bar below ALWAYS stays 1 single row. -->
     <HorizontalScrollView
         android:id="@+id/bar_composing_strip"
         android:layout_width="match_parent"
-        android:layout_height="34dp"
+        android:layout_height="wrap_content"
+        android:minHeight="34dp"
         android:clickable="true"
         android:clipToPadding="false"
         android:focusable="true"
@@ -26,11 +27,27 @@
         android:visibility="invisible">
 
         <LinearLayout
-            android:id="@+id/container_composing_readings"
+            android:id="@+id/container_composing_strip_rows"
             android:layout_width="wrap_content"
-            android:layout_height="match_parent"
+            android:layout_height="wrap_content"
             android:gravity="center_vertical"
-            android:orientation="horizontal" />
+            android:orientation="vertical">
+
+            <LinearLayout
+                android:id="@+id/container_composing_readings"
+                android:layout_width="wrap_content"
+                android:layout_height="32dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal" />
+
+            <LinearLayout
+                android:id="@+id/container_composing_readings_row2"
+                android:layout_width="wrap_content"
+                android:layout_height="30dp"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:visibility="gone" />
+        </LinearLayout>
     </HorizontalScrollView>
 
     <!-- Fixed-height opaque keyboard body (stays anchored at the exact same Y coordinate) -->

@@ -765,3 +765,26 @@ object ExpandedCandidateHelper {
         return CategorizedCandidates(phrases = phrases, singleChars = singleChars)
     }
 }
+
+/**
+ * Pure-JVM layout helper for the top Bopomofo reading/tone selector strip
+ * (above the single-row Chinese candidate bar):
+ * - Keeps 1 compact row for short inputs (`syllableCount < 3`) or a single reading.
+ * - For `syllableCount >= 3` with 2+ readings, stacks readings across 2 rows
+ *   (even indices 0, 2, 4... in Row 1; odd indices 1, 3, 5... in Row 2) so the
+ *   #1 and #2 long Bopomofo readings sit directly one above the other.
+ */
+object BopomofoStripLayoutHelper {
+    fun <T> partitionBopomofoStrip(
+        readings: List<T>,
+        syllableCount: Int
+    ): Pair<List<T>, List<T>> {
+        if (syllableCount < 3 || readings.size <= 1) return readings to emptyList()
+        val row1 = ArrayList<T>((readings.size + 1) / 2)
+        val row2 = ArrayList<T>(readings.size / 2)
+        for (i in readings.indices) {
+            if (i % 2 == 0) row1.add(readings[i]) else row2.add(readings[i])
+        }
+        return row1 to row2
+    }
+}

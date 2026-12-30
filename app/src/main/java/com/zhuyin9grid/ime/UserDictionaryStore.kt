@@ -171,6 +171,22 @@ class UserDictionaryStore(
         return removed
     }
 
+    override fun recordSelection(
+        word: String,
+        reading: String,
+        prevWord: String?,
+        isExplicitCorrection: Boolean
+    ) {
+        val clean = word.trim()
+        if (clean.isEmpty()) return
+        val weight = if (isExplicitCorrection) 2 else 1
+        if (isExplicitCorrection) clearDemotion(clean)
+        incrementUnigramCount(clean, reading, weight)
+        if (!prevWord.isNullOrEmpty()) {
+            incrementBigramCount(prevWord, clean, weight)
+        }
+    }
+
     override fun deleteUserWord(word: String): Boolean {
         val clean = word.trim()
         if (clean.isEmpty()) return false

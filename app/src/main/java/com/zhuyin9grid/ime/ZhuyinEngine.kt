@@ -242,6 +242,28 @@ interface UserFrequencyStore {
     fun isWordDemoted(word: String): Boolean = demotionPenalty(word) > 0.0
     fun demoteWord(word: String, penalty: Double = UnifiedLogProb.DEMOTION_PENALTY) {}
     fun clearDemotion(word: String): Boolean = false
+
+    /**
+     * Records a committed word selection with explicit-correction weighting:
+     * - Passive #1 acceptance (`isExplicitCorrection = false`): gentle +1 increment.
+     * - Explicit user correction (`isExplicitCorrection = true`, e.g., rank > 0,
+     *   in-place Node Override, or reading switch): stronger +2 increment, clears
+     *   any prior demotion, and records contextual bigram `(prevWord -> word)`.
+     */
+    fun recordSelection(
+        word: String,
+        reading: String,
+        prevWord: String? = null,
+        isExplicitCorrection: Boolean = false
+    ) {
+        if (word.isEmpty()) return
+        val weight = if (isExplicitCorrection) 2 else 1
+        if (isExplicitCorrection) clearDemotion(word)
+        incrementUnigramCount(word, reading, weight)
+        if (!prevWord.isNullOrEmpty()) {
+            incrementBigramCount(prevWord, word, weight)
+        }
+    }
     fun deleteUserWord(word: String): Boolean = false
     fun hasUserWord(word: String): Boolean = false
 }
@@ -622,12 +644,16 @@ class ZhuyinEngine(
         candidate: Candidate,
         previousCommittedWord: String? = null,
         previousPreviousCommittedWord: String? = null,
-        selectedRank: Int = 0
+        selectedRank: Int = 0,
+        isExplicitCorrection: Boolean = selectedRank >= 1
     ) {
-        val weight = if (selectedRank >= 1) 2 else 1
+        val weight = if (isExplicitCorrection) 2 else 1
         var prev2 = previousPreviousCommittedWord
         var prev = previousCommittedWord
         for (segment in candidate.segments) {
+            if (isExplicitCorrection) {
+                userFreqStore.clearDemotion(segment.word)
+            }
             userFreqStore.incrementUnigramCount(segment.word, segment.zhuyin, weight)
             if (!prev.isNullOrEmpty()) {
                 userFreqStore.incrementBigramCount(prev, segment.word, weight)
@@ -637,6 +663,18 @@ class ZhuyinEngine(
             }
             prev2 = prev
             prev = segment.word
+        }
+        if (isExplicitCorrection && candidate.segments.size >= 2) {
+            val fullWord = candidate.entry.word
+            val fullLen = fullWord.codePointCount(0, fullWord.length)
+            if (fullLen in 2..6) {
+                userFreqStore.recordSelection(
+                    word = fullWord,
+                    reading = candidate.entry.zhuyin,
+                    prevWord = previousCommittedWord,
+                    isExplicitCorrection = true
+                )
+            }
         }
         invalidateCache()
     }

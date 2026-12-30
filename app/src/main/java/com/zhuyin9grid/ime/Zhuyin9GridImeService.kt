@@ -183,6 +183,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private var barComposingStrip: HorizontalScrollView? = null
     private var containerComposingReadings: LinearLayout? = null
+    private var containerComposingReadingsRow2: LinearLayout? = null
     private var barTopIdle: View? = null
     private var barTopComposing: View? = null
     private var btnEmojiToggle: ImageView? = null
@@ -297,6 +298,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var emptyCandidateHintView: TextView? = null
     private var resetFilterChipView: TextView? = null
     private val readingChipPool = mutableListOf<TextView>()
+    private val readingChipPoolRow2 = mutableListOf<TextView>()
+    private val lastReadingTextsRow2 = ArrayList<String?>(READING_POOL_SIZE)
+    private val lastReadingStatesRow2 = ArrayList<Int>(READING_POOL_SIZE)
 
     // State caches to skip redundant background/drawable rebuilds on rapid typing
     private var lastSideComposing: Boolean? = null
@@ -1195,6 +1199,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         keyboardBody = view.findViewById(R.id.keyboard_body)
         barComposingStrip = view.findViewById(R.id.bar_composing_strip)
         containerComposingReadings = view.findViewById(R.id.container_composing_readings)
+        containerComposingReadingsRow2 = view.findViewById(R.id.container_composing_readings_row2)
         barTopIdle = view.findViewById(R.id.bar_top_idle)
         barTopComposing = view.findViewById(R.id.bar_top_composing)
         btnEmojiToggle = view.findViewById(R.id.btn_emoji_toggle)
@@ -1379,6 +1384,10 @@ class Zhuyin9GridImeService : InputMethodService() {
         readingChipPool.clear()
         lastReadingTexts.clear()
         lastReadingStates.clear()
+        readingChipPoolRow2.clear()
+        lastReadingTextsRow2.clear()
+        lastReadingStatesRow2.clear()
+        containerComposingReadingsRow2?.removeAllViews()
         lastReadingThemeBg = 0
 
         val resetChip = TextView(ctx).apply {
@@ -4586,7 +4595,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                     candidate = candidate,
                     previousCommittedWord = learnPrev,
                     previousPreviousCommittedWord = learnPrev2,
-                    selectedRank = selectedRank
+                    selectedRank = selectedRank,
+                    isExplicitCorrection = (selectedRank > 0) || lockedBeforeCommit != null
                 )
             }
             val words = candidate.segments.map { it.word }
@@ -4790,6 +4800,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         }
         if (isComposing) {
             renderComposingPreviewStrip(ctx, palette)
+        } else {
+            setVisibilityIfChanged(containerComposingReadingsRow2, View.GONE)
         }
 
         // Single 44dp top bar toggles cleanly between Idle toolbar and Composing / Association bar
@@ -5014,80 +5026,121 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val readings = overrideReadings
             ?: lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
-        // Dynamically grow pool if needed so NO valid reading is ever truncated
-        val readingsBox = containerComposingReadings
-        while (readingChipPool.size < readings.size && readingsBox != null) {
-            val chip = TextView(ctx).apply {
-                gravity = Gravity.CENTER
-                isClickable = true
-                isFocusable = true
-                includeFontPadding = false
-                maxLines = 1
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.5f)
-                setPadding(dp(11), dp(4), dp(11), dp(4))
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    dp(30)
-                ).apply { marginEnd = dp(6) }
-                visibility = View.GONE
-                attachCrispDownHaptic(this)
-                setOnClickListener { v ->
-                    val reading = v.getTag(R.id.container_composing_readings) as? String
-                        ?: return@setOnClickListener
-                    lockedReading = if (lockedReading == reading) null else reading
-                    scheduleCandidatesRefresh()
-                }
-            }
-            readingChipPool.add(chip)
-            lastReadingTexts.add(null)
-            lastReadingStates.add(-1)
-            readingsBox.addView(chip)
-        }
-
-        val count = readings.size
-        val lockedBgCorner = dpFloat(10)
+        val estimatedSyllables = maxOf(
+            lastQueryResult.candidates.firstOrNull()?.entry?.syllables?.size ?: 0,
+            readings.firstOrNull()?.count { it == 'ˊ' || it == 'ˇ' || it == 'ˋ' || it == '˙' || it == 'ˉ' } ?: 0,
+            if ((readings.firstOrNull()?.length ?: 0) >= 6) 3 else 0
+        )
+        val (row1Readings, row2Readings) = BopomofoStripLayoutHelper.partitionBopomofoStrip(
+            readings = readings,
+            syllableCount = estimatedSyllables
+        )
+        val isTwoRow = row2Readings.isNotEmpty()
         val themeChanged = lastReadingThemeBg != palette.keyboardBg
         if (themeChanged) {
             lastReadingThemeBg = palette.keyboardBg
         }
 
-        for (i in 0 until readingChipPool.size) {
-            val chip = readingChipPool[i]
-            if (i < count) {
-                val reading = readings[i]
-                val isLocked = reading == lockedReading
-                val isActive = isLocked || (lockedReading == null && i == 0)
-                val stateCode = if (isLocked) 2 else if (isActive) 1 else 0
-                // Zero-allocation diff: unchanged chips skip text/typeface/color
-                // and locked-chip drawable allocation entirely.
-                if (themeChanged || lastReadingTexts[i] != reading || lastReadingStates[i] != stateCode) {
-                    lastReadingTexts[i] = reading
-                    lastReadingStates[i] = stateCode
-                    chip.setTag(R.id.container_composing_readings, reading)
-                    chip.text = reading
-                    chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
-                    chip.setTextColor(
-                        when {
-                            isLocked -> palette.keyAccentText
-                            isActive -> palette.keyPrimaryText
-                            else -> palette.keyPrimarySubText
-                        }
-                    )
-                    chip.background = if (isLocked) {
-                        cachedLockedChipDrawable(palette)
-                    } else {
-                        null
+        fun bindReadingRow(
+            box: LinearLayout?,
+            pool: MutableList<TextView>,
+            lastTexts: MutableList<String?>,
+            lastStates: MutableList<Int>,
+            rowReadings: List<String>,
+            isRow1: Boolean
+        ) {
+            if (box == null) return
+            val chipHeightDp = if (isTwoRow) 28 else 30
+            val chipTextSp = if (isTwoRow) 14f else 15.5f
+            while (pool.size < rowReadings.size) {
+                val chip = TextView(ctx).apply {
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    includeFontPadding = false
+                    maxLines = 1
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, chipTextSp)
+                    setPadding(dp(10), dp(2), dp(10), dp(2))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(chipHeightDp)
+                    ).apply { marginEnd = dp(6) }
+                    visibility = View.GONE
+                    attachCrispDownHaptic(this)
+                    setOnClickListener { v ->
+                        val reading = v.getTag(R.id.container_composing_readings) as? String
+                            ?: return@setOnClickListener
+                        lockedReading = if (lockedReading == reading) null else reading
+                        scheduleCandidatesRefresh()
                     }
                 }
-                setVisibilityIfChanged(chip, View.VISIBLE)
-            } else {
-                setVisibilityIfChanged(chip, View.GONE)
+                pool.add(chip)
+                lastTexts.add(null)
+                lastStates.add(-1)
+                box.addView(chip)
+            }
+
+            for (i in 0 until pool.size) {
+                val chip = pool[i]
+                if (i < rowReadings.size) {
+                    val reading = rowReadings[i]
+                    val isLocked = reading == lockedReading
+                    val isActive = isLocked || (lockedReading == null && isRow1 && i == 0)
+                    val stateCode = (if (isLocked) 2 else if (isActive) 1 else 0) + (if (isTwoRow) 10 else 0)
+                    if (themeChanged || lastTexts[i] != reading || lastStates[i] != stateCode) {
+                        lastTexts[i] = reading
+                        lastStates[i] = stateCode
+                        chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, chipTextSp)
+                        val lp = chip.layoutParams
+                        if (lp != null && lp.height != dp(chipHeightDp)) {
+                            lp.height = dp(chipHeightDp)
+                            chip.layoutParams = lp
+                        }
+                        chip.setTag(R.id.container_composing_readings, reading)
+                        chip.text = reading
+                        chip.setTypeface(null, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+                        chip.setTextColor(
+                            when {
+                                isLocked -> palette.keyAccentText
+                                isActive -> palette.keyPrimaryText
+                                else -> palette.keyPrimarySubText
+                            }
+                        )
+                        chip.background = if (isLocked) {
+                            cachedLockedChipDrawable(palette)
+                        } else {
+                            null
+                        }
+                    }
+                    setVisibilityIfChanged(chip, View.VISIBLE)
+                } else {
+                    setVisibilityIfChanged(chip, View.GONE)
+                }
             }
         }
+
+        bindReadingRow(
+            box = containerComposingReadings,
+            pool = readingChipPool,
+            lastTexts = lastReadingTexts,
+            lastStates = lastReadingStates,
+            rowReadings = row1Readings,
+            isRow1 = true
+        )
+        setVisibilityIfChanged(containerComposingReadingsRow2, if (isTwoRow) View.VISIBLE else View.GONE)
+        bindReadingRow(
+            box = containerComposingReadingsRow2,
+            pool = readingChipPoolRow2,
+            lastTexts = lastReadingTextsRow2,
+            lastStates = lastReadingStatesRow2,
+            rowReadings = row2Readings,
+            isRow1 = false
+        )
+
         // Long composing (5+ syllables): anchor to the RIGHT end so the
         // trailing Bopomofo being edited/deleted is always visible; the
         // strip itself stays VISIBLE whenever composing is non-empty.
-        val scrollKey = readings.joinToString("|") + "#" + inputTokens.size
+        val scrollKey = readings.joinToString("|") + "#" + inputTokens.size + "#" + isTwoRow
         if (scrollKey != lastStripScrollKey) {
             lastStripScrollKey = scrollKey
             barComposingStrip?.let { strip ->
