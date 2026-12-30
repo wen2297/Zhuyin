@@ -35,20 +35,6 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Cache 0c D512-Q4 ONNX reranker model
-        uses: actions/cache@v4
-        with:
-          path: app/src/main/assets/reranker
-          key: reranker-0c-d512-q4-d210680
-
-      - name: Fetch 0c D512-Q4 ONNX reranker model
-        run: python3 scripts/fetch_reranker_q4.py
-
-      - name: Verify 0c D512-Q4 official reference cases
-        run: |
-          python3 -m pip install --quiet onnxruntime numpy
-          python3 scripts/verify_reranker_q4.py
-
       - name: Run unit tests, lint, and assemble Debug APK
         run: |
           set -o pipefail
@@ -58,29 +44,20 @@ jobs:
             exit 1
           }
 
-      - name: Verify merged manifest has zero INTERNET permission
+      - name: Verify merged manifest has zero INTERNET permission and APK has zero onnxruntime
         run: |
           MERGED="app/build/intermediates/merged_manifests/debug/processDebugManifest/AndroidManifest.xml"
           if grep -q 'android.permission.INTERNET' "$MERGED"; then
             echo "ERROR: android.permission.INTERNET leaked into merged manifest!"
             exit 1
           fi
-          echo "Verified: zero INTERNET permission in merged manifest."
-
-      - name: Verify minified APK preserves ONNX JNI classes and q4 assets
-        run: |
           APK="app/build/outputs/apk/debug/app-debug.apk"
-          unzip -l "$APK" | grep -q "assets/reranker/model.onnx$"
-          unzip -l "$APK" | grep -q "assets/reranker/model.onnx.data$"
-          unzip -l "$APK" | grep -q "assets/reranker/vocab.json$"
-          unzip -l "$APK" | grep -q "assets/reranker/manifest.json$"
-          MAP="app/build/outputs/mapping/debug/mapping.txt"
-          if [ -f "$MAP" ]; then
-            grep -q "ai.onnxruntime.OrtSession -> ai.onnxruntime.OrtSession:" "$MAP"
-            grep -q "ai.onnxruntime.OnnxTensor -> ai.onnxruntime.OnnxTensor:" "$MAP"
-            echo "Verified: R8 preserved ai.onnxruntime.OrtSession and OnnxTensor un-obfuscated."
+          if unzip -l "$APK" | grep -qiE "onnxruntime|assets/reranker"; then
+            echo "ERROR: onnxruntime or reranker assets found in APK!"
+            exit 1
           fi
-          echo "Verified: APK bundles all 4 uncompressed reranker assets."
+          echo "Verified: zero INTERNET permission, zero onnxruntime/reranker in APK."
+          ls -lh "$APK"
 
       - name: Rename Debug APK
         run: cp app/build/outputs/apk/debug/app-debug.apk Zhuyin9GridIME-debug.apk

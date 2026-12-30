@@ -132,6 +132,104 @@ class NeuralModel private constructor(
         return sum * scale.toDouble()
     }
 
+    /**
+     * Multi-word context-window rerank score (100% pure Kotlin, < 0.05ms):
+     * - Builds a recency-weighted context embedding vector from the last up to 5
+     *   in-vocab tokens in [contextTokens] (weights: 1.0, 0.72, 0.50, 0.35, 0.25).
+     * - Computes normalized cosine similarity between this context vector and each
+     *   in-vocab token in [candidateTokens].
+     * - Adds internal coherence between consecutive tokens inside [candidateTokens].
+     */
+    fun scoreContextWindow(
+        contextTokens: List<String>,
+        candidateTokens: List<String>
+    ): Double {
+        if (candidateTokens.isEmpty()) return 0.0
+
+        var ctxScore = 0.0
+        if (contextTokens.isNotEmpty()) {
+            val ctxVec = FloatArray(dim)
+            var totalWeight = 0.0
+            var used = 0
+            for (idx in contextTokens.size - 1 downTo 0) {
+                if (used >= CONTEXT_WINDOW_WEIGHTS.size) break
+                val token = contextTokens[idx]
+                val vi = vocabIndex[token] ?: continue
+                val w = CONTEXT_WINDOW_WEIGHTS[used]
+                val off = vi * dim
+                for (d in 0 until dim) {
+                    ctxVec[d] += (contextEmb[off + d].toInt() * w).toFloat()
+                }
+                totalWeight += w
+                used++
+            }
+            if (totalWeight > 0.0) {
+                var ctxNormSq = 0.0
+                for (d in 0 until dim) {
+                    val v = ctxVec[d].toDouble()
+                    ctxNormSq += v * v
+                }
+                val ctxNorm = kotlin.math.sqrt(ctxNormSq)
+                if (ctxNorm > 1e-6) {
+                    var matched = 0
+                    var sumCos = 0.0
+                    for (candTok in candidateTokens) {
+                        val ci = vocabIndex[candTok] ?: continue
+                        val cOff = ci * dim
+                        var dot = 0.0
+                        var cNormSq = 0.0
+                        for (d in 0 until dim) {
+                            val cv = candidateEmb[cOff + d].toDouble()
+                            dot += ctxVec[d] * cv
+                            cNormSq += cv * cv
+                        }
+                        val cNorm = kotlin.math.sqrt(cNormSq)
+                        if (cNorm > 1e-6) {
+                            sumCos += dot / (ctxNorm * cNorm)
+                            matched++
+                        }
+                    }
+                    if (matched > 0) {
+                        ctxScore = (sumCos / matched).coerceIn(-1.0, 1.0)
+                    }
+                }
+            }
+        }
+
+        // Internal coherence across consecutive tokens inside the candidate itself
+        var coherenceScore = 0.0
+        if (candidateTokens.size >= 2) {
+            var pairs = 0
+            var sumPair = 0.0
+            for (i in 0 until candidateTokens.size - 1) {
+                val pi = vocabIndex[candidateTokens[i]] ?: continue
+                val ni = vocabIndex[candidateTokens[i + 1]] ?: continue
+                val pOff = pi * dim
+                val nOff = ni * dim
+                var dot = 0.0
+                var pNormSq = 0.0
+                var nNormSq = 0.0
+                for (d in 0 until dim) {
+                    val pv = contextEmb[pOff + d].toDouble()
+                    val nv = candidateEmb[nOff + d].toDouble()
+                    dot += pv * nv
+                    pNormSq += pv * pv
+                    nNormSq += nv * nv
+                }
+                val denom = kotlin.math.sqrt(pNormSq * nNormSq)
+                if (denom > 1e-6) {
+                    sumPair += dot / denom
+                    pairs++
+                }
+            }
+            if (pairs > 0) {
+                coherenceScore = (sumPair / pairs).coerceIn(-1.0, 1.0)
+            }
+        }
+
+        return ctxScore + INTERNAL_COHERENCE_WEIGHT * coherenceScore
+    }
+
     companion object {
         private const val VOCAB_ASSET = "model_vocab.tsv"
         private val EMB_ASSETS = listOf("model_emb_1.b64", "model_emb_2.b64", "model_emb_3.b64", "model_emb_4.b64", "model_emb_5.b64")
@@ -139,6 +237,8 @@ class NeuralModel private constructor(
         private const val DIM = 48
         private const val CONTEXT_SCALE = 0.023972438076349693f
         private const val CANDIDATE_SCALE = 0.024446365401500792f
+        private val CONTEXT_WINDOW_WEIGHTS = doubleArrayOf(1.0, 0.72, 0.50, 0.35, 0.25)
+        private const val INTERNAL_COHERENCE_WEIGHT = 0.45
 
         /** Test-only constructor with in-memory quantized embeddings. */
         internal fun createForTest(

@@ -319,27 +319,6 @@ class MainActivity : AppCompatActivity() {
             prefs.enable41KeyAbbreviation = isChecked
         }
 
-        val switchNeuralReranker = findViewById<MaterialSwitch>(R.id.switch_neural_reranker)
-        val tvRerankerStatus = findViewById<TextView>(R.id.tv_neural_reranker_status)
-        val reranker = OnnxRerankerHolder.get(this)
-        tvRerankerStatus.text = getString(R.string.pref_neural_reranker_status_format, reranker.statusSummary())
-        tvRerankerStatus.postDelayed({
-            if (!isFinishing && !isDestroyed) {
-                tvRerankerStatus.text = getString(
-                    R.string.pref_neural_reranker_status_format,
-                    OnnxRerankerHolder.peek().statusSummary()
-                )
-            }
-        }, 1200L)
-        switchNeuralReranker.isChecked = prefs.enableNeuralReranker
-        switchNeuralReranker.setOnCheckedChangeListener { _, isChecked ->
-            prefs.enableNeuralReranker = isChecked
-            tvRerankerStatus.text = getString(
-                R.string.pref_neural_reranker_status_format,
-                OnnxRerankerHolder.peek().statusSummary()
-            )
-        }
-
         val switchNextWordAssoc = findViewById<MaterialSwitch>(R.id.switch_next_word_assoc)
         switchNextWordAssoc.isChecked = prefs.showNextWordAssociations
         switchNextWordAssoc.setOnCheckedChangeListener { _, isChecked ->

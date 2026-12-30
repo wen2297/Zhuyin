@@ -40,6 +40,12 @@ interface DictLookup {
     /** On-device neural model score (0 when model not loaded / OOV). */
     fun neuralScore(prevWord: String, nextWord: String): Double = 0.0
 
+    /** Multi-word recency-weighted context-window neural rerank score. */
+    fun neuralContextWindowScore(
+        contextTokens: List<String>,
+        candidateTokens: List<String>
+    ): Double = 0.0
+
     /**
      * Prefix-completion hits: entries whose grid code is longer than
      * [prefix] and starts with it, most frequent first. This is the
@@ -514,6 +520,16 @@ class SqliteDictStore(context: Context) : DictLookup {
             cachedNeuralModel = it
         } ?: return 0.0
         return model.score(prevWord, nextWord)
+    }
+
+    override fun neuralContextWindowScore(
+        contextTokens: List<String>,
+        candidateTokens: List<String>
+    ): Double {
+        val model = cachedNeuralModel ?: NeuralModel.get(appContext)?.also {
+            cachedNeuralModel = it
+        } ?: return 0.0
+        return model.scoreContextWindow(contextTokens, candidateTokens)
     }
 
     /**

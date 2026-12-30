@@ -2328,7 +2328,7 @@ class ZhuyinEngine(
             initialsKey = initials,
             syllables = syllables,
             lastTone = syllables.last().tone,
-            baseFreq = hit.freq
+            baseFreq = ModernTaiwanLexicon.boostFreq(hit.word, hit.freq)
         )
     }
 

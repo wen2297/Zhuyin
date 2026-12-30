@@ -224,6 +224,10 @@ class DagGridDecoder(
             } else if (!isDemoted) {
                 transitionBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
             }
+            if (!isDemoted) {
+                val twPrev = if (prev.depth == 0) leftAnchors.firstOrNull() ?: prevWord else prevWord
+                transitionBoost += TaiwanContextScorer.transitionBonus(twPrev, entry.word)
+            }
             return prev.score + nodeScore + transitionBoost
         }
 
@@ -392,7 +396,51 @@ class DagGridDecoder(
             out.add(DecodedSentence(segs, combined, state.score, state.spatialPenaltySum))
             if (out.size >= effectiveBeam) break
         }
+
+        // Pure-Kotlin multi-word context-window reranking on Top-6 candidates (< 0.05ms, zero JNI)
+        if (activeOverrides.isEmpty() && out.size >= 2 && leftAnchors.isNotEmpty()) {
+            val rerankCount = minOf(out.size, CONTEXT_WINDOW_RERANK_TOP_K)
+            val contextTokens = buildContextWindowTokens(prevContext, previousPreviousCommittedWord, previousCommittedWord)
+            if (contextTokens.isNotEmpty()) {
+                val rerankedTop = ArrayList<DecodedSentence>(rerankCount)
+                for (i in 0 until rerankCount) {
+                    val cand = out[i]
+                    val anyDemoted = hasDemotions && cand.segments.any { userFreqStore.demotionPenalty(it.word) > 0.0 }
+                    if (anyDemoted) {
+                        rerankedTop.add(cand)
+                    } else {
+                        val segWords = cand.segments.map { it.word }
+                        val ctxBoost = lookup.neuralContextWindowScore(contextTokens, segWords) *
+                            CONTEXT_WINDOW_WEIGHT
+                        rerankedTop.add(cand.copy(score = cand.score + ctxBoost))
+                    }
+                }
+                rerankedTop.sortByDescending { it.score }
+                for (i in 0 until rerankCount) {
+                    out[i] = rerankedTop[i]
+                }
+            }
+        }
         return out
+    }
+
+    private fun buildContextWindowTokens(
+        prevContext: String,
+        prev2Word: String?,
+        prevWord: String?
+    ): List<String> {
+        val tokens = ArrayList<String>(5)
+        if (!prev2Word.isNullOrEmpty()) tokens.add(prev2Word)
+        if (!prevWord.isNullOrEmpty() && prevWord != prev2Word) tokens.add(prevWord)
+        if (prevContext.isNotEmpty()) {
+            val tail = if (prevContext.length > 5) prevContext.substring(prevContext.length - 5) else prevContext
+            for (ch in tail) {
+                val s = ch.toString()
+                if (tokens.size >= 5) break
+                if (s !in tokens) tokens.add(s)
+            }
+        }
+        return tokens
     }
 
     private fun resolveOverrideEntry(
@@ -629,6 +677,8 @@ class DagGridDecoder(
         private const val PERSONAL_SCORE_CAP = 6.0
         private const val PERSONAL_TOTAL_CAP = 4.0
         private const val CORPUS_NEURAL_TOTAL_CAP = 3.0
+        private const val CONTEXT_WINDOW_RERANK_TOP_K = 6
+        private const val CONTEXT_WINDOW_WEIGHT = 0.45
     }
 }
 

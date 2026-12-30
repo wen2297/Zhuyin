@@ -159,7 +159,4 @@
     <string name="expanded_tone_all">不限</string>
     <string name="expanded_tone_first">一聲</string>
     <string name="cd_collapse_candidates">收合候選字盤</string>
-    <string name="pref_neural_reranker_title">本機 AI 語意選字重排（靈犀 D512-Q4）</string>
-    <string name="pref_neural_reranker_summary">100% 離線讀取前文（最多 64 字）修正同音字，逾時 60ms 自動退回統計引擎；密碼欄自動停用</string>
-    <string name="pref_neural_reranker_status_format">模型狀態：%1$s</string>
 </resources>

@@ -20,7 +20,3 @@
 -dontwarn org.checkerframework.**
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.**
-# ONNX Runtime Android JNI classes must remain intact under R8 minification.
--keep class ai.onnxruntime.** { *; }
--keepclassmembers class ai.onnxruntime.** { *; }
--dontwarn ai.onnxruntime.**
