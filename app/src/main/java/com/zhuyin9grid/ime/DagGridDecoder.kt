@@ -115,17 +115,35 @@ class DagGridDecoder(
         }
 
         // 1. Build edge reading table and batch-fetch dictionary hits in ONE query.
+        // 41-key mode uses deterministic greedy longest-valid-syllable segmentation
+        // (Tier 1) so valid 2-/3-symbol syllables like ㄕㄨㄣ/ㄓㄨㄤ/ㄔㄨㄢ/ㄕㄨㄤ/ㄓㄨㄢ
+        // are NEVER split mid-syllable when no tone/space delimiter was typed.
         val softSpanReadings: Array<HashMap<Int, List<WeightedReading>>?>?
         val prefetched: Map<String, List<DictHit>>
+        val deterministicBoundaries: BooleanArray?
 
-        val hasOutOfOrderSlot = exactMode && hasAnyOutOfOrderSlot(parsed, n)
-        if ((softKeyMode || hasOutOfOrderSlot) && exactMode) {
+        val greedySpans = if (exactMode) {
+            ValidSyllables.segmentGreedyLongest(parsed.phoneticString) { s, e ->
+                parsed.crossesHardBreak(s, e)
+            }
+        } else {
+            null
+        }
+        val needsOutOfOrder = exactMode && (
+            greedySpans == null ||
+                ValidSyllables.hasMergeableOutOfOrderSpan(greedySpans) { s, e ->
+                    parsed.crossesHardBreak(s, e)
+                }
+            )
+        if ((softKeyMode || needsOutOfOrder) && exactMode) {
+            deterministicBoundaries = null
             softSpanReadings = buildSoftSpanReadings(
                 parsed = parsed,
                 n = n,
                 maxEdgeLen = maxEdgeLen,
                 allowSoftNeighbors = softKeyMode,
-                allowOutOfOrder = true,
+                allowOutOfOrder = needsOutOfOrder,
+                deterministicSpans = greedySpans,
                 shouldContinue = shouldContinue
             ) ?: return emptyList()
             val allSpanCodes = LinkedHashSet<String>(n * 6)
@@ -144,9 +162,19 @@ class DagGridDecoder(
             }
         } else {
             softSpanReadings = null
+            deterministicBoundaries = if (greedySpans != null) {
+                BooleanArray(n + 1).apply {
+                    this[0] = true
+                    for (sp in greedySpans) this[sp.end] = true
+                }
+            } else {
+                null
+            }
             val spanCodes = LinkedHashSet<String>(n * 4)
             for (start in 0 until n) {
+                if (deterministicBoundaries != null && !deterministicBoundaries[start]) continue
                 for (end in (start + 1)..minOf(n, start + maxEdgeLen)) {
+                    if (deterministicBoundaries != null && !deterministicBoundaries[end]) continue
                     if (exactMode) {
                         if (parsed.crossesManualBreak(start, end)) continue
                     } else {
@@ -282,15 +310,10 @@ class DagGridDecoder(
             } else {
                 0.0
             }
-            val syllablePenalty = if (exactMode && !isOverride) {
-                entry.syllables.size * EXACT_MODE_SYLLABLE_PENALTY
-            } else {
-                0.0
-            }
             val nodeScore = if (isOverride) {
                 UnifiedLogProb.OVERRIDE_SCORE
             } else {
-                entry.logBaseProb + spatialPenalty + syllablePenalty - demotion
+                entry.logBaseProb + spatialPenalty - demotion
             }
             val target = dp[end]
             for (prev in states) {
@@ -350,8 +373,10 @@ class DagGridDecoder(
                     }
                 }
             } else {
+                if (deterministicBoundaries != null && !deterministicBoundaries[start]) continue
                 val maxEnd = minOf(n, start + maxEdgeLen)
                 for (end in (start + 1)..maxEnd) {
+                    if (deterministicBoundaries != null && !deterministicBoundaries[end]) continue
                     if (exactMode) {
                         if (parsed.crossesManualBreak(start, end)) continue
                     } else {
@@ -592,38 +617,56 @@ class DagGridDecoder(
         return best
     }
 
-    private fun hasAnyOutOfOrderSlot(parsed: ParsedInput, n: Int): Boolean {
-        val str = parsed.phoneticString
-        if (str.length != n) return false
-        for (start in 0 until n) {
-            val maxLen = minOf(3, n - start)
-            for (len in 2..maxLen) {
-                if (parsed.crossesHardBreak(start, start + len)) continue
-                if (ValidSyllables.canonicalizeOutOfOrder(str.substring(start, start + len)) != null) {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
     private fun buildSoftSpanReadings(
         parsed: ParsedInput,
         n: Int,
         maxEdgeLen: Int,
         allowSoftNeighbors: Boolean,
         allowOutOfOrder: Boolean,
+        deterministicSpans: List<ValidSyllables.SyllableSpan>?,
         shouldContinue: () -> Boolean
     ): Array<HashMap<Int, List<WeightedReading>>?>? {
         val slotSyllables = Array(n) { Array<List<WeightedReading>>(4) { emptyList() } }
-        for (start in 0 until n) {
-            val maxSylLen = minOf(3, n - start)
-            for (sylLen in 1..maxSylLen) {
-                val sylEnd = start + sylLen
-                if (parsed.crossesHardBreak(start, sylEnd)) continue
-                slotSyllables[start][sylLen] = expandSyllableSlot(
-                    parsed, start, sylLen, allowSoftNeighbors, allowOutOfOrder
-                )
+        if (deterministicSpans != null) {
+            // Tier 2 / Tier 3 with valid greedy segmentation:
+            // Preserve every deterministic syllable boundary (never split ㄕㄨㄣ -> ㄕ+ㄨㄣ),
+            // allowing soft-key alternatives within each slot and adjacent 1-symbol out-of-order merges.
+            for (sp in deterministicSpans) {
+                val len = sp.end - sp.start
+                if (len in 1..3 && !parsed.crossesHardBreak(sp.start, sp.end)) {
+                    slotSyllables[sp.start][len] = expandSyllableSlot(
+                        parsed, sp.start, len, allowSoftNeighbors, allowOutOfOrder = false
+                    )
+                }
+            }
+            if (allowOutOfOrder) {
+                for (i in 0 until deterministicSpans.size - 1) {
+                    val a = deterministicSpans[i]
+                    val b = deterministicSpans[i + 1]
+                    val mergedLen = b.end - a.start
+                    if (mergedLen !in 2..3) continue
+                    if (a.reading.length > 1 && b.reading.length > 1) continue
+                    if (parsed.crossesHardBreak(a.start, b.end)) continue
+                    val merged = expandSyllableSlot(
+                        parsed, a.start, mergedLen, allowSoftNeighbors = false, allowOutOfOrder = true
+                    )
+                    if (merged.isNotEmpty()) {
+                        slotSyllables[a.start][mergedLen] = merged
+                    }
+                }
+            }
+        } else {
+            // Broken in-order segmentation fallback (e.g. ㄠㄏˇ, ㄧㄋˇㄠㄏˇ, or mistap breaking a syllable):
+            // scan valid / canonicalizable slots up to length 3.
+            for (start in 0 until n) {
+                val maxSylLen = minOf(3, n - start)
+                for (sylLen in 1..maxSylLen) {
+                    val sylEnd = start + sylLen
+                    if (parsed.crossesHardBreak(start, sylEnd)) continue
+                    slotSyllables[start][sylLen] = expandSyllableSlot(
+                        parsed, start, sylLen, allowSoftNeighbors, allowOutOfOrder
+                    )
+                }
             }
         }
 
@@ -815,7 +858,6 @@ class DagGridDecoder(
         private const val CONTEXT_WINDOW_WEIGHT = 0.45
         private const val OUT_OF_ORDER_PENALTY = -0.8
         private const val SOFT_TONE_PENALTY = -2.2
-        private const val EXACT_MODE_SYLLABLE_PENALTY = -3.0
     }
 }
 

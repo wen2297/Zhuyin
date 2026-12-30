@@ -147,4 +147,62 @@ object ValidSyllables {
         if (canonical == rawSymbols) return null
         return if (canonical in ALL) canonical else null
     }
+
+    data class SyllableSpan(val start: Int, val end: Int, val reading: String)
+
+    /**
+     * Deterministic greedy longest-valid-syllable segmentation for 41-key input
+     * (Gboard / libchewing / McBopomofo style).
+     *
+     * Scans left-to-right; at each offset `i`, picks the longest prefix (`len = 3, 2, 1`)
+     * in [ALL] that does not cross an explicit tone/manual hard break.
+     * Returns `null` if any offset cannot form a valid in-order syllable (e.g., broken
+     * out-of-order `ㄠㄏˇ` or 41-key abbreviation `ㄋㄏ` / `ㄅㄓㄉ`).
+     */
+    fun segmentGreedyLongest(
+        phoneticString: String,
+        crossesHardBreak: (Int, Int) -> Boolean = { _, _ -> false }
+    ): List<SyllableSpan>? {
+        val n = phoneticString.length
+        if (n == 0) return emptyList()
+        val out = ArrayList<SyllableSpan>((n + 1) / 2)
+        var i = 0
+        while (i < n) {
+            var matchedLen = 0
+            val maxLen = minOf(3, n - i)
+            for (len in maxLen downTo 1) {
+                if (crossesHardBreak(i, i + len)) continue
+                if (phoneticString.substring(i, i + len) in ALL) {
+                    matchedLen = len
+                    break
+                }
+            }
+            if (matchedLen == 0) return null
+            out.add(SyllableSpan(i, i + matchedLen, phoneticString.substring(i, i + matchedLen)))
+            i += matchedLen
+        }
+        return out
+    }
+
+    /**
+     * True when a deterministic greedy segmentation contains an adjacent pair of spans
+     * (at least one being a 1-symbol span) whose concatenation forms a valid out-of-order
+     * syllable (e.g. `ㄛ`+`ㄨ` -> `ㄨㄛ`, or `ㄊㄢ`+`ㄧ` -> `ㄊㄧㄢ`), without ever
+     * splitting any valid 2- or 3-symbol in-order syllable.
+     */
+    fun hasMergeableOutOfOrderSpan(
+        spans: List<SyllableSpan>,
+        crossesHardBreak: (Int, Int) -> Boolean = { _, _ -> false }
+    ): Boolean {
+        for (i in 0 until spans.size - 1) {
+            val a = spans[i]
+            val b = spans[i + 1]
+            val combinedLen = b.end - a.start
+            if (combinedLen !in 2..3) continue
+            if (a.reading.length > 1 && b.reading.length > 1) continue
+            if (crossesHardBreak(a.start, b.end)) continue
+            if (canonicalizeOutOfOrder(a.reading + b.reading) != null) return true
+        }
+        return false
+    }
 }

@@ -1182,20 +1182,41 @@ class ZhuyinEngine(
         if (!shouldContinue()) return QueryResult(emptyList(), emptyList(), false)
 
         // 3. Partial-prefix exact matches for incremental selection (逐步選字)
+        val deterministicExactSpans = if (isExactMode) {
+            ValidSyllables.segmentGreedyLongest(parsed.phoneticString) { s, e ->
+                parsed.crossesHardBreak(s, e)
+            }
+        } else {
+            null
+        }
+        val deterministicExactBoundarySet: BooleanArray? = if (deterministicExactSpans != null) {
+            BooleanArray(parsed.phoneticLength + 1).apply {
+                this[0] = true
+                for (sp in deterministicExactSpans) this[sp.end] = true
+            }
+        } else {
+            null
+        }
         if (!lightweightExactViterbiOnly && parsed.phoneticLength >= 2) {
             val maxPrefix = minOf(parsed.phoneticLength - 1, 8)
             // One batch round-trip for all prefixes instead of up to 8
             // separate SQL queries per keystroke, both modes.
-            val prefixBatch: Map<String, List<DictHit>> = if (isExactMode) {
+            val prefixEnds = (1..maxPrefix).filter { end ->
+                deterministicExactBoundarySet == null || deterministicExactBoundarySet[end]
+            }
+            val prefixBatch: Map<String, List<DictHit>> = if (prefixEnds.isEmpty()) {
+                emptyMap()
+            } else if (isExactMode) {
                 dictLookup.queryByBaseReadings(
-                    (1..maxPrefix).map { parsed.phoneticString.substring(0, it) }, 24
+                    prefixEnds.map { parsed.phoneticString.substring(0, it) }, 24
                 )
             } else {
                 dictLookup.queryByGridCodes(
-                    (1..maxPrefix).map { parsed.digitString.substring(0, it) }, 24
+                    prefixEnds.map { parsed.digitString.substring(0, it) }, 24
                 )
             }
             for (prefixEnd in maxPrefix downTo 1) {
+                if (deterministicExactBoundarySet != null && !deterministicExactBoundarySet[prefixEnd]) continue
                 if (!autoSegment && !parsed.hardBreaks[prefixEnd]) continue
                 if (parsed.crossesManualBreak(0, prefixEnd)) continue
                 val subHits = if (isExactMode) {
@@ -1369,7 +1390,8 @@ class ZhuyinEngine(
         if (!lightweightExactViterbiOnly && lockedReading == null &&
             enable41KeyAbbreviation && isExactMode &&
             parsed.phoneticLength in 2..6 && !hasExactMultiFullSpan &&
-            !isSingleValidFullSyllable(parsed)
+            !isSingleValidFullSyllable(parsed) &&
+            deterministicExactSpans == null
         ) {
             val initialsHits = dictLookup.queryByInitialsReading(parsed.phoneticString, 40)
             for (hit in initialsHits) {

@@ -137,7 +137,7 @@ data class SoftKeystroke(
  *   hypot(w, h) * 0.95 of (tx, ty), and assign penalty = -(1.8 + 3.5 * ratio).
  */
 object SpatialSoftKeyResolver {
-    private const val CORE_HALF_FRACTION = 0.275f
+    private const val CORE_HALF_FRACTION = 0.325f
     private const val MAX_NEIGHBOR_DIST_FACTOR = 0.95
     private const val ADJACENT_ROW_Y_FACTOR = 1.35f
     private const val PENALTY_BASE = 1.8
@@ -163,7 +163,7 @@ object SpatialSoftKeyResolver {
         val cx = (tappedKey.left + tappedKey.right) * 0.5f
         val cy = (tappedKey.top + tappedKey.bottom) * 0.5f
 
-        // Dead-center stability rule: inner 55% core emits primary only.
+        // Dead-center stability rule: inner 65% core emits primary only.
         if (kotlin.math.abs(calibratedX - cx) <= w * CORE_HALF_FRACTION &&
             kotlin.math.abs(calibratedY - cy) <= h * CORE_HALF_FRACTION
         ) {
