@@ -1100,7 +1100,7 @@
                         android:layout_height="24dp"
                         android:contentDescription="@string/cd_toggle_advanced_section"
                         android:src="@drawable/ic_expand_more"
-                        android:tint="@color/md_theme_on_surface_variant" />
+                        app:tint="@color/md_theme_on_surface_variant" />
                 </LinearLayout>
 
                 <LinearLayout
