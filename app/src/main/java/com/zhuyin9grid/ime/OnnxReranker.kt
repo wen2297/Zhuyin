@@ -183,6 +183,72 @@ class OnnxReranker {
         )
     }
 
+    /**
+     * Cross-reading Stage 2 reranking for 9-grid collisions and 41-key soft-key alternatives:
+     * groups up to 6 candidates by their own decoded per-syllable readings (at most 4 groups,
+     * fast path of 1 group when all candidates share the same reading), scores each group
+     * against its own reading, and fuses `engineScore + w * modelScore` across all groups.
+     */
+    fun rerankMultiReading(
+        context: String,
+        candidates: List<RerankCandidate>,
+        demotedWords: Set<String> = emptySet(),
+        passwordOrNoLearning: Boolean = false,
+        hasNodeOverrides: Boolean = false,
+        shouldContinue: () -> Boolean = { true }
+    ): RerankResult? {
+        if (passwordOrNoLearning || hasNodeOverrides) return null
+        val currentSpec = spec ?: return null
+        val session = ortSession ?: return null
+        val env = ortEnv ?: return null
+        if (!isReady()) return null
+
+        return RerankerCore.rerankMultiReadingWithScorer(
+            context = context,
+            candidates = candidates,
+            w = currentSpec.weight,
+            tau = currentSpec.margin,
+            spec = currentSpec,
+            maxCandidates = RerankerCore.MAX_MULTI_READING_CANDIDATES,
+            maxGroups = RerankerCore.MAX_READING_GROUPS,
+            demotedWords = demotedWords,
+            passwordOrNoLearning = passwordOrNoLearning,
+            hasNodeOverrides = hasNodeOverrides,
+            shouldContinue = shouldContinue
+        ) { ctx, groupReadings, groupTexts ->
+            scoreGroup(env, session, currentSpec, ctx, groupReadings, groupTexts, shouldContinue)
+        }
+    }
+
+    private fun scoreGroup(
+        env: OrtEnvironment,
+        session: OrtSession,
+        currentSpec: RerankerSpec,
+        context: String,
+        groupReadings: List<String>,
+        groupTexts: List<String>,
+        shouldContinue: () -> Boolean
+    ): List<Double>? {
+        val neutralVariant = RerankerCore.neutralTolerantVariant(groupReadings, currentSpec)
+        val out = ArrayList<Double>(groupTexts.size)
+        for (word in groupTexts) {
+            if (!shouldContinue()) return null
+            val inputs = RerankerCore.buildTensorInputs(context, groupReadings, word, currentSpec)
+                ?: return null
+            var score = runSingleScore(env, session, inputs) ?: return null
+            if (neutralVariant != null) {
+                if (!shouldContinue()) return null
+                val altInputs = RerankerCore.buildTensorInputs(context, neutralVariant, word, currentSpec)
+                if (altInputs != null) {
+                    val altScore = runSingleScore(env, session, altInputs)
+                    if (altScore != null && altScore > score) score = altScore
+                }
+            }
+            out.add(score)
+        }
+        return out
+    }
+
     private fun runSingleScore(
         env: OrtEnvironment,
         session: OrtSession,

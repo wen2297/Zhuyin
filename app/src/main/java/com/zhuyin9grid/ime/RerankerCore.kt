@@ -337,4 +337,151 @@ object RerankerCore {
         }
         return if (bestIdx != 0 && bestFused - fused0 > tau) bestIdx else 0
     }
+
+    const val MAX_MULTI_READING_CANDIDATES = 6
+    const val MAX_READING_GROUPS = 4
+
+    /**
+     * Groups up to [maxCandidates] valid [RerankCandidate]s by their own per-syllable
+     * `readings` (preserving insertion order, always retaining candidate #0's group first)
+     * and caps distinct reading groups at [maxGroups].
+     *
+     * When [spec] is provided, candidates with OOV characters or unknown Zhuyin bases are
+     * filtered out; if candidate #0 itself is invalid/OOV, returns emptyList() so the
+     * caller safely retains Stage 1.
+     */
+    fun groupByReadings(
+        candidates: List<RerankCandidate>,
+        spec: RerankerSpec? = null,
+        maxCandidates: Int = MAX_MULTI_READING_CANDIDATES,
+        maxGroups: Int = MAX_READING_GROUPS
+    ): List<ReadingGroup> {
+        if (candidates.size < 2 || maxCandidates < 2 || maxGroups < 1) return emptyList()
+        val limit = minOf(candidates.size, maxCandidates)
+
+        fun isValid(c: RerankCandidate): Boolean {
+            val n = c.readings.size
+            val minSyl = spec?.minSyllables ?: RerankerSpec.MIN_SYLLABLES
+            val maxSyl = spec?.maxSyllables ?: RerankerSpec.MAX_SYLLABLES
+            if (n !in minSyl..maxSyl || c.text.length != n) return false
+            if (spec != null) {
+                for (ch in c.text) {
+                    if (ch !in spec.charToId) return false
+                }
+                for (r in c.readings) {
+                    if (encodeSyllable(r, spec) == null) return false
+                }
+            }
+            return true
+        }
+
+        // Candidate #0 is the Stage 1 anchor; if it is invalid/OOV, retain Stage 1 safely.
+        if (!isValid(candidates[0])) return emptyList()
+
+        val groupsByReading = LinkedHashMap<List<String>, ArrayList<Int>>(maxGroups * 2)
+        for (i in 0 until limit) {
+            val cand = candidates[i]
+            if (!isValid(cand)) continue
+            val existing = groupsByReading[cand.readings]
+            if (existing != null) {
+                existing.add(i)
+            } else if (groupsByReading.size < maxGroups) {
+                groupsByReading[cand.readings] = arrayListOf(i)
+            }
+        }
+        return groupsByReading.entries.map { (readings, indices) ->
+            ReadingGroup(readings = readings, memberIndices = indices)
+        }
+    }
+
+    /**
+     * Pure-JVM multi-reading rerank driver:
+     * - Groups up to 6 candidates by their own decoded `readings` (at most 4 groups).
+     * - Invokes [scoreGroup] ONCE per reading group (fast path: 1 invocation when all
+     *   candidates share a single reading).
+     * - Fuses `engineScore + w * modelScore` across all scored candidates and promotes
+     *   another candidate ONLY when its fused score exceeds candidate #0 by more than [tau].
+     */
+    fun rerankMultiReadingWithScorer(
+        context: String,
+        candidates: List<RerankCandidate>,
+        w: Double,
+        tau: Double,
+        spec: RerankerSpec? = null,
+        maxCandidates: Int = MAX_MULTI_READING_CANDIDATES,
+        maxGroups: Int = MAX_READING_GROUPS,
+        demotedWords: Set<String> = emptySet(),
+        passwordOrNoLearning: Boolean = false,
+        hasNodeOverrides: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
+        scoreGroup: (context: String, groupReadings: List<String>, groupTexts: List<String>) -> List<Double>?
+    ): RerankResult? {
+        if (passwordOrNoLearning || hasNodeOverrides) return null
+        val groups = groupByReadings(candidates, spec, maxCandidates, maxGroups)
+        if (groups.isEmpty()) return null
+        val totalMembers = groups.sumOf { it.memberIndices.size }
+        if (totalMembers < 2) return null
+
+        val modelScoreByIdx = HashMap<Int, Double>(totalMembers * 2)
+        for (group in groups) {
+            if (!shouldContinue()) return null
+            val texts = group.memberIndices.map { candidates[it].text }
+            val scores = scoreGroup(context, group.readings, texts) ?: return null
+            if (scores.size != group.memberIndices.size) return null
+            for (k in group.memberIndices.indices) {
+                modelScoreByIdx[group.memberIndices[k]] = scores[k]
+            }
+        }
+
+        val score0 = modelScoreByIdx[0] ?: return null
+        val fused0 = candidates[0].engineScore + w * score0
+        var bestIdx = 0
+        var bestFused = fused0
+        for (group in groups) {
+            for (idx in group.memberIndices) {
+                if (idx == 0) continue
+                val cand = candidates[idx]
+                if (cand.text in demotedWords) continue
+                val mScore = modelScoreByIdx[idx] ?: continue
+                val fused = cand.engineScore + w * mScore
+                if (fused > bestFused) {
+                    bestFused = fused
+                    bestIdx = idx
+                }
+            }
+        }
+        val winnerIdx = if (bestIdx != 0 && bestFused - fused0 > tau) bestIdx else 0
+        return RerankResult(
+            winningIndex = winnerIdx,
+            winningText = candidates[winnerIdx].text,
+            groupCount = groups.size
+        )
+    }
 }
+
+/**
+ * A Stage 1 full-length candidate carrying its own decoded per-syllable Zhuyin readings
+ * (with `?` on untyped tones) for cross-reading Stage 2 ONNX reranking.
+ */
+data class RerankCandidate(
+    val text: String,
+    val readings: List<String>,
+    val engineScore: Double
+)
+
+/**
+ * Result of multi-reading Stage 2 reranking.
+ */
+data class RerankResult(
+    val winningIndex: Int,
+    val winningText: String,
+    val groupCount: Int
+)
+
+/**
+ * A group of candidate indices sharing identical per-syllable Zhuyin [readings].
+ */
+data class ReadingGroup(
+    val readings: List<String>,
+    val memberIndices: List<Int>
+)

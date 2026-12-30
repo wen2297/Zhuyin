@@ -177,4 +177,105 @@ class Phase3RerankerTest {
         val readings = RerankerCore.buildToneOptionalReadings(tokens, cand, layout)
         assertEquals(listOf("ㄘㄞ?", "ㄏㄣˇ", "ㄏㄠ?", "ㄔ"), readings)
     }
+
+    @Test
+    fun multiReadingGroupingSplitsCrossReading9GridAndFusesScores() {
+        val candidates = listOf(
+            RerankCandidate("電器", listOf("ㄉㄧㄢ?", "ㄑㄧ?"), engineScore = -7.0),
+            RerankCandidate("天氣", listOf("ㄊㄧㄢ?", "ㄑㄧ?"), engineScore = -7.4)
+        )
+        val invokedGroups = mutableListOf<Pair<List<String>, List<String>>>()
+        val res = RerankerCore.rerankMultiReadingWithScorer(
+            context = "今天外面",
+            candidates = candidates,
+            w = 2.0,
+            tau = 0.0
+        ) { _, groupReadings, groupTexts ->
+            invokedGroups.add(groupReadings to groupTexts)
+            when (groupReadings) {
+                listOf("ㄉㄧㄢ?", "ㄑㄧ?") -> listOf(-6.0) // fused = -7.0 + 2*(-6.0) = -19.0
+                listOf("ㄊㄧㄢ?", "ㄑㄧ?") -> listOf(-2.0) // fused = -7.4 + 2*(-2.0) = -11.4
+                else -> null
+            }
+        }
+        assertNotNull(res)
+        assertEquals(2, res!!.groupCount)
+        assertEquals(2, invokedGroups.size)
+        assertEquals(1, res.winningIndex)
+        assertEquals("天氣", res.winningText)
+    }
+
+    @Test
+    fun multiReadingFastPathUsesSingleGroupForSameReadingCandidates() {
+        val candidates = listOf(
+            RerankCandidate("公元", listOf("ㄍㄨㄥ", "ㄩㄢˊ"), engineScore = -7.0),
+            RerankCandidate("公園", listOf("ㄍㄨㄥ", "ㄩㄢˊ"), engineScore = -7.5)
+        )
+        var calls = 0
+        val res = RerankerCore.rerankMultiReadingWithScorer(
+            context = "今天天氣很好我們去",
+            candidates = candidates,
+            w = 2.0,
+            tau = 0.0
+        ) { _, groupReadings, groupTexts ->
+            calls++
+            assertEquals(listOf("ㄍㄨㄥ", "ㄩㄢˊ"), groupReadings)
+            assertEquals(listOf("公元", "公園"), groupTexts)
+            listOf(-6.2, -2.1)
+        }
+        assertNotNull(res)
+        assertEquals(1, calls)
+        assertEquals(1, res!!.groupCount)
+        assertEquals(1, res.winningIndex)
+        assertEquals("公園", res.winningText)
+    }
+
+    @Test
+    fun multiReadingCapEnforcesMaxFourGroupsAndRetainsCandidateZero() {
+        val candidates = listOf(
+            RerankCandidate("電器", listOf("ㄉㄧㄢ?", "ㄑㄧ?"), engineScore = -7.0),
+            RerankCandidate("天氣", listOf("ㄊㄧㄢ?", "ㄑㄧ?"), engineScore = -7.2),
+            RerankCandidate("田七", listOf("ㄊㄧㄢˊ", "ㄑㄧ"), engineScore = -7.5),
+            RerankCandidate("點起", listOf("ㄉㄧㄢˇ", "ㄑㄧˇ"), engineScore = -7.8),
+            RerankCandidate("添起", listOf("ㄊㄧㄢ", "ㄑㄧˇ"), engineScore = -8.0),
+            RerankCandidate("墊起", listOf("ㄉㄧㄢˋ", "ㄑㄧˇ"), engineScore = -8.2),
+            RerankCandidate("天啟", listOf("ㄊㄧㄢ", "ㄑㄧˇ"), engineScore = -8.4)
+        )
+        val groups = RerankerCore.groupByReadings(candidates)
+        assertEquals(4, groups.size)
+        assertEquals(listOf(0), groups[0].memberIndices)
+        assertEquals(listOf("ㄉㄧㄢ?", "ㄑㄧ?"), groups[0].readings)
+        // Candidate 5 & 6 exceed 4-group cap (and 6-candidate cap) and must not be added as a 5th group
+        assertEquals(4, groups.sumOf { it.memberIndices.size })
+
+        // Guardrails: password, Node Override, and demotedWords prevent promotion
+        assertNull(
+            RerankerCore.rerankMultiReadingWithScorer(
+                context = "今天外面",
+                candidates = candidates.take(2),
+                w = 2.0,
+                tau = 0.0,
+                passwordOrNoLearning = true
+            ) { _, _, _ -> listOf(-1.0) }
+        )
+        assertNull(
+            RerankerCore.rerankMultiReadingWithScorer(
+                context = "今天外面",
+                candidates = candidates.take(2),
+                w = 2.0,
+                tau = 0.0,
+                hasNodeOverrides = true
+            ) { _, _, _ -> listOf(-1.0) }
+        )
+        val demotedRes = RerankerCore.rerankMultiReadingWithScorer(
+            context = "今天外面",
+            candidates = candidates.take(2),
+            w = 2.0,
+            tau = 0.0,
+            demotedWords = setOf("天氣")
+        ) { _, r, _ -> if (r == listOf("ㄊㄧㄢ?", "ㄑㄧ?")) listOf(-1.0) else listOf(-6.0) }
+        assertNotNull(demotedRes)
+        assertEquals(0, demotedRes!!.winningIndex)
+        assertEquals("電器", demotedRes.winningText)
+    }
 }

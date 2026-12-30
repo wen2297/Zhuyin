@@ -4556,7 +4556,9 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     /**
      * Stage 2 async ONNX Transformer reranking (`Funmula/0c-sequence-d512` q4):
-     * runs off the UI thread after a 20ms debounce with a strict 60ms timeout fallback
+     * supports both same-reading (1 group fast path) and cross-reading 9-grid / 41-key
+     * soft-key candidates (up to 6 candidates, at most 4 reading groups).
+     * Runs off the UI thread after a 20ms debounce with a strict <= 80ms timeout fallback
      * to Stage 1 (`DagGridDecoder`). Cancelled immediately on any new keystroke.
      */
     private fun scheduleNeuralRerank(
@@ -4572,24 +4574,34 @@ class Zhuyin9GridImeService : InputMethodService() {
         val reranker = onnxReranker ?: return
         if (!reranker.isReady()) return
 
-        val fullCandidates = stage1Result.candidates.filter { cand ->
-            (cand.tier == MatchTier.EXACT || cand.tier == MatchTier.VITERBI_SENTENCE) &&
-                cand.consumedTokenCount >= snapshotTokens.size &&
-                cand.entry.syllables.size in RerankerSpec.MIN_SYLLABLES..RerankerSpec.MAX_SYLLABLES &&
-                cand.entry.word.length == cand.entry.syllables.size
-        }
-        if (fullCandidates.size < 2) return
-        val targetSylCount = fullCandidates[0].entry.syllables.size
-        val eligible = fullCandidates
-            .filter { it.entry.syllables.size == targetSylCount && it.entry.word.length == targetSylCount }
-            .take(RerankerSpec.MAX_CANDIDATES)
-        if (eligible.size < 2) return
+        val layout = effectiveDecoderLayout()
+        val eligible = ArrayList<Candidate>(RerankerCore.MAX_MULTI_READING_CANDIDATES)
+        val rerankCandidates = ArrayList<RerankCandidate>(RerankerCore.MAX_MULTI_READING_CANDIDATES)
 
-        val readings = RerankerCore.buildToneOptionalReadings(
-            tokens = snapshotTokens,
-            referenceCandidate = eligible[0],
-            layout = effectiveDecoderLayout()
-        ) ?: return
+        for (cand in stage1Result.candidates) {
+            if (eligible.size >= RerankerCore.MAX_MULTI_READING_CANDIDATES) break
+            if (cand.tier != MatchTier.EXACT && cand.tier != MatchTier.VITERBI_SENTENCE) continue
+            if (cand.consumedTokenCount < snapshotTokens.size) continue
+            val sylCount = cand.entry.syllables.size
+            if (sylCount !in RerankerSpec.MIN_SYLLABLES..RerankerSpec.MAX_SYLLABLES) continue
+            if (cand.entry.word.length != sylCount) continue
+
+            val perCandReadings = RerankerCore.buildToneOptionalReadings(
+                tokens = snapshotTokens,
+                referenceCandidate = cand,
+                layout = layout
+            ) ?: continue
+
+            eligible.add(cand)
+            rerankCandidates.add(
+                RerankCandidate(
+                    text = cand.entry.word,
+                    readings = perCandReadings,
+                    engineScore = cand.segments.sumOf { it.logBaseProb }
+                )
+            )
+        }
+        if (rerankCandidates.size < 2) return
 
         val rerankerContext = extractRerankerContext()
         val demotedWords = if (::userDictStore.isInitialized) {
@@ -4597,28 +4609,24 @@ class Zhuyin9GridImeService : InputMethodService() {
         } else {
             emptySet()
         }
-        val candidatePairs = eligible.map { cand ->
-            val logScore = cand.segments.sumOf { it.logBaseProb }
-            cand.entry.word to logScore
-        }
 
         rerankJob = serviceScope.launch {
             delay(RERANK_DEBOUNCE_MS)
             if (gen != queryGeneration || inputTokens != snapshotTokens) return@launch
-            val winIdx = withTimeoutOrNull(RERANK_TIMEOUT_MS) {
+            val rerankResult = withTimeoutOrNull(RERANK_TIMEOUT_MS) {
                 withContext(Dispatchers.Default) {
-                    reranker.rerank(
+                    reranker.rerankMultiReading(
                         context = rerankerContext,
-                        readings = readings,
-                        candidates = candidatePairs,
+                        candidates = rerankCandidates,
                         demotedWords = demotedWords,
                         passwordOrNoLearning = !learningAllowed,
                         hasNodeOverrides = engine.getNodeOverrides().isNotEmpty(),
                         shouldContinue = { gen == queryGeneration }
                     )
                 }
-            } ?: 0
+            }
 
+            val winIdx = rerankResult?.winningIndex ?: 0
             if (winIdx <= 0 || winIdx >= eligible.size) return@launch
             if (gen != queryGeneration || inputTokens != snapshotTokens) return@launch
             if (activeEditIndex != null || engine.getNodeOverrides().isNotEmpty()) return@launch
@@ -5715,7 +5723,7 @@ class Zhuyin9GridImeService : InputMethodService() {
     companion object {
         private const val MAX_CACHED_CONTEXT_CHARS = 64
         private const val RERANK_DEBOUNCE_MS = 20L
-        private const val RERANK_TIMEOUT_MS = 60L
+        private const val RERANK_TIMEOUT_MS = 80L
         private const val SPACE_SCRUB_STEP_DP = 12f
         private const val SPACE_LANG_SWITCH_THRESHOLD_DP = 28f
         private const val SPACE_LANG_SWITCH_DISARM_RATIO = 0.65f

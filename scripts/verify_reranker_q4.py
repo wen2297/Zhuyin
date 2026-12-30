@@ -79,7 +79,15 @@ def main() -> int:
         print(f"[OK] '{ctx}' + {reading}: {expected} ({s_exp:.3f}) vs {distractor} ({s_dis:.3f}) [{ms:.1f}ms]")
         assert s_exp > s_dis, f"Expected {expected} ({s_exp}) > {distractor} ({s_dis})"
 
-    print("All 3 official 0c D512-Q4 reference cases PASSED!")
+    # Phase 3.1: 9-grid cross-reading disambiguation (each candidate scored against its OWN reading)
+    t0 = time.perf_counter()
+    s_weather = score("今天外面", ["ㄊㄧㄢ?", "ㄑㄧ?"], "天氣")
+    s_appliance = score("今天外面", ["ㄉㄧㄢ?", "ㄑㄧ?"], "電器")
+    ms = (time.perf_counter() - t0) * 1000.0
+    print(f"[OK] Cross-reading '今天外面': 天氣 ({s_weather:.3f}) vs 電器 ({s_appliance:.3f}) [{ms:.1f}ms]")
+    assert s_weather > s_appliance, f"Expected 天氣 ({s_weather}) > 電器 ({s_appliance})"
+
+    print("All official + cross-reading 0c D512-Q4 cases PASSED!")
     return 0
 
 
