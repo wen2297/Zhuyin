@@ -175,7 +175,8 @@ class UserDictionaryStore(
         word: String,
         reading: String,
         prevWord: String?,
-        isExplicitCorrection: Boolean
+        isExplicitCorrection: Boolean,
+        prev2Word: String?
     ) {
         val clean = word.trim()
         if (clean.isEmpty()) return
@@ -184,6 +185,9 @@ class UserDictionaryStore(
         incrementUnigramCount(clean, reading, weight)
         if (!prevWord.isNullOrEmpty()) {
             incrementBigramCount(prevWord, clean, weight)
+            if (!prev2Word.isNullOrEmpty()) {
+                incrementTrigramCount(prev2Word, prevWord, clean, weight)
+            }
         }
     }
 
@@ -354,14 +358,30 @@ class UserDictionaryStore(
                 trigramKeysByPair.getOrPut(pairKey) { HashSet() }.add(k)
             }
             trigramTotalsByPair[pairKey] = (trigramTotalsByPair[pairKey] ?: 0) + w
+            evictTrigramsIfNeededLocked()
             saveLocked()
             updated
         }
     }
 
+    /** Evicts lowest-count / oldest trigrams if [trigrams] exceeds [MAX_TRIGRAMS]. */
+    private fun evictTrigramsIfNeededLocked() {
+        if (trigrams.size <= MAX_TRIGRAMS) return
+        val toRemove = trigrams.size - MAX_TRIGRAMS
+        val victims = trigrams.entries
+            .sortedWith(compareBy<Map.Entry<String, TrigramRecord>> { it.value.count }.thenBy { it.value.lastUsedMs })
+            .take(toRemove)
+            .map { it.key }
+        for (k in victims) {
+            trigrams.remove(k)
+        }
+        rebuildNgramIndexesLocked()
+    }
+
     /** Same share-adaptive scaling as [personalBigramScore], per word pair. */
     override fun personalTrigramScore(prev2Word: String, prevWord: String, nextWord: String): Double =
         synchronized(lock) {
+            if (demotedWords.containsKey(nextWord)) return@synchronized 0.0
             val item = trigrams[trigramKey(prev2Word, prevWord, nextWord)]
                 ?: return@synchronized 0.0
             val eff = effectiveCount(item.count, item.lastUsedMs)
@@ -989,6 +1009,7 @@ class UserDictionaryStore(
             }
         }
 
+        evictTrigramsIfNeededLocked()
         return LexiconImportSummary(uniUpdated, biUpdated, customAdded, triUpdated)
     }
 
@@ -1002,6 +1023,7 @@ class UserDictionaryStore(
     companion object {
         const val FILE_NAME = "user_lexicon.json"
         const val DEFAULT_EXPORT_FILENAME = "zhuyin9grid_lexicon_backup.json"
+        const val MAX_TRIGRAMS = 2_000
         private const val SCHEMA_VERSION = 2
         private const val LEGACY_USER_FREQ_PREFS = "zhuyin9grid_user_freq"
         private const val DECAY_HALF_LIFE_MS = 30L * 24 * 60 * 60 * 1000

@@ -57,17 +57,41 @@ data class ParsedInput(
      * primary symbol equality (used by 41-key spatial soft-key decoding).
      */
     fun matchesToneAnchorsOnly(entry: DictEntry, start: Int, end: Int): Boolean {
-        if (end - start != entry.phoneticOnly.length) return false
+        return countToneAnchorMismatches(entry, start, end) == 0
+    }
+
+    /**
+     * Counts explicit [toneAnchors] mismatches for [entry] over `[start, end)`.
+     * Returns `-1` if the phonetic length does not match or a tone anchor falls
+     * strictly inside a syllable; returns `0` for an exact tone match; returns
+     * `m >= 1` for the number of mismatched tone anchors (used by 41-key soft-tone rescue).
+     */
+    fun countToneAnchorMismatches(entry: DictEntry, start: Int, end: Int): Int {
+        if (end - start != entry.phoneticOnly.length) return -1
         var cursor = start
+        var mismatches = 0
         for (syl in entry.syllables) {
             val nextCursor = cursor + syl.phonetic.length
             // A tone anchor must never fall strictly inside a single syllable
-            if (crossesHardBreak(cursor, nextCursor)) return false
+            if (crossesHardBreak(cursor, nextCursor)) return -1
             val anchor = toneAnchors.getOrNull(nextCursor)
             if (anchor != null && anchor != ZhuyinTone.ANY && syl.tone != anchor) {
-                return false
+                mismatches++
             }
             cursor = nextCursor
+        }
+        return mismatches
+    }
+
+    /**
+     * True when every phonetic symbol in `[start, end)` matches [entry] regardless of tones.
+     */
+    fun matchesEntrySymbolsOnly(entry: DictEntry, start: Int, end: Int): Boolean {
+        if (end - start != entry.phoneticOnly.length) return false
+        for (i in 0 until entry.phoneticOnly.length) {
+            if (!phoneticTokens[start + i].matchesSymbol(entry.phoneticOnly[i], layout)) {
+                return false
+            }
         }
         return true
     }

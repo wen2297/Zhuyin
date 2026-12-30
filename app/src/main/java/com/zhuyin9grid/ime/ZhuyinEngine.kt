@@ -254,7 +254,8 @@ interface UserFrequencyStore {
         word: String,
         reading: String,
         prevWord: String? = null,
-        isExplicitCorrection: Boolean = false
+        isExplicitCorrection: Boolean = false,
+        prev2Word: String? = null
     ) {
         if (word.isEmpty()) return
         val weight = if (isExplicitCorrection) 2 else 1
@@ -262,6 +263,9 @@ interface UserFrequencyStore {
         incrementUnigramCount(word, reading, weight)
         if (!prevWord.isNullOrEmpty()) {
             incrementBigramCount(prevWord, word, weight)
+            if (!prev2Word.isNullOrEmpty()) {
+                incrementTrigramCount(prev2Word, prevWord, word, weight)
+            }
         }
     }
     fun deleteUserWord(word: String): Boolean = false
@@ -672,7 +676,8 @@ class ZhuyinEngine(
                     word = fullWord,
                     reading = candidate.entry.zhuyin,
                     prevWord = previousCommittedWord,
-                    isExplicitCorrection = true
+                    isExplicitCorrection = true,
+                    prev2Word = previousPreviousCommittedWord
                 )
             }
         }

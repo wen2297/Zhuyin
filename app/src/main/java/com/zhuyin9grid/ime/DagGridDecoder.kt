@@ -199,16 +199,35 @@ class DagGridDecoder(
                                 USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                         }
                     }
-                    if (!isDemoted && !previousCommittedWord.isNullOrEmpty() &&
-                        !prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams
-                    ) {
-                        personalBoost += (userFreqStore.personalTrigramScore(
-                            prev2Word, previousCommittedWord, entry.word
-                        ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+                    if (!isDemoted && userFreqStore.hasTrigrams) {
+                        var bestTri = 0.0
+                        if (!previousCommittedWord.isNullOrEmpty() && !prev2Word.isNullOrEmpty()) {
+                            bestTri = userFreqStore.personalTrigramScore(
+                                prev2Word, previousCommittedWord, entry.word
+                            )
+                        }
+                        if (bestTri == 0.0 && prevContext.length >= 2) {
+                            bestTri = personalTrigramFromLeftContext(prevContext, entry.word)
+                        }
+                        if (bestTri > 0.0) {
+                            personalBoost += (bestTri * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+                        }
                     }
                     transitionBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
-                    val corpusNeural = leftAnchors.maxOf { anchor ->
-                        corpusNeuralScore(anchor, entry.word, bigramScoreCache, neuralScoreCache)
+                    val corpusTrigram = maxOf(
+                        CorpusTrigramIndex.score(prev2Word, previousCommittedWord, entry.word),
+                        CorpusTrigramIndex.scoreFromLeftContext(prevContext, entry.word)
+                    )
+                    val corpusNeural = if (corpusTrigram > 0.0) {
+                        val neuralPart = leftAnchors.maxOf { anchor ->
+                            neuralOnlyScore(anchor, entry.word, neuralScoreCache)
+                        }
+                        (corpusTrigram * CORPUS_TRIGRAM_WEIGHT + neuralPart)
+                            .coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
+                    } else {
+                        leftAnchors.maxOf { anchor ->
+                            corpusNeuralScore(anchor, entry.word, bigramScoreCache, neuralScoreCache)
+                        }
                     }
                     transitionBoost += corpusNeural
                 } else if (!isDemoted) {
@@ -227,7 +246,13 @@ class DagGridDecoder(
                     ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
                 }
                 transitionBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
-                transitionBoost += corpusNeuralScore(prevWord, entry.word, bigramScoreCache, neuralScoreCache)
+                transitionBoost += corpusTransitionScore(
+                    prev2Word = prev2Word,
+                    prevWord = prevWord,
+                    word = entry.word,
+                    bigramScoreCache = bigramScoreCache,
+                    neuralScoreCache = neuralScoreCache
+                )
             } else if (!isDemoted) {
                 transitionBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
             }
@@ -305,8 +330,14 @@ class DagGridDecoder(
                             var matched = 0
                             for (hit in subHits) {
                                 val entry = entryBuilder(hit, parsed.layout) ?: continue
-                                if (!parsed.matchesToneAnchorsOnly(entry, start, end)) continue
-                                expandEdge(end, entry, wr.spatialPenalty, isOverride = false, states)
+                                val toneMismatches = parsed.countToneAnchorMismatches(entry, start, end)
+                                if (toneMismatches < 0) continue
+                                val softTonePen = when {
+                                    toneMismatches == 0 -> 0.0
+                                    exactMode && n >= 4 && toneMismatches == 1 && entry.syllables.size >= 2 -> SOFT_TONE_PENALTY
+                                    else -> continue
+                                }
+                                expandEdge(end, entry, wr.spatialPenalty + softTonePen, isOverride = false, states)
                                 matched++
                                 if (matched >= MAX_ENTRIES_PER_EDGE) break
                             }
@@ -346,8 +377,18 @@ class DagGridDecoder(
                     var matched = 0
                     for (hit in subHits) {
                         val entry = entryBuilder(hit, parsed.layout) ?: continue
-                        if (!parsed.matchesEntryAt(entry, start, end)) continue
-                        expandEdge(end, entry, 0.0, isOverride = false, states)
+                        val softTonePen = if (parsed.matchesEntryAt(entry, start, end)) {
+                            0.0
+                        } else if (
+                            exactMode && n >= 4 && entry.syllables.size >= 2 &&
+                            parsed.matchesEntrySymbolsOnly(entry, start, end) &&
+                            parsed.countToneAnchorMismatches(entry, start, end) == 1
+                        ) {
+                            SOFT_TONE_PENALTY
+                        } else {
+                            continue
+                        }
+                        expandEdge(end, entry, softTonePen, isOverride = false, states)
                         matched++
                         if (matched >= MAX_ENTRIES_PER_EDGE) break
                     }
@@ -486,6 +527,36 @@ class DagGridDecoder(
         return false
     }
 
+    private fun neuralOnlyScore(
+        prevWord: String,
+        word: String,
+        neuralScoreCache: HashMap<String, HashMap<String, Double>>
+    ): Double = neuralScoreCache
+        .getOrPut(prevWord) { HashMap() }
+        .getOrPut(word) { lookup.neuralScore(prevWord, word) }
+        .coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) * NEURAL_WEIGHT
+
+    /**
+     * Stupid-Backoff corpus transition score:
+     * 1. Exact 3-gram match `(prev2Word, prevWord, word)` in [CorpusTrigramIndex]
+     *    receives unbacked trigram weight.
+     * 2. Otherwise gracefully backs off to `STUPID_BACKOFF_ALPHA * bigramScore(prevWord, word)`.
+     */
+    private fun corpusTransitionScore(
+        prev2Word: String?,
+        prevWord: String,
+        word: String,
+        bigramScoreCache: HashMap<String, HashMap<String, Double>>,
+        neuralScoreCache: HashMap<String, HashMap<String, Double>>
+    ): Double {
+        val tri = CorpusTrigramIndex.score(prev2Word, prevWord, word)
+        if (tri > 0.0) {
+            return (tri * CORPUS_TRIGRAM_WEIGHT + neuralOnlyScore(prevWord, word, neuralScoreCache))
+                .coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
+        }
+        return corpusNeuralScore(prevWord, word, bigramScoreCache, neuralScoreCache)
+    }
+
     private fun corpusNeuralScore(
         prevWord: String,
         word: String,
@@ -495,12 +566,26 @@ class DagGridDecoder(
         bigramScoreCache
             .getOrPut(prevWord) { HashMap() }
             .getOrPut(word) { lookup.bigramScore(prevWord, word) }
-            .coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT +
-        neuralScoreCache
-            .getOrPut(prevWord) { HashMap() }
-            .getOrPut(word) { lookup.neuralScore(prevWord, word) }
-            .coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) * NEURAL_WEIGHT
+            .coerceIn(0.0, CORPUS_PMI_CLAMP) * (STUPID_BACKOFF_ALPHA * STUPID_BACKOFF_BIGRAM_SCALE) +
+        neuralOnlyScore(prevWord, word, neuralScoreCache)
         ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
+
+    private fun personalTrigramFromLeftContext(leftContext: String, word: String): Double {
+        if (leftContext.length < 2 || word.isEmpty()) return 0.0
+        val tail = if (leftContext.length > 6) leftContext.substring(leftContext.length - 6) else leftContext
+        val len = tail.length
+        var best = 0.0
+        for (len1 in 1..minOf(3, len - 1)) {
+            val p1 = tail.substring(len - len1, len)
+            val rem = len - len1
+            for (len2 in 1..minOf(3, rem)) {
+                val p2 = tail.substring(rem - len2, rem)
+                val s = userFreqStore.personalTrigramScore(p2, p1, word)
+                if (s > best) best = s
+            }
+        }
+        return best
+    }
 
     private fun hasAnyOutOfOrderSlot(parsed: ParsedInput, n: Int): Boolean {
         val str = parsed.phoneticString
@@ -712,16 +797,19 @@ class DagGridDecoder(
         private const val USER_UNIGRAM_SCORE = 2.0
         private const val USER_BIGRAM_SCORE = 2.5
         private const val USER_TRIGRAM_SCORE = 3.0
-        private const val CORPUS_BIGRAM_WEIGHT = 1.0
+        private const val CORPUS_TRIGRAM_WEIGHT = 1.15
+        private const val STUPID_BACKOFF_ALPHA = 0.55
+        private const val STUPID_BACKOFF_BIGRAM_SCALE = 1.82
         private const val NEURAL_WEIGHT = 0.5
         private const val CORPUS_PMI_CLAMP = 4.0
         private const val NEURAL_SCORE_CLAMP = 3.0
         private const val PERSONAL_SCORE_CAP = 6.0
         private const val PERSONAL_TOTAL_CAP = 4.0
-        private const val CORPUS_NEURAL_TOTAL_CAP = 3.0
+        private const val CORPUS_NEURAL_TOTAL_CAP = 3.6
         private const val CONTEXT_WINDOW_RERANK_TOP_K = 6
         private const val CONTEXT_WINDOW_WEIGHT = 0.45
         private const val OUT_OF_ORDER_PENALTY = -0.8
+        private const val SOFT_TONE_PENALTY = -2.2
     }
 }
 

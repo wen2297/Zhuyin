@@ -4393,7 +4393,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             when (tok) {
                 is InputToken.Digit -> predictedNextKeyIds.add(tok.digit.toString())
                 is InputToken.ExactSymbol -> predictedNextKeyIds.add(tok.symbol.toString())
-                is InputToken.ToneAnchor -> predictedNextKeyIds.add(tok.displayText)
+                is InputToken.ToneAnchor -> if (!isFullKeyboardMode) predictedNextKeyIds.add(tok.displayText)
                 InputToken.SyllableBreak -> Unit
             }
         }
@@ -4536,6 +4536,7 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val composingPreview = when {
             lockedReading != null -> lockedReading!!
+            isFullKeyboardMode -> buildRawTokenDisplay()
             result.readings.isNotEmpty() -> result.readings.first()
             else -> buildRawTokenDisplay()
         }

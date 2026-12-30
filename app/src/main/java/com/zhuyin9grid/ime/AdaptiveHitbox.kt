@@ -32,12 +32,16 @@ data class KeyBounds(
 
 object AdaptiveHitbox {
 
+    private val TONE_KEY_IDS = setOf("ˊ", "ˇ", "ˋ", "˙", "ˉ")
+
     /**
      * Resolves which key should receive a tap at `(x, y)`:
      * 1. Finds the direct geometric hit key (if any).
      * 2. If [enabled] and [predictedNextKeyIds] is non-empty and the direct hit is NOT
      *    already a predicted key, checks whether `(x, y)` is within [biasMarginPx] (4dp)
      *    of any predicted key's edge; if so, picks the closest predicted key.
+     *    Row 1 tone keys (`ˊ`, `ˇ`, `ˋ`, `˙`, `ˉ`) are NEVER expanded by adaptive hitbox
+     *    so Row 2 consonants directly beneath them are never hijacked upward.
      * 3. Falls back to the direct hit (or nearest key within [biasMarginPx] if tapping a gap).
      */
     fun findKeyIdAt(
@@ -75,6 +79,7 @@ object AdaptiveHitbox {
                 var bestPredictedId: String? = null
                 var bestDist = biasMarginPx + 0.001f
                 for (key in effectiveKeys) {
+                    if (key.keyId in TONE_KEY_IDS) continue
                     if (key.keyId !in predictedNextKeyIds) continue
                     val dist = key.distanceToEdge(x, y)
                     if (dist <= bestDist) {
