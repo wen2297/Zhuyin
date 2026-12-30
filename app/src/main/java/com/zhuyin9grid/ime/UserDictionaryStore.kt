@@ -169,8 +169,9 @@ class UserDictionaryStore(
         val item = unigrams[unigramKey(word, zhuyin)] ?: return@synchronized 0.0
         val eff = effectiveCount(item.count, item.lastUsedMs)
         if (eff <= 0) return@synchronized 0.0
-        var score = kotlin.math.ln(1.0 + eff)
-        if (item.lastUsedMs > 0L) {
+        // Gentle curve: one accidental tap cannot hijack core words.
+        var score = gentleUnigramScore(eff.toDouble())
+        if (eff >= 2.0 && item.lastUsedMs > 0L) {
             val ageMs = System.currentTimeMillis() - item.lastUsedMs
             score += when {
                 ageMs in 0 until RECENCY_10_MIN_MS -> 0.35
@@ -180,6 +181,17 @@ class UserDictionaryStore(
             }
         }
         score
+    }
+
+    override fun personalCompletions(
+        minCount: Int,
+        limit: Int
+    ): List<Triple<String, String, Int>> = synchronized(lock) {
+        unigrams.values
+            .map { Triple(it.word, it.zhuyin, effectiveCount(it.count, it.lastUsedMs)) }
+            .filter { it.third >= minCount }
+            .sortedByDescending { it.third }
+            .take(limit)
     }
 
     override fun getBigramCount(prevWord: String, nextWord: String): Int = synchronized(lock) {

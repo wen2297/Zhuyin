@@ -222,10 +222,74 @@ class ViterbiDecoder(
         }
     }
 
+
+    /**
+     * Transition boost from [prevWord] (and optional trigram context) to
+     * [entry]: personal uni/bi/tri capped as a whole, corpus PMI + neural
+     * capped as a whole, so context disambiguates colliding syllables
+     * without washing out common words.
+     */
+    private fun transitionBoost(
+        entry: DictEntry,
+        unigramBoost: Double,
+        prevWord: String?,
+        prev2Word: String?,
+        neuralScoreCache: HashMap<String, HashMap<String, Double>>,
+        bigramScoreCache: HashMap<String, HashMap<String, Double>>
+    ): Double {
+        if (prevWord.isNullOrEmpty()) {
+            return unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+        }
+        var personalBoost = unigramBoost
+        if (userFreqStore.hasBigrams) {
+            personalBoost += (userFreqStore.personalBigramScore(prevWord, entry.word) *
+                USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+        }
+        if (!prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
+            personalBoost += (userFreqStore.personalTrigramScore(
+                prev2Word, prevWord, entry.word
+            ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+        }
+        val corpusNeural = (
+            bigramScoreCache.getOrPut(prevWord) { HashMap() }
+                .getOrPut(entry.word) { lookup.bigramScore(prevWord, entry.word) }
+                .coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT +
+            neuralScoreCache.getOrPut(prevWord) { HashMap() }
+                .getOrPut(entry.word) { lookup.neuralScore(prevWord, entry.word) }
+                .coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) * NEURAL_WEIGHT
+            ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
+        return personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP) + corpusNeural
+    }
+
+    /**
+     * Start-state boost for the first decoded word: best transition over
+     * the left-context anchors (last 2-char word, last 1-char token), so
+     * e.g. prevContext=怎麼會 boosts 這樣 via 會->這樣 / 麼會->這樣 and
+     * prevContext=今天 boosts 天氣 via 今天->天氣 / 天->天氣. Bounded by
+     * the same caps as any other transition.
+     */
+    private fun startBoost(
+        entry: DictEntry,
+        unigramBoost: Double,
+        anchors: List<String>,
+        previousPreviousCommittedWord: String?,
+        neuralScoreCache: HashMap<String, HashMap<String, Double>>,
+        bigramScoreCache: HashMap<String, HashMap<String, Double>>
+    ): Double {
+        if (anchors.isEmpty()) return unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+        return anchors.maxOf { anchor ->
+            transitionBoost(
+                entry, unigramBoost, anchor, previousPreviousCommittedWord,
+                neuralScoreCache, bigramScoreCache
+            )
+        }
+    }
+
     fun decodeTopK(
         parsed: ParsedInput,
         previousCommittedWord: String? = null,
         previousPreviousCommittedWord: String? = null,
+        prevContext: String = "",
         exactMode: Boolean = false,
         beamSize: Int = DEFAULT_BEAM_SIZE,
         maxEdgeLen: Int = MAX_EDGE_LEN,
@@ -261,6 +325,7 @@ class ViterbiDecoder(
         }
         val neuralScoreCache = HashMap<String, HashMap<String, Double>>()
         val bigramScoreCache = HashMap<String, HashMap<String, Double>>()
+        val contextAnchors = LeftContext.anchors(prevContext, previousCommittedWord)
 
         for (start in 0 until n) {
             // Rapid typing: a stale decode aborts between positions
@@ -317,53 +382,12 @@ class ViterbiDecoder(
                             prev.depth == 1 -> previousCommittedWord
                             else -> previousPreviousCommittedWord
                         }
-                        var bigramBoost = 0.0
-                        // Total personal influence per transition is
-                        // capped as a whole: uni+bi+tri each capped at
-                        // 6.0 let learned junk add up to +18 log units
-                        // and wash out common words （輸入 -> 路在也）.
-                        var personalBoost = unigramBoost
-                        if (!prevWord.isNullOrEmpty()) {
-                            if (userFreqStore.hasBigrams) {
-                                personalBoost += (userFreqStore.personalBigramScore(
-                                    prevWord, entry.word
-                                ) * USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
-                            }
-                            if (!prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
-                                personalBoost += (userFreqStore.personalTrigramScore(
-                                    prev2Word, prevWord, entry.word
-                                ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
-                            }
-                            bigramBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
-                            // Guardrails: corpus/model terms are clamped so
-                            // big-data statistics rerank plausible segments
-                            // without washing out common-word readings.
-                            // Corpus lookup is an in-memory index probe now
-                            // (no SQL, no key-string allocation per
-                            // transition); only the neural dot product is
-                            // cached, keyed without building a pair string.
-                            // Total corpus+neural transition boost is
-                            // capped as a whole: PMI (<=4) + neural
-                            // (<=1.5) could add +5.5 log and let a rare
-                            // word （遮陽 471) outrank an everyday word
-                            // （這樣 82k, log-freq gap 5.2).
-                            val corpusNeural = (
-                                bigramScoreCache
-                                    .getOrPut(prevWord) { HashMap() }
-                                    .getOrPut(entry.word) {
-                                        lookup.bigramScore(prevWord, entry.word)
-                                    }.coerceIn(0.0, CORPUS_PMI_CLAMP) *
-                                    CORPUS_BIGRAM_WEIGHT +
-                                neuralScoreCache
-                                    .getOrPut(prevWord) { HashMap() }
-                                    .getOrPut(entry.word) {
-                                        lookup.neuralScore(prevWord, entry.word)
-                                    }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
-                                    NEURAL_WEIGHT
-                                ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
-                            bigramBoost += corpusNeural
+                        val bigramBoost = if (prev.depth == 0) {
+                            startBoost(entry, unigramBoost, contextAnchors,
+                                previousPreviousCommittedWord, neuralScoreCache, bigramScoreCache)
                         } else {
-                            bigramBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+                            transitionBoost(entry, unigramBoost, prevWord, prev2Word,
+                                neuralScoreCache, bigramScoreCache)
                         }
                         target.add(
                             BeamState(entry, prev, prev.depth + 1, prev.score + nodeScore + bigramBoost)
@@ -435,6 +459,7 @@ class ViterbiDecoder(
         parsed: ParsedInput,
         previousCommittedWord: String? = null,
         previousPreviousCommittedWord: String? = null,
+        prevContext: String = "",
         beamSize: Int = SOFT_BEAM_SIZE,
         maxEdgeLen: Int = MAX_EDGE_LEN,
         shouldContinue: () -> Boolean = { true }
@@ -550,6 +575,7 @@ class ViterbiDecoder(
         val prefetched = lookup.queryByBaseReadings(allSpanCodes, EDGE_QUERY_LIMIT)
         val neuralScoreCache = HashMap<String, HashMap<String, Double>>()
         val bigramScoreCache = HashMap<String, HashMap<String, Double>>()
+        val contextAnchors = LeftContext.anchors(prevContext, previousCommittedWord)
 
         val dp = Array<MutableList<BeamState>>(n + 1) { ArrayList(effectiveBeam) }
         dp[0].add(BeamState(null, null, 0, 0.0, 0.0))
@@ -594,37 +620,12 @@ class ViterbiDecoder(
                                 prev.depth == 1 -> previousCommittedWord
                                 else -> previousPreviousCommittedWord
                             }
-                            var bigramBoost = 0.0
-                            var personalBoost = unigramBoost
-                            if (!prevWord.isNullOrEmpty()) {
-                                if (userFreqStore.hasBigrams) {
-                                    personalBoost += (userFreqStore.personalBigramScore(
-                                        prevWord, entry.word
-                                    ) * USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
-                                }
-                                if (!prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
-                                    personalBoost += (userFreqStore.personalTrigramScore(
-                                        prev2Word, prevWord, entry.word
-                                    ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
-                                }
-                                bigramBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
-                                val corpusNeural = (
-                                    bigramScoreCache
-                                        .getOrPut(prevWord) { HashMap() }
-                                        .getOrPut(entry.word) {
-                                            lookup.bigramScore(prevWord, entry.word)
-                                        }.coerceIn(0.0, CORPUS_PMI_CLAMP) *
-                                        CORPUS_BIGRAM_WEIGHT +
-                                    neuralScoreCache
-                                        .getOrPut(prevWord) { HashMap() }
-                                        .getOrPut(entry.word) {
-                                            lookup.neuralScore(prevWord, entry.word)
-                                        }.coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) *
-                                        NEURAL_WEIGHT
-                                    ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
-                                bigramBoost += corpusNeural
+                            val bigramBoost = if (prev.depth == 0) {
+                                startBoost(entry, unigramBoost, contextAnchors,
+                                    previousPreviousCommittedWord, neuralScoreCache, bigramScoreCache)
                             } else {
-                                bigramBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+                                transitionBoost(entry, unigramBoost, prevWord, prev2Word,
+                                    neuralScoreCache, bigramScoreCache)
                             }
                             target.add(
                                 BeamState(

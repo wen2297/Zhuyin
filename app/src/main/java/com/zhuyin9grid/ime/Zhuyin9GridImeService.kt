@@ -141,6 +141,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotLocked: String?,
         val snapshotPrev: String?,
         val snapshotPrev2: String?,
+        val snapshotPrevContext: String,
         val snapshotAutoSeg: Boolean,
         val snapshotFuzzy: Boolean,
         val snapshotFullKb: Boolean,
@@ -962,8 +963,8 @@ class Zhuyin9GridImeService : InputMethodService() {
         clearComposingState(updateConnection = false)
         pendingInternalCursorEvents = 0
         lastCommitUndo = null
-        syncCachedTextBeforeCursor()
         adaptToEditorInfo(info)
+        syncCachedTextBeforeCursor()
         renderTopBarsAndCandidates()
         logStartup("onStartInputView restarting=$restarting", startedNs)
     }
@@ -999,8 +1000,20 @@ class Zhuyin9GridImeService : InputMethodService() {
         appendCachedTextBefore(text)
     }
 
+    /**
+     * Safe left context for context-aware decoding: trailing CJK (<=3)
+     * from committed text before the cursor. The cache only ever holds
+     * committed text (composing Bopomofo is never appended), and
+     * password / no-personalized-learning editors return "" without
+     * reading anything. Punctuation/whitespace before the cursor resets.
+     */
+    private fun extractLeftContext(): String =
+        LeftContext.extract(cachedTextBeforeCursor, learningAllowed)
+
     private fun syncCachedTextBeforeCursor() {
         cachedTextBeforeCursor.setLength(0)
+        // Never read editor text in password / no-learning fields.
+        if (!learningAllowed) return
         val text = currentInputConnection?.getTextBeforeCursor(MAX_CACHED_CONTEXT_CHARS, 0)
         if (!text.isNullOrEmpty()) {
             cachedTextBeforeCursor.append(text)
@@ -4033,6 +4046,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotLocked = lockedReading
         val snapshotPrev = if (learningAllowed) lastCommittedWord else null
         val snapshotPrev2 = if (learningAllowed) secondLastCommittedWord else null
+        val snapshotPrevContext = extractLeftContext()
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
@@ -4057,6 +4071,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 snapshotLocked = snapshotLocked,
                 snapshotPrev = snapshotPrev,
                 snapshotPrev2 = snapshotPrev2,
+                snapshotPrevContext = snapshotPrevContext,
                 snapshotAutoSeg = snapshotAutoSeg,
                 snapshotFuzzy = snapshotFuzzy,
                 snapshotFullKb = snapshotFullKb,
@@ -4085,6 +4100,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         enableFuzzyCorrection = req.snapshotFuzzy && !req.deferFuzzy,
                         useFullKeyboard = req.snapshotFullKb,
                         previousPreviousCommittedWord = req.snapshotPrev2,
+                        prevContext = req.snapshotPrevContext,
                         shouldContinue = { req.gen == queryGeneration },
                         onPartialResult = { partial ->
                             serviceScope.launch {
@@ -4113,6 +4129,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                     snapshotLocked = req.snapshotLocked,
                     snapshotPrev = req.snapshotPrev,
                     snapshotPrev2 = req.snapshotPrev2,
+                    snapshotPrevContext = req.snapshotPrevContext,
                     snapshotAutoSeg = req.snapshotAutoSeg,
                     snapshotFullKb = req.snapshotFullKb
                 )
@@ -4160,6 +4177,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         snapshotLocked: String?,
         snapshotPrev: String?,
         snapshotPrev2: String?,
+        snapshotPrevContext: String,
         snapshotAutoSeg: Boolean,
         snapshotFullKb: Boolean
     ) {
@@ -4220,6 +4238,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                         enableFuzzyCorrection = false,
                         useFullKeyboard = snapshotFullKb,
                         previousPreviousCommittedWord = snapshotPrev2,
+                        prevContext = snapshotPrevContext,
                         shouldContinue = { gen == queryGeneration }
                     )
                 }
@@ -4250,6 +4269,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         val snapshotLocked = lockedReading
         val snapshotPrev = if (learningAllowed) lastCommittedWord else null
         val snapshotPrev2 = if (learningAllowed) secondLastCommittedWord else null
+        val snapshotPrevContext = extractLeftContext()
         val snapshotAutoSeg = prefs.autoSegment
         val snapshotFuzzy = prefs.fuzzyCorrectionEnabled
         val snapshotFullKb = prefs.useFullKeyboard
@@ -4267,7 +4287,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                     autoSegment = snapshotAutoSeg,
                     enableFuzzyCorrection = snapshotFuzzy,
                     useFullKeyboard = snapshotFullKb,
-                    previousPreviousCommittedWord = snapshotPrev2
+                    previousPreviousCommittedWord = snapshotPrev2,
+                    prevContext = snapshotPrevContext
                 )
                 mergeCustomPhraseCandidates(base, snapshotTokens)
             }

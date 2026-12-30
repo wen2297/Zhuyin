@@ -1484,4 +1484,160 @@ class ZhuyinEngineTest {
         val assoc = engine.getNextWordAssociations("我", maxResults = 22)
         assertEquals(listOf("不知道"), assoc)
     }
+
+    @Test
+    fun leftContextExtractionResetsOnPunctuationAndPassword() {
+        assertEquals("麼會", LeftContext.extract("你怎麼會", learningAllowed = true, maxChars = 3).takeLast(2))
+        assertEquals("怎麼會", LeftContext.extract("你怎麼會", learningAllowed = true))
+        assertEquals("", LeftContext.extract("你好。", learningAllowed = true))
+        assertEquals("", LeftContext.extract("你好，", learningAllowed = true))
+        assertEquals("", LeftContext.extract("你好 ", learningAllowed = true))
+        assertEquals("", LeftContext.extract("你好\n", learningAllowed = true))
+        assertEquals("", LeftContext.extract("hello", learningAllowed = true))
+        // Password / no-personalized-learning: never any context.
+        assertEquals("", LeftContext.extract("怎麼會", learningAllowed = false))
+        assertEquals("", LeftContext.extract(null, learningAllowed = true))
+        assertEquals(listOf("麼會", "會"), LeftContext.anchors("怎麼會", null))
+        assertEquals(listOf("今天", "天"), LeftContext.anchors("今天", null))
+    }
+
+    @Test
+    fun leftContextDisambiguatesNineGridDecoding() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val hits = listOf(
+            DictHit("這樣", "ㄓㄜˋㄧㄤˋ", 82_564),
+            DictHit("遮陽", "ㄓㄜㄧㄤˊ", 471),
+            DictHit("天氣", "ㄊㄧㄢㄑㄧˋ", 5_637),
+            DictHit("電氣", "ㄉㄧㄢˋㄑㄧˋ", 20_000),
+            DictHit("今天", "ㄐㄧㄣㄊㄧㄢ", 340_000)
+        )
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(
+                hits, preset,
+                bigrams = mapOf(
+                    ("會" to "這樣") to 4.0,
+                    ("麼會" to "這樣") to 4.0,
+                    ("今天" to "天氣") to 4.0,
+                    ("天" to "天氣") to 3.0
+                )
+            )
+        )
+        val zheyangCode = preset.encodeZhuyin("ㄓㄜㄧㄤ")
+        val noCtx = engine.queryKeyCodes(zheyangCode)
+        val withCtx = engine.query(
+            zheyangCode.map { InputToken.Digit(it) }, prevContext = "怎麼會"
+        )
+        assertEquals("這樣", withCtx.candidates.firstOrNull()?.entry?.word)
+        val scoreNo = noCtx.candidates.first { it.entry.word == "這樣" }.score
+        val scoreCtx = withCtx.candidates.first { it.entry.word == "這樣" }.score
+        assertTrue("context must raise 這樣 score: $scoreCtx > $scoreNo", scoreCtx > scoreNo)
+
+        val tianqiCode = preset.encodeZhuyin("ㄊㄧㄢㄑㄧ")
+        val tianqi = engine.query(
+            tianqiCode.map { InputToken.Digit(it) }, prevContext = "今天"
+        )
+        assertEquals(
+            "今天 + ㄊㄧㄢㄑㄧ must rank 天氣 #1, got ${tianqi.candidates.map { it.entry.word }}",
+            "天氣", tianqi.candidates.firstOrNull()?.entry?.word
+        )
+    }
+
+    @Test
+    fun singleSyllableNineGridNeverTriggersCompletions() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val hits = listOf(
+            DictHit("的", "ㄉㄜ˙", 726_021),
+            DictHit("得", "ㄉㄜˊ", 300_000),
+            DictHit("地", "ㄉㄜ˙", 200_000),
+            DictHit("電腦", "ㄉㄧㄢˋㄋㄠˇ", 250_000),
+            DictHit("必買", "ㄅㄧˋㄇㄞˇ", 240_000),
+            DictHit("他", "ㄊㄚ", 142_727),
+            DictHit("她", "ㄊㄚ", 120_000),
+            DictHit("它", "ㄊㄚ", 100_000),
+            DictHit("台北", "ㄊㄞˊㄅㄟˇ", 260_000),
+            DictHit("淘寶", "ㄊㄠˊㄅㄠˇ", 255_000)
+        )
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(hits, preset)
+        )
+        val de = engine.queryKeyCodes(preset.encodeZhuyin("ㄉㄜ"))
+        assertEquals("的", de.candidates.firstOrNull()?.entry?.word)
+        assertTrue(
+            "1-syllable ㄉㄜ must have zero completions: ${de.candidates.map { it.entry.word to it.tier }}",
+            de.candidates.none { it.tier == MatchTier.PREFIX }
+        )
+        val ta = engine.queryKeyCodes(preset.encodeZhuyin("ㄊㄚ"))
+        assertEquals("他", ta.candidates.firstOrNull()?.entry?.word)
+        assertTrue(
+            "1-syllable ㄊㄚ must have zero completions: ${ta.candidates.map { it.entry.word to it.tier }}",
+            ta.candidates.none { it.tier == MatchTier.PREFIX }
+        )
+    }
+
+    @Test
+    fun midTypingCompletionSitsAtSlotTwoOrThree() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val hits = listOf(
+            DictHit("不知", "ㄅㄨˋㄓ", 50_000),
+            DictHit("不住", "ㄅㄨˋㄓㄨˋ", 40_000),
+            DictHit("不知道", "ㄅㄨˋㄓㄉㄠˋ", 310_000),
+            DictHit("不", "ㄅㄨˋ", 200_000),
+            DictHit("知", "ㄓ", 150_000)
+        )
+        val engine = ZhuyinEngine(
+            userFreqStore = InMemoryUserFrequencyStore(),
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(hits, preset)
+        )
+        val tokens = "ㄅㄨㄓ".map { InputToken.ExactSymbol(it) }
+        val result = engine.query(tokens, useFullKeyboard = true)
+        val words = result.candidates.map { it.entry.word }
+        assertEquals("exact 2-char match stays #1: $words", "不知", words.firstOrNull())
+        val idx = words.indexOf("不知道")
+        assertTrue("不知道 must be #2 or #3: $words", idx in 1..2)
+        val completion = result.candidates[idx]
+        assertEquals(MatchTier.PREFIX, completion.tier)
+        // Selecting the completion consumes the whole composing buffer.
+        assertTrue(ZhuyinEngine.consumeCandidateTokens(tokens, completion).isEmpty())
+        // At most 2 completions anywhere in the list.
+        assertTrue(result.candidates.count { it.tier == MatchTier.PREFIX } <= 2)
+    }
+
+    @Test
+    fun personalCompletionOutranksCoreAndSingleTapCannotHijack() {
+        val preset = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val store = InMemoryUserFrequencyStore()
+        val hits = listOf(
+            DictHit("的", "ㄉㄜ˙", 60_000),
+            DictHit("得", "ㄉㄜˊ", 50_000),
+            DictHit("不知", "ㄅㄨˋㄓ", 50_000),
+            DictHit("不知道", "ㄅㄨˋㄓㄉㄠˋ", 310_000),
+            DictHit("不知足", "ㄅㄨˋㄓㄗㄨˊ", 5_000)
+        )
+        val engine = ZhuyinEngine(
+            userFreqStore = store,
+            initialLayout = preset,
+            dictLookup = FakeDictLookup(hits, preset)
+        )
+        // One accidental tap on 得 must not hijack 的.
+        store.incrementUnigramCount("得", "ㄉㄜˊ")
+        engine.invalidateCache()
+        val de = engine.queryKeyCodes(preset.encodeZhuyin("ㄉㄜ"))
+        assertEquals("的", de.candidates.firstOrNull()?.entry?.word)
+        // Repeated personal word (count >= 2) becomes the top completion.
+        repeat(2) { store.incrementUnigramCount("不知足", "ㄅㄨˋㄓㄗㄨˊ") }
+        engine.invalidateCache()
+        val tokens = "ㄅㄨㄓ".map { InputToken.ExactSymbol(it) }
+        val result = engine.query(tokens, useFullKeyboard = true)
+        val words = result.candidates.map { it.entry.word }
+        assertEquals("不知", words.firstOrNull())
+        assertEquals(
+            "personal completion first at #2: $words",
+            "不知足", words.getOrNull(1)
+        )
+    }
 }
