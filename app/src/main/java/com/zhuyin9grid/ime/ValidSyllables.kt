@@ -100,4 +100,51 @@ object ValidSyllables {
     }
 
     fun isValidPrefix(phoneticPrefix: String): Boolean = phoneticPrefix in VALID_PREFIXES
+
+    const val INITIALS = "ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ"
+    const val MEDIALS = "ㄧㄨㄩ"
+    const val FINALS = "ㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ"
+
+    /**
+     * Canonicalizes 2 or 3 out-of-order non-tone Bopomofo symbols into standard
+     * `initial? + medial? + final?` order when:
+     * - Every symbol belongs to a distinct phoneme slot (at most 1 initial, 1 medial, 1 final),
+     * - The input is NOT already in canonical order, and
+     * - The resulting canonical syllable exists in [ALL].
+     *
+     * Examples: `"ㄛㄨ"` -> `"ㄨㄛ"`, `"ㄠㄏ"` -> `"ㄏㄠ"`, `"ㄊㄢㄧ"` -> `"ㄊㄧㄢ"`,
+     * `"ㄧㄋ"` -> `"ㄋㄧ"`, `"ㄋㄏ"` -> `null` (two initials, preserves abbreviation).
+     */
+    fun canonicalizeOutOfOrder(rawSymbols: String): String? {
+        val len = rawSymbols.length
+        if (len !in 2..3) return null
+        var initial: Char? = null
+        var medial: Char? = null
+        var final: Char? = null
+        for (i in 0 until len) {
+            val ch = rawSymbols[i]
+            when (ch) {
+                in INITIALS -> {
+                    if (initial != null) return null
+                    initial = ch
+                }
+                in MEDIALS -> {
+                    if (medial != null) return null
+                    medial = ch
+                }
+                in FINALS -> {
+                    if (final != null) return null
+                    final = ch
+                }
+                else -> return null
+            }
+        }
+        val sb = StringBuilder(len)
+        if (initial != null) sb.append(initial)
+        if (medial != null) sb.append(medial)
+        if (final != null) sb.append(final)
+        val canonical = sb.toString()
+        if (canonical == rawSymbols) return null
+        return if (canonical in ALL) canonical else null
+    }
 }

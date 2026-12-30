@@ -118,9 +118,16 @@ class DagGridDecoder(
         val softSpanReadings: Array<HashMap<Int, List<WeightedReading>>?>?
         val prefetched: Map<String, List<DictHit>>
 
-        if (softKeyMode && exactMode) {
-            softSpanReadings = buildSoftSpanReadings(parsed, n, maxEdgeLen, shouldContinue)
-                ?: return emptyList()
+        val hasOutOfOrderSlot = exactMode && hasAnyOutOfOrderSlot(parsed, n)
+        if ((softKeyMode || hasOutOfOrderSlot) && exactMode) {
+            softSpanReadings = buildSoftSpanReadings(
+                parsed = parsed,
+                n = n,
+                maxEdgeLen = maxEdgeLen,
+                allowSoftNeighbors = softKeyMode,
+                allowOutOfOrder = true,
+                shouldContinue = shouldContinue
+            ) ?: return emptyList()
             val allSpanCodes = LinkedHashSet<String>(n * 6)
             for (start in 0 until n) {
                 val map = softSpanReadings[start] ?: continue
@@ -495,10 +502,27 @@ class DagGridDecoder(
             .coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) * NEURAL_WEIGHT
         ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
 
+    private fun hasAnyOutOfOrderSlot(parsed: ParsedInput, n: Int): Boolean {
+        val str = parsed.phoneticString
+        if (str.length != n) return false
+        for (start in 0 until n) {
+            val maxLen = minOf(3, n - start)
+            for (len in 2..maxLen) {
+                if (parsed.crossesHardBreak(start, start + len)) continue
+                if (ValidSyllables.canonicalizeOutOfOrder(str.substring(start, start + len)) != null) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
     private fun buildSoftSpanReadings(
         parsed: ParsedInput,
         n: Int,
         maxEdgeLen: Int,
+        allowSoftNeighbors: Boolean,
+        allowOutOfOrder: Boolean,
         shouldContinue: () -> Boolean
     ): Array<HashMap<Int, List<WeightedReading>>?>? {
         val slotSyllables = Array(n) { Array<List<WeightedReading>>(4) { emptyList() } }
@@ -507,7 +531,9 @@ class DagGridDecoder(
             for (sylLen in 1..maxSylLen) {
                 val sylEnd = start + sylLen
                 if (parsed.crossesHardBreak(start, sylEnd)) continue
-                slotSyllables[start][sylLen] = expandSyllableSlot(parsed, start, sylLen)
+                slotSyllables[start][sylLen] = expandSyllableSlot(
+                    parsed, start, sylLen, allowSoftNeighbors, allowOutOfOrder
+                )
             }
         }
 
@@ -591,12 +617,14 @@ class DagGridDecoder(
     private fun expandSyllableSlot(
         parsed: ParsedInput,
         start: Int,
-        sylLen: Int
+        sylLen: Int,
+        allowSoftNeighbors: Boolean,
+        allowOutOfOrder: Boolean
     ): List<WeightedReading> {
         val alts = Array<List<WeightedSymbol>>(sylLen) { idx ->
             val tok = parsed.phoneticTokens[start + idx]
             if (tok is InputToken.ExactSymbol) {
-                if (tok.hasSoftNeighbor) tok.alternatives.take(2)
+                if (allowSoftNeighbors && tok.hasSoftNeighbor) tok.alternatives.take(2)
                 else listOf(WeightedSymbol(tok.symbol, 0.0))
             } else {
                 emptyList()
@@ -622,10 +650,17 @@ class DagGridDecoder(
                     for (a1 in alts[1]) {
                         buf[1] = a1.symbol
                         val s = String(buf)
+                        val pen = a0.spatialPenalty + a1.spatialPenalty
                         if (s in ValidSyllables.ALL) {
-                            val pen = a0.spatialPenalty + a1.spatialPenalty
                             val prev = bestBySyl[s]
                             if (prev == null || pen > prev) bestBySyl[s] = pen
+                        } else if (allowOutOfOrder) {
+                            val canon = ValidSyllables.canonicalizeOutOfOrder(s)
+                            if (canon != null) {
+                                val reorderedPen = pen + OUT_OF_ORDER_PENALTY
+                                val prev = bestBySyl[canon]
+                                if (prev == null || reorderedPen > prev) bestBySyl[canon] = reorderedPen
+                            }
                         }
                     }
                 }
@@ -639,10 +674,17 @@ class DagGridDecoder(
                         for (a2 in alts[2]) {
                             buf[2] = a2.symbol
                             val s = String(buf)
+                            val pen = a0.spatialPenalty + a1.spatialPenalty + a2.spatialPenalty
                             if (s in ValidSyllables.ALL) {
-                                val pen = a0.spatialPenalty + a1.spatialPenalty + a2.spatialPenalty
                                 val prev = bestBySyl[s]
                                 if (prev == null || pen > prev) bestBySyl[s] = pen
+                            } else if (allowOutOfOrder) {
+                                val canon = ValidSyllables.canonicalizeOutOfOrder(s)
+                                if (canon != null) {
+                                    val reorderedPen = pen + OUT_OF_ORDER_PENALTY
+                                    val prev = bestBySyl[canon]
+                                    if (prev == null || reorderedPen > prev) bestBySyl[canon] = reorderedPen
+                                }
                             }
                         }
                     }
@@ -679,6 +721,7 @@ class DagGridDecoder(
         private const val CORPUS_NEURAL_TOTAL_CAP = 3.0
         private const val CONTEXT_WINDOW_RERANK_TOP_K = 6
         private const val CONTEXT_WINDOW_WEIGHT = 0.45
+        private const val OUT_OF_ORDER_PENALTY = -0.8
     }
 }
 

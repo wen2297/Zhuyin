@@ -1021,6 +1021,31 @@ class ZhuyinEngine(
             }
         }
 
+        // 1b. 41-key single-syllable out-of-order canonicalization (e.g. ㄛㄨˇ->ㄨㄛˇ 我, ㄠㄏˇ->ㄏㄠˇ 好, ㄊㄢㄧ->ㄊㄧㄢ 天)
+        if (isExactMode && parsed.phoneticLength in 2..3 && !parsed.crossesHardBreak(0, parsed.phoneticLength)) {
+            val canon = ValidSyllables.canonicalizeOutOfOrder(parsed.phoneticString)
+            if (canon != null) {
+                val canonHits = dictLookup.queryByBaseReading(canon, SQL_EXACT_QUERY_LIMIT)
+                for (hit in canonHits) {
+                    val entry = buildEntryFromHit(hit, layout) ?: continue
+                    if (entry.phoneticOnly != canon || entry.syllables.size != 1) continue
+                    val anchor = parsed.toneAnchors.getOrNull(parsed.phoneticLength)
+                    if (anchor != null && anchor != ZhuyinTone.ANY && entry.syllables[0].tone != anchor) continue
+                    val exactScore = computeUnigramScore(
+                        entry, previousCommittedWord, bonus = 9_500L,
+                        previousPreviousCommittedWord, ctxBigram,
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors
+                    )
+                    consider(
+                        entry = entry,
+                        tier = MatchTier.ORDER_TOLERANT,
+                        score = exactScore,
+                        consumedRawCount = fullRawCount
+                    )
+                }
+            }
+        }
+
         // Only a genuinely common exact phrase suppresses abbreviation
         // decoding. A rare homophone word （嗷嗷 478 for 謝謝's keys,
         // 惡搞 897 for 沒關係's) must not block 首音簡拼.
@@ -1087,8 +1112,12 @@ class ZhuyinEngine(
                 }
             } else {
                 val topOverridden = if (activeOverrides.isNotEmpty()) sentences.firstOrNull() else null
+                val hasMultiSegCompetitor = sentences.any { it.segments.size >= 2 }
                 for (decoded in sentences) {
-                    if (activeOverrides.isEmpty() && decoded.segments.size < 2) continue
+                    val keepOutOfOrder = isExactMode &&
+                        decoded.totalSpatialPenalty < 0.0 &&
+                        (decoded.combinedEntry.syllables.size >= 2 || hasMultiSegCompetitor)
+                    if (activeOverrides.isEmpty() && decoded.segments.size < 2 && !keepOutOfOrder) continue
                     hasViterbiFullSpan = true
                     val promoteOverride = decoded === topOverridden
                     consider(
