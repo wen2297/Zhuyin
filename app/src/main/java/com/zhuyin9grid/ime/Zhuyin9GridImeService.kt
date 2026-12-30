@@ -4613,7 +4613,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         rerankJob = serviceScope.launch {
             delay(RERANK_DEBOUNCE_MS)
             if (gen != queryGeneration || inputTokens != snapshotTokens) return@launch
-            val rerankResult = withTimeoutOrNull(RERANK_TIMEOUT_MS) {
+            val rerankResult = try {
                 withContext(Dispatchers.Default) {
                     reranker.rerankMultiReading(
                         context = rerankerContext,
@@ -4621,9 +4621,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                         demotedWords = demotedWords,
                         passwordOrNoLearning = !learningAllowed,
                         hasNodeOverrides = engine.getNodeOverrides().isNotEmpty(),
+                        timeoutMs = RERANK_TIMEOUT_MS,
                         shouldContinue = { gen == queryGeneration }
                     )
                 }
+            } catch (_: Throwable) {
+                null
             }
 
             val winIdx = rerankResult?.winningIndex ?: 0

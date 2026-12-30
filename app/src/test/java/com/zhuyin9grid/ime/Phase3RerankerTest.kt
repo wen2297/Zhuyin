@@ -278,4 +278,45 @@ class Phase3RerankerTest {
         assertEquals(0, demotedRes!!.winningIndex)
         assertEquals("電器", demotedRes.winningText)
     }
+
+    @Test
+    fun mixedTonelessAndTonedMuQianRanksCurrentlyFirst() {
+        val layout = ZhuyinLayoutPreset.HTC_TOUCHPAL_11
+        val hits = listOf(
+            DictHit("目前", "ㄇㄨˋㄑㄧㄢˊ", 87_697),
+            DictHit("幕前", "ㄇㄨˋㄑㄧㄢˊ", 292),
+            DictHit("母錢", "ㄇㄨˇㄑㄧㄢˊ", 188),
+            DictHit("木", "ㄇㄨˋ", 17_155),
+            DictHit("目", "ㄇㄨˋ", 16_611),
+            DictHit("墓", "ㄇㄨˋ", 16_205),
+            DictHit("牧", "ㄇㄨˋ", 6_420),
+            DictHit("母", "ㄇㄨˇ", 3_858),
+            DictHit("幕", "ㄇㄨˋ", 2_429),
+            DictHit("前", "ㄑㄧㄢˊ", 10_931),
+            DictHit("錢", "ㄑㄧㄢˊ", 12_005)
+        )
+        val lookup = object : DictLookup {
+            override fun queryByGridCode(code: String, limit: Int): List<DictHit> = emptyList()
+            override fun queryByBaseReading(baseReading: String, limit: Int): List<DictHit> =
+                hits.filter { it.reading.filter { ch -> ch !in "ˊˇˋ˙ˉ" } == baseReading }
+                    .sortedByDescending { it.freq }
+                    .take(limit)
+            override fun queryAssociations(firstChar: String, limit: Int): List<String> = emptyList()
+            override fun totalCount(): Int = hits.size
+            override fun currentMetaLayout(): String = ZhuyinEngineHolder.layoutMetaId(layout)
+        }
+        val engine = ZhuyinEngine(initialLayout = layout, dictLookup = lookup)
+        val tokens = listOf(
+            InputToken.ExactSymbol('ㄇ'),
+            InputToken.ExactSymbol('ㄨ'),
+            InputToken.ExactSymbol('ㄑ'),
+            InputToken.ExactSymbol('ㄧ'),
+            InputToken.ExactSymbol('ㄢ'),
+            InputToken.ToneAnchor(ZhuyinTone.SECOND)
+        )
+        val result = engine.query(tokens = tokens, useFullKeyboard = true)
+        assertEquals("目前", result.candidates.firstOrNull()?.entry?.word)
+        val readings = RerankerCore.buildToneOptionalReadings(tokens, result.candidates.first(), layout)
+        assertEquals(listOf("ㄇㄨ?", "ㄑㄧㄢˊ"), readings)
+    }
 }

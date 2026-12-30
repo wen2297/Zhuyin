@@ -24,6 +24,14 @@ def main() -> int:
     neutral = set(manifest.get("neutral_tolerant_last", []))
 
     session = ort.InferenceSession(str(model_dir / "model.onnx"), providers=["CPUExecutionProvider"])
+    expected_inputs = [
+        "ids", "bases", "tones", "types", "positions",
+        "mask", "proj_pos", "target_node", "target_ids",
+    ]
+    actual_inputs = [(inp.name, inp.type, inp.shape) for inp in session.get_inputs()]
+    print(f"Model inputs: {actual_inputs}")
+    actual_names = [inp[0] for inp in actual_inputs]
+    assert set(expected_inputs).issubset(set(actual_names)), f"Missing inputs: {set(expected_inputs) - set(actual_names)}"
 
     def encode_syl(s: str):
         if s.endswith("?"):
