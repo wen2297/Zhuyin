@@ -122,7 +122,7 @@ data class DictEntry(
     val syllables: List<ZhuyinSyllable>,
     val lastTone: ZhuyinTone,
     val baseFreq: Int,
-    val logBaseProb: Double = kotlin.math.ln((baseFreq.toDouble() + 1.0) / CORPUS_TOTAL_MASS)
+    val logBaseProb: Double = UnifiedLogProb.calibrate(baseFreq, word.length)
 ) {
     companion object {
         const val CORPUS_TOTAL_MASS = 50_000_000.0
@@ -236,6 +236,14 @@ interface UserFrequencyStore {
 
     fun personalTrigramScore(prev2Word: String, prevWord: String, nextWord: String): Double =
         kotlin.math.ln(1.0 + getTrigramCount(prev2Word, prevWord, nextWord))
+
+    val hasDemotions: Boolean get() = false
+    fun demotionPenalty(word: String): Double = 0.0
+    fun isWordDemoted(word: String): Boolean = demotionPenalty(word) > 0.0
+    fun demoteWord(word: String, penalty: Double = UnifiedLogProb.DEMOTION_PENALTY) {}
+    fun clearDemotion(word: String): Boolean = false
+    fun deleteUserWord(word: String): Boolean = false
+    fun hasUserWord(word: String): Boolean = false
 }
 
 /**
@@ -254,15 +262,36 @@ class InMemoryUserFrequencyStore : UserFrequencyStore {
     private val unigrams = HashMap<String, Int>()
     private val bigrams = HashMap<String, Int>()
     private val trigrams = HashMap<String, Int>()
+    private val demotedWords = HashMap<String, Double>()
 
     override val hasUnigrams: Boolean get() = unigrams.isNotEmpty()
     override val hasBigrams: Boolean get() = bigrams.isNotEmpty()
     override val hasTrigrams: Boolean get() = trigrams.isNotEmpty()
+    override val hasDemotions: Boolean get() = demotedWords.isNotEmpty()
+
+    override fun demotionPenalty(word: String): Double = demotedWords[word] ?: 0.0
+
+    override fun demoteWord(word: String, penalty: Double) {
+        if (word.isBlank()) return
+        demotedWords[word] = penalty.coerceIn(1.0, 20.0)
+        unigrams.keys.removeIf { it.startsWith("$word|") }
+    }
+
+    override fun clearDemotion(word: String): Boolean = demotedWords.remove(word) != null
+
+    override fun deleteUserWord(word: String): Boolean {
+        val removed = unigrams.keys.removeIf { it.startsWith("$word|") }
+        return removed
+    }
+
+    override fun hasUserWord(word: String): Boolean =
+        unigrams.keys.any { it.startsWith("$word|") }
 
     override fun getUnigramCount(word: String, zhuyin: String): Int =
         if (unigrams.isEmpty()) 0 else (unigrams["$word|$zhuyin"] ?: 0)
 
     override fun incrementUnigramCount(word: String, zhuyin: String): Int {
+        demotedWords.remove(word)
         val key = "$word|$zhuyin"
         val next = (unigrams[key] ?: 0) + 1
         unigrams[key] = next
@@ -378,7 +407,148 @@ class ZhuyinEngine(
         private set
 
     @Volatile
-    private var decoder: ViterbiDecoder = ViterbiDecoder(dictLookup, userFreqStore, ::buildEntryFromHit)
+    private var dagDecoder: DagGridDecoder = DagGridDecoder(dictLookup, userFreqStore, ::buildEntryFromHit)
+
+    private val overrideLock = Any()
+    private val nodeOverrides = LinkedHashMap<Int, NodeOverride>()
+
+    fun getNodeOverrides(): Map<Int, NodeOverride> = synchronized(overrideLock) {
+        if (nodeOverrides.isEmpty()) emptyMap() else LinkedHashMap(nodeOverrides)
+    }
+
+    fun clearNodeOverrides() {
+        val changed = synchronized(overrideLock) {
+            val had = nodeOverrides.isNotEmpty()
+            nodeOverrides.clear()
+            had
+        }
+        if (changed) invalidateCache()
+    }
+
+    fun trimNodeOverridesAfter(phoneticLength: Int) {
+        val changed = synchronized(overrideLock) {
+            nodeOverrides.entries.removeIf { it.value.endPos > phoneticLength }
+        }
+        if (changed) invalidateCache()
+    }
+
+    /**
+     * Locks a replacement [word] starting at syllable/character index [charIndex]
+     * spanning [spanChars] syllables in the active composing sentence. Surrounding
+     * segments automatically re-segment via DAG-DP on the next query.
+     */
+    fun overrideNode(
+        charIndex: Int,
+        spanChars: Int,
+        word: String,
+        tokens: List<InputToken>,
+        useFullKeyboard: Boolean = false,
+        activeSentence: Candidate? = null,
+        chosenEntry: DictEntry? = null
+    ): Boolean {
+        if (charIndex < 0 || spanChars <= 0 || word.isEmpty() || tokens.isEmpty()) return false
+        val sentence = activeSentence ?: query(
+            tokens = tokens,
+            useFullKeyboard = useFullKeyboard,
+            enableFuzzyCorrection = false
+        ).candidates.firstOrNull() ?: return false
+        val syls = sentence.entry.syllables
+        if (charIndex >= syls.size || charIndex + spanChars > syls.size) return false
+        var startPos = 0
+        for (k in 0 until charIndex) startPos += syls[k].phonetic.length
+        var endPos = startPos
+        for (k in charIndex until (charIndex + spanChars)) endPos += syls[k].phonetic.length
+        val zhuyin = chosenEntry?.zhuyin ?: buildString {
+            for (k in charIndex until (charIndex + spanChars)) append(syls[k].full)
+        }
+        val fallbackEntry = chosenEntry ?: buildEntryFromHit(DictHit(word, zhuyin, 50_000), currentLayout)
+        synchronized(overrideLock) {
+            nodeOverrides.entries.removeIf { it.value.startPos < endPos && it.value.endPos > startPos }
+            nodeOverrides[startPos] = NodeOverride(
+                startPos = startPos,
+                endPos = endPos,
+                word = word,
+                zhuyin = zhuyin,
+                charIndex = charIndex,
+                spanChars = spanChars,
+                entry = fallbackEntry
+            )
+        }
+        invalidateCache()
+        return true
+    }
+
+    /**
+     * Returns valid replacement candidates starting at syllable/character index [charIndex]
+     * in [activeSentence]: multi-character words covering `[charIndex, charIndex + k)` first,
+     * followed by single-character homophones at `[charIndex, charIndex + 1)`, sorted by
+     * unified log-probability + personal habit - demotion penalty.
+     */
+    fun queryCandidatesAtPosition(
+        tokens: List<InputToken>,
+        charIndex: Int,
+        activeSentence: Candidate,
+        useFullKeyboard: Boolean = false,
+        maxResults: Int = 24
+    ): List<Candidate> {
+        val syls = activeSentence.entry.syllables
+        if (charIndex !in syls.indices || tokens.isEmpty()) return emptyList()
+        val layout = currentLayout
+        val parsed = ParsedInput.parse(tokens, layout)
+        val isExactMode = useFullKeyboard ||
+            (parsed.phoneticString.length == parsed.phoneticLength && parsed.hasExactSymbolConstraint)
+
+        val sylStarts = IntArray(syls.size + 1)
+        for (k in syls.indices) sylStarts[k + 1] = sylStarts[k] + syls[k].phonetic.length
+        val startPos = sylStarts[charIndex]
+        if (startPos >= parsed.phoneticLength) return emptyList()
+
+        val maxSpanChars = minOf(4, syls.size - charIndex)
+        val spanKeys = LinkedHashMap<Int, String>(maxSpanChars)
+        for (span in maxSpanChars downTo 1) {
+            val endPos = sylStarts[charIndex + span]
+            if (endPos > parsed.phoneticLength) continue
+            val key = if (isExactMode) {
+                parsed.phoneticString.substring(startPos, endPos)
+            } else {
+                parsed.digitString.substring(startPos, endPos)
+            }
+            spanKeys[span] = key
+        }
+        if (spanKeys.isEmpty()) return emptyList()
+
+        val batch = if (isExactMode) {
+            dictLookup.queryByBaseReadings(spanKeys.values, 40)
+        } else {
+            dictLookup.queryByGridCodes(spanKeys.values, 40)
+        }
+        val hasUnigrams = userFreqStore.hasUnigrams
+        val hasDemotions = userFreqStore.hasDemotions
+        val multiOut = ArrayList<Candidate>()
+        val singleOut = ArrayList<Candidate>()
+        val seenWords = HashSet<String>()
+
+        for ((span, key) in spanKeys) {
+            val endPos = sylStarts[charIndex + span]
+            val hits = batch[key] ?: continue
+            for (hit in hits) {
+                if (hit.word.length != span) continue
+                val entry = buildEntryFromHit(hit, layout) ?: continue
+                if (!parsed.matchesEntryAt(entry, startPos, endPos)) continue
+                if (!seenWords.add(entry.word)) continue
+                val demotion = if (hasDemotions) userFreqStore.demotionPenalty(entry.word) else 0.0
+                val personal = if (demotion <= 0.0 && hasUnigrams) {
+                    (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) * 2.0).coerceAtMost(4.0)
+                } else 0.0
+                val unifiedScore = ((entry.logBaseProb + personal - demotion) * 1000.0).toLong()
+                val cand = Candidate(entry, MatchTier.EXACT, unifiedScore, span, listOf(entry))
+                if (span >= 2) multiOut.add(cand) else singleOut.add(cand)
+            }
+        }
+        multiOut.sortWith(compareByDescending<Candidate> { it.consumedTokenCount }.thenByDescending { it.score })
+        singleOut.sortByDescending { it.score }
+        return (multiOut + singleOut).take(maxResults)
+    }
 
     private val cacheLock = Any()
     private val queryCache = object : LinkedHashMap<String, QueryResult>(384, 0.75f, true) {
@@ -861,18 +1031,21 @@ class ZhuyinEngine(
         // In 41-key mode with fuzzy correction ON and at least one border soft-key,
         // run spatial soft-key Viterbi so multi-syllable sentences rescue valid-syllable
         // typos via LM + spatial penalty, while safeguarding valid single-syllable taps.
+        val activeOverrides = getNodeOverrides()
         val useSoftViterbi = isExactMode && enableFuzzyCorrection && parsed.hasSoftNeighbors
         if (parsed.phoneticLength >= 2) {
+            val sentences = dagDecoder.decodeTopK(
+                parsed = parsed,
+                previousCommittedWord = previousCommittedWord,
+                previousPreviousCommittedWord = previousPreviousCommittedWord,
+                prevContext = prevContext,
+                exactMode = isExactMode,
+                softKeyMode = useSoftViterbi,
+                overrides = activeOverrides,
+                beamSize = if (useSoftViterbi) 10 else 8,
+                shouldContinue = shouldContinue
+            )
             if (useSoftViterbi) {
-                val sentences = decoder.decodeTopKSoft(
-                    parsed = parsed,
-                    previousCommittedWord = previousCommittedWord,
-                    previousPreviousCommittedWord = previousPreviousCommittedWord,
-                    prevContext = prevContext,
-                    shouldContinue = shouldContinue
-                )
-                // Single-syllable safeguard: never let a border neighbor hijack a valid
-                // single-syllable tap; multi-syllable (2+ syllables) rescue competes freely.
                 val hasValidPrimarySingleSyl = parsed.phoneticLength <= 3 &&
                     bestByWordAndReading.isNotEmpty() &&
                     bestExactMultiFreq == 0
@@ -881,7 +1054,6 @@ class ZhuyinEngine(
                     val sylCount = decoded.combinedEntry.syllables.size
                     if (sylCount < 2) {
                         if (hasValidPrimarySingleSyl) continue
-                        // Primary single syllable was invalid; allow soft single-syllable rescue
                         if (decoded.totalSpatialPenalty < 0.0) {
                             consider(
                                 entry = decoded.combinedEntry,
@@ -894,18 +1066,15 @@ class ZhuyinEngine(
                         continue
                     }
                     hasViterbiFullSpan = true
-                    // If Stage 1 had a weaker literal multi-syllable exact match (e.g. 電氣)
-                    // and the #1 unified soft-key Viterbi winner (e.g. 天氣) genuinely beat
-                    // all literal 0.0-penalty paths, promote it so it ranks #1.
-                    val promoteOverWeakLiteralExact =
-                        topExactMultiScore != Long.MIN_VALUE &&
-                        decoded === topMultiSoft &&
-                        decoded.totalSpatialPenalty < 0.0
+                    val promoteOverExact = (activeOverrides.isNotEmpty() && decoded === topMultiSoft) ||
+                        (topExactMultiScore != Long.MIN_VALUE &&
+                            decoded === topMultiSoft &&
+                            decoded.totalSpatialPenalty < 0.0)
                     consider(
                         entry = decoded.combinedEntry,
-                        tier = if (promoteOverWeakLiteralExact) MatchTier.EXACT else MatchTier.VITERBI_SENTENCE,
-                        score = if (promoteOverWeakLiteralExact) {
-                            topExactMultiScore + 1_000L
+                        tier = if (promoteOverExact) MatchTier.EXACT else MatchTier.VITERBI_SENTENCE,
+                        score = if (promoteOverExact) {
+                            maxOf(topExactMultiScore, 100_000L) + 1_000L
                         } else {
                             (decoded.score * 1000.0).toLong()
                         },
@@ -914,21 +1083,19 @@ class ZhuyinEngine(
                     )
                 }
             } else {
-                val sentences = decoder.decodeTopK(
-                    parsed = parsed,
-                    previousCommittedWord = previousCommittedWord,
-                    previousPreviousCommittedWord = previousPreviousCommittedWord,
-                    prevContext = prevContext,
-                    exactMode = isExactMode,
-                    shouldContinue = shouldContinue
-                )
+                val topOverridden = if (activeOverrides.isNotEmpty()) sentences.firstOrNull() else null
                 for (decoded in sentences) {
-                    if (decoded.segments.size < 2) continue
+                    if (activeOverrides.isEmpty() && decoded.segments.size < 2) continue
                     hasViterbiFullSpan = true
+                    val promoteOverride = decoded === topOverridden
                     consider(
                         entry = decoded.combinedEntry,
-                        tier = MatchTier.VITERBI_SENTENCE,
-                        score = (decoded.score * 1000.0).toLong(),
+                        tier = if (promoteOverride) MatchTier.EXACT else MatchTier.VITERBI_SENTENCE,
+                        score = if (promoteOverride) {
+                            maxOf(topExactMultiScore, 100_000L) + 1_000L
+                        } else {
+                            (decoded.score * 1000.0).toLong()
+                        },
                         consumedRawCount = fullRawCount,
                         segments = decoded.segments
                     )
@@ -2288,6 +2455,13 @@ class ZhuyinEngine(
             .append('|').append(if (autoSegment) '1' else '0')
             .append('|').append(if (enableFuzzyCorrection) '1' else '0')
             .append('|').append(if (useFullKeyboard) '1' else '0')
+        val ovs = getNodeOverrides()
+        if (ovs.isNotEmpty()) {
+            sb.append('|')
+            for (ov in ovs.values) {
+                sb.append(ov.startPos).append(':').append(ov.endPos).append('=').append(ov.word).append(',')
+            }
+        }
         return sb.toString()
     }
 
@@ -2382,9 +2556,15 @@ class ZhuyinEngine(
         } else {
             0L
         }
-        val phraseBonus = if (entry.syllables.size >= 2) 5_000L else 0L
-        val base = entry.baseFreq.toLong() + unigramBoost + bigramBoost +
-            trigramBoost + corpusCtxBoost + phraseBonus
+        val demotion = if (userFreqStore.hasDemotions) userFreqStore.demotionPenalty(entry.word) else 0.0
+        val base = if (demotion > 0.0) {
+            // Strongly demoted words sink below every normal candidate
+            -1_000_000L - (demotion * 100_000.0).toLong() + entry.baseFreq.toLong()
+        } else {
+            val phraseBonus = if (entry.syllables.size >= 2) 5_000L else 0L
+            entry.baseFreq.toLong() + unigramBoost + bigramBoost +
+                trigramBoost + corpusCtxBoost + phraseBonus
+        }
         scoreCache?.unigramBase?.put(entry, base)
         return base + bonus
     }

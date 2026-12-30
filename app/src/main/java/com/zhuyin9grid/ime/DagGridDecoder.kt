@@ -1,0 +1,633 @@
+package com.zhuyin9grid.ime
+
+/**
+ * Unified, calibrated natural log-probability scale shared across all dictionary
+ * entries and DAG-DP scoring.
+ *
+ * Every entry's base score lives in `[-12.0, -0.5]`, so:
+ * - Anomalous single-char frequency spikes (e.g. `處=180k`) are capped and cannot
+ *   hijack multi-character phrases.
+ * - Multi-character everyday phrases naturally beat disconnected single characters
+ *   in DAG-DP path sum (paying 1 logProb instead of 2+ separate logProbs), without
+ *   arbitrary linear `MULTI_CHAR_BONUS` hacks.
+ * - User node overrides (`0.0`) strictly beat every unoverridden negative logProb.
+ */
+object UnifiedLogProb {
+    const val NORMALIZATION_DENOM: Double = 50_000_000.0
+    const val MIN_LOG_PROB: Double = -12.0
+    const val MAX_LOG_PROB: Double = -0.5
+    const val SINGLE_CHAR_FREQ_CAP: Int = 120_000
+    const val MULTI_CHAR_FREQ_CAP: Int = 2_000_000
+    const val OVERRIDE_SCORE: Double = 0.0
+    const val DEMOTION_PENALTY: Double = 6.5
+
+    fun calibrate(baseFreq: Int, charLength: Int): Double {
+        val cap = if (charLength <= 1) SINGLE_CHAR_FREQ_CAP else MULTI_CHAR_FREQ_CAP
+        val clamped = baseFreq.coerceIn(0, cap).toDouble()
+        val raw = kotlin.math.ln((clamped + 1.0) / NORMALIZATION_DENOM)
+        return raw.coerceIn(MIN_LOG_PROB, MAX_LOG_PROB)
+    }
+}
+
+/**
+ * User-locked DAG node override for in-place composing tap-to-edit ("組字列點字就地改").
+ * Covers phonetic span `[startPos, endPos)` (syllable/char index [charIndex] spanning [spanChars]).
+ */
+data class NodeOverride(
+    val startPos: Int,
+    val endPos: Int,
+    val word: String,
+    val zhuyin: String,
+    val charIndex: Int,
+    val spanChars: Int,
+    val entry: DictEntry? = null
+)
+
+/**
+ * McBopomofo / Gramambular2-inspired DAG-DP sentence decoder.
+ *
+ * Operates over phonetic indices `0..N` for BOTH 9-grid and 41-key modes (including
+ * 41-key spatial soft-key weighted alternatives), combining:
+ * - Calibrated unified log-probabilities ([UnifiedLogProb])
+ * - Optional per-syllable spatial penalties (`0.0` for exact taps)
+ * - In-place [NodeOverride] locking (`OVERRIDE_SCORE = 0.0`, suppressing partial overlaps)
+ * - Left-context anchors at `start == 0` ([LeftContext])
+ * - Bounded corpus bigram PMI, on-device neural score, and personal habit boosts
+ * - Local user word demotion penalty (`-6.5` log units)
+ *
+ * Returns Top-K distinct full-sentence paths while keeping all dictionary lookups
+ * batched into a single `DictLookup` call (< 3ms typical mobile latency).
+ */
+class DagGridDecoder(
+    private val lookup: DictLookup,
+    private val userFreqStore: UserFrequencyStore,
+    private val entryBuilder: (DictHit, ZhuyinLayoutPreset) -> DictEntry?
+) {
+    private class BeamState(
+        val entry: DictEntry?,
+        val parent: BeamState?,
+        val depth: Int,
+        val score: Double,
+        val spatialPenaltySum: Double = 0.0
+    ) {
+        fun segments(): List<DictEntry> {
+            val out = ArrayList<DictEntry>(depth)
+            var cur: BeamState? = this
+            while (cur != null) {
+                cur.entry?.let { out.add(it) }
+                cur = cur.parent
+            }
+            out.reverse()
+            return out
+        }
+    }
+
+    private data class WeightedReading(
+        val baseReading: String,
+        val spatialPenalty: Double
+    )
+
+    fun decodeTopK(
+        parsed: ParsedInput,
+        previousCommittedWord: String? = null,
+        previousPreviousCommittedWord: String? = null,
+        prevContext: String = "",
+        exactMode: Boolean = false,
+        softKeyMode: Boolean = false,
+        overrides: Map<Int, NodeOverride> = emptyMap(),
+        beamSize: Int = DEFAULT_BEAM_SIZE,
+        maxEdgeLen: Int = MAX_EDGE_LEN,
+        shouldContinue: () -> Boolean = { true }
+    ): List<DecodedSentence> {
+        val n = parsed.phoneticLength
+        if (n < 2 || n > MAX_DECODE_LEN) return emptyList()
+        val effectiveBeam = beamSize.coerceIn(1, MAX_BEAM_SIZE)
+
+        val activeOverrides = if (overrides.isEmpty()) {
+            emptyList()
+        } else {
+            overrides.values.filter { it.startPos >= 0 && it.endPos <= n && it.startPos < it.endPos }
+        }
+        val overrideBySpan = if (activeOverrides.isEmpty()) {
+            emptyMap()
+        } else {
+            activeOverrides.associateBy { it.startPos to it.endPos }
+        }
+
+        // 1. Build edge reading table and batch-fetch dictionary hits in ONE query.
+        val softSpanReadings: Array<HashMap<Int, List<WeightedReading>>?>?
+        val prefetched: Map<String, List<DictHit>>
+
+        if (softKeyMode && exactMode) {
+            softSpanReadings = buildSoftSpanReadings(parsed, n, maxEdgeLen, shouldContinue)
+                ?: return emptyList()
+            val allSpanCodes = LinkedHashSet<String>(n * 6)
+            for (start in 0 until n) {
+                val map = softSpanReadings[start] ?: continue
+                for ((end, readings) in map) {
+                    if (conflictsWithOverride(start, end, activeOverrides)) continue
+                    for (wr in readings) allSpanCodes.add(wr.baseReading)
+                }
+            }
+            if (allSpanCodes.isEmpty() && activeOverrides.isEmpty()) return emptyList()
+            prefetched = if (allSpanCodes.isEmpty()) {
+                emptyMap()
+            } else {
+                lookup.queryByBaseReadings(allSpanCodes, EDGE_QUERY_LIMIT)
+            }
+        } else {
+            softSpanReadings = null
+            val spanCodes = LinkedHashSet<String>(n * 4)
+            for (start in 0 until n) {
+                for (end in (start + 1)..minOf(n, start + maxEdgeLen)) {
+                    if (exactMode) {
+                        if (parsed.crossesManualBreak(start, end)) continue
+                    } else {
+                        if (parsed.crossesHardBreak(start, end)) continue
+                    }
+                    if (conflictsWithOverride(start, end, activeOverrides)) continue
+                    spanCodes.add(
+                        if (exactMode) parsed.phoneticString.substring(start, end)
+                        else parsed.digitString.substring(start, end)
+                    )
+                }
+            }
+            prefetched = if (spanCodes.isEmpty()) {
+                emptyMap()
+            } else if (exactMode) {
+                lookup.queryByBaseReadings(spanCodes, EDGE_QUERY_LIMIT)
+            } else {
+                lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
+            }
+        }
+
+        val leftAnchors = LeftContext.anchors(prevContext, previousCommittedWord)
+        val hasDemotions = userFreqStore.hasDemotions
+        val neuralScoreCache = HashMap<String, HashMap<String, Double>>()
+        val bigramScoreCache = HashMap<String, HashMap<String, Double>>()
+
+        val dp = Array<MutableList<BeamState>>(n + 1) { ArrayList(effectiveBeam) }
+        dp[0].add(BeamState(null, null, 0, 0.0, 0.0))
+
+        fun transitionScore(
+            prev: BeamState,
+            entry: DictEntry,
+            nodeScore: Double,
+            unigramBoost: Double,
+            isDemoted: Boolean
+        ): Double {
+            val prevWord = prev.entry?.word ?: previousCommittedWord
+            val prev2Word = when {
+                prev.depth >= 2 -> prev.parent?.entry?.word
+                prev.depth == 1 -> previousCommittedWord
+                else -> previousPreviousCommittedWord
+            }
+            var transitionBoost = 0.0
+            if (prev.depth == 0) {
+                if (leftAnchors.isNotEmpty()) {
+                    var personalBoost = if (isDemoted) 0.0 else unigramBoost
+                    if (!isDemoted && userFreqStore.hasBigrams) {
+                        personalBoost += leftAnchors.maxOf { anchor ->
+                            (userFreqStore.personalBigramScore(anchor, entry.word) *
+                                USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+                        }
+                    }
+                    if (!isDemoted && !previousCommittedWord.isNullOrEmpty() &&
+                        !prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams
+                    ) {
+                        personalBoost += (userFreqStore.personalTrigramScore(
+                            prev2Word, previousCommittedWord, entry.word
+                        ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+                    }
+                    transitionBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+                    val corpusNeural = leftAnchors.maxOf { anchor ->
+                        corpusNeuralScore(anchor, entry.word, bigramScoreCache, neuralScoreCache)
+                    }
+                    transitionBoost += corpusNeural
+                } else if (!isDemoted) {
+                    transitionBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+                }
+            } else if (!prevWord.isNullOrEmpty()) {
+                var personalBoost = if (isDemoted) 0.0 else unigramBoost
+                if (!isDemoted && userFreqStore.hasBigrams) {
+                    personalBoost += (userFreqStore.personalBigramScore(
+                        prevWord, entry.word
+                    ) * USER_BIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+                }
+                if (!isDemoted && !prev2Word.isNullOrEmpty() && userFreqStore.hasTrigrams) {
+                    personalBoost += (userFreqStore.personalTrigramScore(
+                        prev2Word, prevWord, entry.word
+                    ) * USER_TRIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+                }
+                transitionBoost += personalBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+                transitionBoost += corpusNeuralScore(prevWord, entry.word, bigramScoreCache, neuralScoreCache)
+            } else if (!isDemoted) {
+                transitionBoost += unigramBoost.coerceAtMost(PERSONAL_TOTAL_CAP)
+            }
+            return prev.score + nodeScore + transitionBoost
+        }
+
+        fun expandEdge(
+            end: Int,
+            entry: DictEntry,
+            spatialPenalty: Double,
+            isOverride: Boolean,
+            states: List<BeamState>
+        ) {
+            val demotion = if (!isOverride && hasDemotions) {
+                userFreqStore.demotionPenalty(entry.word)
+            } else {
+                0.0
+            }
+            val isDemoted = demotion > 0.0
+            val unigramBoost = if (!isDemoted && !isOverride && userFreqStore.hasUnigrams) {
+                (userFreqStore.personalUnigramScore(entry.word, entry.zhuyin) *
+                    USER_UNIGRAM_SCORE).coerceAtMost(PERSONAL_SCORE_CAP)
+            } else {
+                0.0
+            }
+            val nodeScore = if (isOverride) {
+                UnifiedLogProb.OVERRIDE_SCORE
+            } else {
+                entry.logBaseProb + spatialPenalty - demotion
+            }
+            val target = dp[end]
+            for (prev in states) {
+                val nextScore = transitionScore(prev, entry, nodeScore, unigramBoost, isDemoted)
+                target.add(
+                    BeamState(
+                        entry = entry,
+                        parent = prev,
+                        depth = prev.depth + 1,
+                        score = nextScore,
+                        spatialPenaltySum = prev.spatialPenaltySum + spatialPenalty
+                    )
+                )
+            }
+        }
+
+        // 2. Forward DP pass over 0..N
+        for (start in 0 until n) {
+            if (!shouldContinue()) return emptyList()
+            val states = dp[start]
+            if (states.isEmpty()) continue
+            if (states.size > effectiveBeam) {
+                states.sortByDescending { it.score }
+                while (states.size > effectiveBeam) states.removeAt(states.lastIndex)
+            }
+
+            if (softSpanReadings != null) {
+                val edgesFromStart = softSpanReadings[start]
+                if (edgesFromStart != null) {
+                    for ((end, weightedReadings) in edgesFromStart) {
+                        if (conflictsWithOverride(start, end, activeOverrides)) continue
+                        val locked = overrideBySpan[start to end]
+                        if (locked != null) {
+                            val overrideEntry = resolveOverrideEntry(locked, prefetched, weightedReadings, parsed)
+                            if (overrideEntry != null) {
+                                expandEdge(end, overrideEntry, 0.0, isOverride = true, states)
+                            }
+                            continue
+                        }
+                        for (wr in weightedReadings) {
+                            val subHits = prefetched[wr.baseReading] ?: continue
+                            var matched = 0
+                            for (hit in subHits) {
+                                val entry = entryBuilder(hit, parsed.layout) ?: continue
+                                if (!parsed.matchesToneAnchorsOnly(entry, start, end)) continue
+                                expandEdge(end, entry, wr.spatialPenalty, isOverride = false, states)
+                                matched++
+                                if (matched >= MAX_ENTRIES_PER_EDGE) break
+                            }
+                        }
+                    }
+                }
+            } else {
+                val maxEnd = minOf(n, start + maxEdgeLen)
+                for (end in (start + 1)..maxEnd) {
+                    if (exactMode) {
+                        if (parsed.crossesManualBreak(start, end)) continue
+                    } else {
+                        if (parsed.crossesHardBreak(start, end)) continue
+                    }
+                    if (conflictsWithOverride(start, end, activeOverrides)) continue
+                    val spanKey = if (exactMode) {
+                        parsed.phoneticString.substring(start, end)
+                    } else {
+                        parsed.digitString.substring(start, end)
+                    }
+                    val locked = overrideBySpan[start to end]
+                    if (locked != null) {
+                        val subHits = prefetched[spanKey].orEmpty()
+                        val matchedHit = subHits.firstOrNull { hit ->
+                            hit.word == locked.word &&
+                                (locked.zhuyin.isEmpty() || hit.reading == locked.zhuyin)
+                        } ?: subHits.firstOrNull { it.word == locked.word }
+                        val overrideEntry = matchedHit?.let { entryBuilder(it, parsed.layout) }
+                            ?: locked.entry
+                        if (overrideEntry != null) {
+                            expandEdge(end, overrideEntry, 0.0, isOverride = true, states)
+                        }
+                        continue
+                    }
+
+                    val subHits = prefetched[spanKey] ?: continue
+                    var matched = 0
+                    for (hit in subHits) {
+                        val entry = entryBuilder(hit, parsed.layout) ?: continue
+                        if (!parsed.matchesEntryAt(entry, start, end)) continue
+                        expandEdge(end, entry, 0.0, isOverride = false, states)
+                        matched++
+                        if (matched >= MAX_ENTRIES_PER_EDGE) break
+                    }
+                }
+            }
+
+            // Also guarantee any locked override starting at `start` whose span wasn't in softSpanReadings
+            for (ov in activeOverrides) {
+                if (ov.startPos != start) continue
+                val target = dp[ov.endPos]
+                val alreadyInjected = target.any { it.entry?.word == ov.word && it.parent in states }
+                if (!alreadyInjected && ov.entry != null) {
+                    expandEdge(ov.endPos, ov.entry, 0.0, isOverride = true, states)
+                }
+            }
+
+            val pruneEnd = minOf(n, start + maxEdgeLen)
+            for (pos in (start + 1)..pruneEnd) {
+                val list = dp[pos]
+                if (list.size > effectiveBeam * 4) {
+                    list.sortByDescending { it.score }
+                    while (list.size > effectiveBeam) list.removeAt(list.lastIndex)
+                }
+            }
+        }
+
+        val finals = dp[n]
+        if (finals.isEmpty()) return emptyList()
+        finals.sortByDescending { it.score }
+
+        val out = ArrayList<DecodedSentence>(minOf(finals.size, effectiveBeam))
+        val seenWords = HashSet<String>(effectiveBeam * 2)
+        for (state in finals) {
+            if (state.depth == 0) continue
+            val segs = state.segments()
+            val combinedWord = buildString { for (s in segs) append(s.word) }
+            if (!seenWords.add(combinedWord)) continue
+            val combinedZhuyin = buildString { for (s in segs) append(s.zhuyin) }
+            val combinedPhonetic = buildString { for (s in segs) append(s.phoneticOnly) }
+            val combinedT9 = buildString { for (s in segs) append(s.t9Key) }
+            val combinedInitials = buildString { for (s in segs) append(s.initialsKey) }
+            val combinedSyls = segs.flatMap { it.syllables }
+            val combined = DictEntry(
+                word = combinedWord,
+                zhuyin = combinedZhuyin,
+                phoneticOnly = combinedPhonetic,
+                t9Key = combinedT9,
+                initialsKey = combinedInitials,
+                syllables = combinedSyls,
+                lastTone = segs.last().lastTone,
+                baseFreq = segs.minOf { it.baseFreq }
+            )
+            out.add(DecodedSentence(segs, combined, state.score, state.spatialPenaltySum))
+            if (out.size >= effectiveBeam) break
+        }
+        return out
+    }
+
+    private fun resolveOverrideEntry(
+        locked: NodeOverride,
+        prefetched: Map<String, List<DictHit>>,
+        readings: List<WeightedReading>,
+        parsed: ParsedInput
+    ): DictEntry? {
+        for (wr in readings) {
+            val hits = prefetched[wr.baseReading] ?: continue
+            val hit = hits.firstOrNull {
+                it.word == locked.word && (locked.zhuyin.isEmpty() || it.reading == locked.zhuyin)
+            } ?: hits.firstOrNull { it.word == locked.word }
+            if (hit != null) {
+                entryBuilder(hit, parsed.layout)?.let { return it }
+            }
+        }
+        return locked.entry
+    }
+
+    /**
+     * Suppresses any candidate edge `[start, end)` that partially overlaps a locked
+     * override `[ov.startPos, ov.endPos)`. Exact match `(start == ov.startPos && end == ov.endPos)`
+     * is allowed so the locked node itself can be emitted.
+     */
+    private fun conflictsWithOverride(
+        start: Int,
+        end: Int,
+        overrides: List<NodeOverride>
+    ): Boolean {
+        if (overrides.isEmpty()) return false
+        for (ov in overrides) {
+            if (start == ov.startPos && end == ov.endPos) continue
+            if (start < ov.endPos && end > ov.startPos) return true
+        }
+        return false
+    }
+
+    private fun corpusNeuralScore(
+        prevWord: String,
+        word: String,
+        bigramScoreCache: HashMap<String, HashMap<String, Double>>,
+        neuralScoreCache: HashMap<String, HashMap<String, Double>>
+    ): Double = (
+        bigramScoreCache
+            .getOrPut(prevWord) { HashMap() }
+            .getOrPut(word) { lookup.bigramScore(prevWord, word) }
+            .coerceIn(0.0, CORPUS_PMI_CLAMP) * CORPUS_BIGRAM_WEIGHT +
+        neuralScoreCache
+            .getOrPut(prevWord) { HashMap() }
+            .getOrPut(word) { lookup.neuralScore(prevWord, word) }
+            .coerceIn(-NEURAL_SCORE_CLAMP, NEURAL_SCORE_CLAMP) * NEURAL_WEIGHT
+        ).coerceAtMost(CORPUS_NEURAL_TOTAL_CAP)
+
+    private fun buildSoftSpanReadings(
+        parsed: ParsedInput,
+        n: Int,
+        maxEdgeLen: Int,
+        shouldContinue: () -> Boolean
+    ): Array<HashMap<Int, List<WeightedReading>>?>? {
+        val slotSyllables = Array(n) { Array<List<WeightedReading>>(4) { emptyList() } }
+        for (start in 0 until n) {
+            val maxSylLen = minOf(3, n - start)
+            for (sylLen in 1..maxSylLen) {
+                val sylEnd = start + sylLen
+                if (parsed.crossesHardBreak(start, sylEnd)) continue
+                slotSyllables[start][sylLen] = expandSyllableSlot(parsed, start, sylLen)
+            }
+        }
+
+        val spanReadings = Array<HashMap<Int, List<WeightedReading>>?>(n) { null }
+        for (start in 0 until n) {
+            if (!shouldContinue()) return null
+            val maxSpanLen = minOf(maxEdgeLen, n - start)
+            val byOffset = Array<HashMap<String, Double>?>(maxSpanLen + 1) { null }
+            var frontier = HashMap<Int, List<WeightedReading>>()
+
+            for (sylLen in 1..minOf(3, maxSpanLen)) {
+                val syls = slotSyllables[start][sylLen]
+                if (syls.isEmpty()) continue
+                val map = HashMap<String, Double>(syls.size * 2)
+                for (w in syls) {
+                    val prev = map[w.baseReading]
+                    if (prev == null || w.spatialPenalty > prev) map[w.baseReading] = w.spatialPenalty
+                }
+                byOffset[sylLen] = map
+                frontier[sylLen] = syls
+            }
+
+            for (sylCount in 2..MAX_SOFT_WORD_SYLLABLES) {
+                if (frontier.isEmpty()) break
+                val nextFrontier = HashMap<Int, HashMap<String, Double>>()
+                for ((offset, prefixReadings) in frontier) {
+                    val pos = start + offset
+                    if (pos >= n) continue
+                    val rem = minOf(3, maxSpanLen - offset)
+                    for (sylLen in 1..rem) {
+                        val nextOffset = offset + sylLen
+                        if (parsed.crossesManualBreak(start, start + nextOffset)) continue
+                        val nextSyls = slotSyllables[pos][sylLen]
+                        if (nextSyls.isEmpty()) continue
+                        val target = nextFrontier.getOrPut(nextOffset) { HashMap() }
+                        for (pr in prefixReadings) {
+                            for (ns in nextSyls) {
+                                val combinedPen = pr.spatialPenalty + ns.spatialPenalty
+                                if (combinedPen < MAX_SPAN_SPATIAL_PENALTY) continue
+                                val combinedStr = pr.baseReading + ns.baseReading
+                                val prev = target[combinedStr]
+                                if (prev == null || combinedPen > prev) target[combinedStr] = combinedPen
+                            }
+                        }
+                    }
+                }
+                val prunedNext = HashMap<Int, List<WeightedReading>>(nextFrontier.size)
+                for ((off, map) in nextFrontier) {
+                    val top = map.entries
+                        .sortedByDescending { it.value }
+                        .take(MAX_SOFT_READINGS_PER_SPAN)
+                        .map { WeightedReading(it.key, it.value) }
+                    if (top.isEmpty()) continue
+                    prunedNext[off] = top
+                    val dest = byOffset[off] ?: HashMap<String, Double>(top.size * 2).also { byOffset[off] = it }
+                    for (w in top) {
+                        val prev = dest[w.baseReading]
+                        if (prev == null || w.spatialPenalty > prev) dest[w.baseReading] = w.spatialPenalty
+                    }
+                }
+                frontier = prunedNext
+            }
+
+            var startMap: HashMap<Int, List<WeightedReading>>? = null
+            for (off in 1..maxSpanLen) {
+                val map = byOffset[off] ?: continue
+                val top = map.entries
+                    .sortedByDescending { it.value }
+                    .take(MAX_SOFT_READINGS_PER_SPAN)
+                    .map { WeightedReading(it.key, it.value) }
+                if (top.isEmpty()) continue
+                val end = start + off
+                if (startMap == null) startMap = HashMap()
+                startMap[end] = top
+            }
+            spanReadings[start] = startMap
+        }
+        return spanReadings
+    }
+
+    private fun expandSyllableSlot(
+        parsed: ParsedInput,
+        start: Int,
+        sylLen: Int
+    ): List<WeightedReading> {
+        val alts = Array<List<WeightedSymbol>>(sylLen) { idx ->
+            val tok = parsed.phoneticTokens[start + idx]
+            if (tok is InputToken.ExactSymbol) {
+                if (tok.hasSoftNeighbor) tok.alternatives.take(2)
+                else listOf(WeightedSymbol(tok.symbol, 0.0))
+            } else {
+                emptyList()
+            }
+        }
+        if (alts.any { it.isEmpty() }) return emptyList()
+
+        val bestBySyl = HashMap<String, Double>(8)
+        when (sylLen) {
+            1 -> {
+                for (a0 in alts[0]) {
+                    val s = a0.symbol.toString()
+                    if (s in ValidSyllables.ALL) {
+                        val prev = bestBySyl[s]
+                        if (prev == null || a0.spatialPenalty > prev) bestBySyl[s] = a0.spatialPenalty
+                    }
+                }
+            }
+            2 -> {
+                val buf = CharArray(2)
+                for (a0 in alts[0]) {
+                    buf[0] = a0.symbol
+                    for (a1 in alts[1]) {
+                        buf[1] = a1.symbol
+                        val s = String(buf)
+                        if (s in ValidSyllables.ALL) {
+                            val pen = a0.spatialPenalty + a1.spatialPenalty
+                            val prev = bestBySyl[s]
+                            if (prev == null || pen > prev) bestBySyl[s] = pen
+                        }
+                    }
+                }
+            }
+            3 -> {
+                val buf = CharArray(3)
+                for (a0 in alts[0]) {
+                    buf[0] = a0.symbol
+                    for (a1 in alts[1]) {
+                        buf[1] = a1.symbol
+                        for (a2 in alts[2]) {
+                            buf[2] = a2.symbol
+                            val s = String(buf)
+                            if (s in ValidSyllables.ALL) {
+                                val pen = a0.spatialPenalty + a1.spatialPenalty + a2.spatialPenalty
+                                val prev = bestBySyl[s]
+                                if (prev == null || pen > prev) bestBySyl[s] = pen
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (bestBySyl.isEmpty()) return emptyList()
+        return bestBySyl.entries
+            .sortedByDescending { it.value }
+            .take(MAX_SYLLABLES_PER_SLOT)
+            .map { WeightedReading(it.key, it.value) }
+    }
+
+    companion object {
+        private const val DEFAULT_BEAM_SIZE = 8
+        private const val MAX_BEAM_SIZE = 12
+        private const val MAX_SYLLABLES_PER_SLOT = 4
+        private const val MAX_SOFT_READINGS_PER_SPAN = 4
+        private const val MAX_SOFT_WORD_SYLLABLES = 4
+        private const val MAX_SPAN_SPATIAL_PENALTY = -8.0
+        private const val MAX_EDGE_LEN = 12
+        private const val MAX_DECODE_LEN = 30
+        private const val EDGE_QUERY_LIMIT = 12
+        private const val MAX_ENTRIES_PER_EDGE = 6
+        private const val USER_UNIGRAM_SCORE = 2.0
+        private const val USER_BIGRAM_SCORE = 2.5
+        private const val USER_TRIGRAM_SCORE = 3.0
+        private const val CORPUS_BIGRAM_WEIGHT = 1.0
+        private const val NEURAL_WEIGHT = 0.5
+        private const val CORPUS_PMI_CLAMP = 4.0
+        private const val NEURAL_SCORE_CLAMP = 3.0
+        private const val PERSONAL_SCORE_CAP = 6.0
+        private const val PERSONAL_TOTAL_CAP = 4.0
+        private const val CORPUS_NEURAL_TOTAL_CAP = 3.0
+    }
+}

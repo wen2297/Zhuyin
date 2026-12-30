@@ -197,6 +197,17 @@ class Zhuyin9GridImeService : InputMethodService() {
     private var btnHideKeyboard: ImageView? = null
     private var btnAssocEmoji: ImageView? = null
     private var btnExpandCandidates: ImageView? = null
+    private var barCandidateAction: View? = null
+    private var tvCandActionWord: TextView? = null
+    private var btnCandDemote: TextView? = null
+    private var btnCandDeleteUser: TextView? = null
+    private var btnCandCancel: TextView? = null
+    private var pendingActionWord: String? = null
+    private var activeEditIndex: Int? = null
+    private var activeEditSentence: Candidate? = null
+    private var editPositionCandidates: List<Candidate> = emptyList()
+    private val composingCharPool = mutableListOf<TextView>()
+    private var composingCharDivider: View? = null
 
     private var barTranslate: View? = null
     private var btnTrZhEn: TextView? = null
@@ -955,6 +966,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         super.onStartInputView(info, restarting)
         resetAllKeyInteractions()
         dismissTranslatePreview()
+        dismissCandidateActionBar()
         isCandidatesExpanded = false
         clearCommittedContext()
         lastClearedTokens = emptyList()
@@ -1125,6 +1137,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         super.onFinishInputView(finishingInput)
         resetAllKeyInteractions()
         dismissTranslatePreview()
+        dismissCandidateActionBar()
         isCandidatesExpanded = false
         pendingInternalCursorEvents = 0
         lastCommitUndo = null
@@ -1174,6 +1187,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         btnHideKeyboard = view.findViewById(R.id.btn_hide_keyboard)
         btnAssocEmoji = view.findViewById(R.id.btn_assoc_emoji)
         btnExpandCandidates = view.findViewById(R.id.btn_expand_candidates)
+        barCandidateAction = view.findViewById(R.id.bar_candidate_action)
+        tvCandActionWord = view.findViewById(R.id.tv_cand_action_word)
+        btnCandDemote = view.findViewById(R.id.btn_cand_demote)
+        btnCandDeleteUser = view.findViewById(R.id.btn_cand_delete_user)
+        btnCandCancel = view.findViewById(R.id.btn_cand_cancel)
 
         barTranslate = view.findViewById(R.id.bar_translate)
         btnTrZhEn = view.findViewById(R.id.btn_tr_zh_en)
@@ -1305,13 +1323,26 @@ class Zhuyin9GridImeService : InputMethodService() {
                 visibility = View.GONE
                 attachCrispDownHaptic(this)
                 setOnClickListener {
-                    if (inputTokens.isNotEmpty()) {
+                    dismissCandidateActionBar()
+                    if (activeEditIndex != null) {
+                        applyInPlaceNodeOverride(i)
+                    } else if (inputTokens.isNotEmpty()) {
                         val candidate = lastQueryResult.candidates.getOrNull(i) ?: return@setOnClickListener
                         commitCandidate(candidate)
                     } else {
                         val assoc = nextWordAssociations.getOrNull(i) ?: return@setOnClickListener
                         commitAssociationWord(assoc)
                     }
+                }
+                setOnLongClickListener {
+                    val word = when {
+                        activeEditIndex != null -> editPositionCandidates.getOrNull(i)?.entry?.word
+                        inputTokens.isNotEmpty() -> lastQueryResult.candidates.getOrNull(i)?.entry?.word
+                        else -> nextWordAssociations.getOrNull(i)
+                    } ?: return@setOnLongClickListener false
+                    performKeyTapHaptic(this)
+                    showCandidateActionBar(word)
+                    true
                 }
             }
             candidateTextPool.add(tv)
@@ -1320,6 +1351,8 @@ class Zhuyin9GridImeService : InputMethodService() {
 
         val readingsBox = containerComposingReadings ?: return
         readingsBox.removeAllViews()
+        composingCharPool.clear()
+        composingCharDivider = null
         readingChipPool.clear()
         lastReadingTexts.clear()
         lastReadingStates.clear()
@@ -1422,6 +1455,21 @@ class Zhuyin9GridImeService : InputMethodService() {
             imageTintList = ColorStateList.valueOf(
                 if (isCandidatesExpanded) palette.toolbarActiveTint else palette.toolbarIconTint
             )
+        }
+        barCandidateAction?.setBackgroundColor(palette.keyboardBg)
+        tvCandActionWord?.setTextColor(palette.keyPrimaryText)
+        val actionCorner = dpFloat(10)
+        btnCandDemote?.apply {
+            background = palette.buildChipDrawable(true, actionCorner)
+            setTextColor(palette.keyAccentText)
+        }
+        btnCandDeleteUser?.apply {
+            background = palette.buildChipDrawable(false, actionCorner)
+            setTextColor(palette.keySelectedText)
+        }
+        btnCandCancel?.apply {
+            background = palette.buildToolbarButtonDrawable(false, actionCorner)
+            setTextColor(palette.keyPrimarySubText)
         }
 
         // Pooled candidate & reading views styling
@@ -1684,6 +1732,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         btnExpandCandidates?.let { btn ->
             attachCrispDownHaptic(btn)
             btn.setOnClickListener {
+                dismissCandidateActionBar()
                 if (inputTokens.isEmpty()) return@setOnClickListener
                 isCandidatesExpanded = !isCandidatesExpanded
                 if (isCandidatesExpanded) {
@@ -1692,6 +1741,61 @@ class Zhuyin9GridImeService : InputMethodService() {
                     renderTopBarsAndCandidates()
                 }
             }
+        }
+
+        btnCandDemote?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener {
+                val word = pendingActionWord ?: return@setOnClickListener
+                dismissCandidateActionBar()
+                serviceScope.launch(learningDispatcher) {
+                    userDictStore.demoteWord(word)
+                    engine.invalidateCache()
+                    withContext(Dispatchers.Main) {
+                        if (inputTokens.isNotEmpty()) {
+                            if (activeEditIndex != null) {
+                                val idx = activeEditIndex!!
+                                activeEditSentence?.let { selectEditPosition(idx, it) }
+                            } else {
+                                scheduleCandidatesRefresh(forceFullQuery = true)
+                            }
+                        } else {
+                            nextWordAssociations = nextWordAssociations.filterNot { it == word }
+                            renderTopBarsAndCandidates()
+                        }
+                    }
+                }
+            }
+        }
+
+        btnCandDeleteUser?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener {
+                val word = pendingActionWord ?: return@setOnClickListener
+                dismissCandidateActionBar()
+                serviceScope.launch(learningDispatcher) {
+                    userDictStore.deleteUserWord(word)
+                    engine.invalidateCache()
+                    withContext(Dispatchers.Main) {
+                        if (inputTokens.isNotEmpty()) {
+                            if (activeEditIndex != null) {
+                                val idx = activeEditIndex!!
+                                activeEditSentence?.let { selectEditPosition(idx, it) }
+                            } else {
+                                scheduleCandidatesRefresh(forceFullQuery = true)
+                            }
+                        } else {
+                            nextWordAssociations = nextWordAssociations.filterNot { it == word }
+                            renderTopBarsAndCandidates()
+                        }
+                    }
+                }
+            }
+        }
+
+        btnCandCancel?.let { btn ->
+            attachCrispDownHaptic(btn)
+            btn.setOnClickListener { dismissCandidateActionBar() }
         }
     }
 
@@ -3467,6 +3571,9 @@ class Zhuyin9GridImeService : InputMethodService() {
         val startedNs = System.nanoTime()
         currentMode = mode
         isCandidatesExpanded = false
+        activeEditIndex = null
+        editPositionCandidates = emptyList()
+        dismissCandidateActionBar()
         resetAllKeyInteractions()
         ensureVisiblePanelBuilt()
         applyFiveToneBarVisibility()
@@ -3500,6 +3607,9 @@ class Zhuyin9GridImeService : InputMethodService() {
 
     private fun onKeyCodeTapped(keyCode: Char) {
         voiceController?.cancel()
+        dismissCandidateActionBar()
+        activeEditIndex = null
+        editPositionCandidates = emptyList()
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
         lastCommitUndo = null
         lastClearedTokens = emptyList()
@@ -3510,6 +3620,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun onExactSymbolChosen(symbol: Char) {
+        dismissCandidateActionBar()
+        activeEditIndex = null
+        editPositionCandidates = emptyList()
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
         lastCommitUndo = null
         lastClearedTokens = emptyList()
@@ -3520,6 +3633,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun onExactSymbolChosen(soft: SoftKeystroke) {
+        dismissCandidateActionBar()
+        activeEditIndex = null
+        editPositionCandidates = emptyList()
         if (inputTokens.size >= MAX_COMPOSING_TOKENS) return
         lastCommitUndo = null
         lastClearedTokens = emptyList()
@@ -3535,6 +3651,9 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun onToneKeyTapped(tone: ZhuyinTone) {
+        dismissCandidateActionBar()
+        activeEditIndex = null
+        editPositionCandidates = emptyList()
         if (inputTokens.isEmpty()) {
             if (tone == ZhuyinTone.FIRST) {
                 commitPlainText(" ")
@@ -3715,6 +3834,13 @@ class Zhuyin9GridImeService : InputMethodService() {
     }
 
     private fun handleBackspaceStep() {
+        dismissCandidateActionBar()
+        if (activeEditIndex != null) {
+            activeEditIndex = null
+            editPositionCandidates = emptyList()
+            renderTopBarsAndCandidates()
+            return
+        }
         if (inputTokens.isNotEmpty()) {
             lastClearedTokens = emptyList()
             inputTokens.removeAt(inputTokens.lastIndex)
@@ -3723,6 +3849,8 @@ class Zhuyin9GridImeService : InputMethodService() {
                 isCandidatesExpanded = false
                 clearComposingState(updateConnection = true)
             } else {
+                val newPhoneticLen = ParsedInput.parse(inputTokens, effectiveDecoderLayout()).phoneticLength
+                engine.trimNodeOverridesAfter(newPhoneticLen)
                 scheduleCandidatesRefresh()
             }
             return
@@ -4563,6 +4691,11 @@ class Zhuyin9GridImeService : InputMethodService() {
         inputTokens.clear()
         lockedReading = null
         isCandidatesExpanded = false
+        activeEditIndex = null
+        activeEditSentence = null
+        editPositionCandidates = emptyList()
+        dismissCandidateActionBar()
+        if (::engine.isInitialized) engine.clearNodeOverrides()
         lastQueryResult = QueryResult(emptyList(), emptyList(), false)
         pendingPartialSegments.clear()
         predictedNextKeyIds.clear()
@@ -4646,12 +4779,16 @@ class Zhuyin9GridImeService : InputMethodService() {
             return
         }
 
-        val candidates = lastQueryResult.candidates
+        val candidates = if (activeEditIndex != null && editPositionCandidates.isNotEmpty()) {
+            editPositionCandidates
+        } else {
+            lastQueryResult.candidates
+        }
         setVisibilityIfChanged(
             emptyCandidateHintView,
             if (candidates.isEmpty()) View.VISIBLE else View.GONE
         )
-        renderCandidatePoolFromCandidates(candidates, boldFirst = true)
+        renderCandidatePoolFromCandidates(candidates, boldFirst = activeEditIndex == null)
 
         if (isCandidatesExpanded) {
             renderExpandedCandidateGrid(ctx, palette)
@@ -4755,6 +4892,78 @@ class Zhuyin9GridImeService : InputMethodService() {
     ) {
         val hasFilter = lockedReading != null || trailingToneAnchor() != ZhuyinTone.ANY
         setVisibilityIfChanged(resetFilterChipView, if (hasFilter) View.VISIBLE else View.GONE)
+
+        // In-place composing tap-to-edit ("組字列點字就地改"): render interactive
+        // per-character chips when a multi-char composing sentence is active.
+        val readingsBoxForChars = containerComposingReadings
+        val topSentence = lastQueryResult.candidates.firstOrNull()?.takeIf {
+            it.entry.word.length >= 2 &&
+                it.entry.syllables.size == it.entry.word.length &&
+                it.consumedTokenCount >= inputTokens.size
+        }
+        val charWord = topSentence?.entry?.word.orEmpty()
+        if (readingsBoxForChars != null && charWord.isNotEmpty()) {
+            val insertBase = if (resetFilterChipView != null) 1 else 0
+            while (composingCharPool.size < charWord.length) {
+                val idx = composingCharPool.size
+                val charTv = TextView(ctx).apply {
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    includeFontPadding = false
+                    maxLines = 1
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        dp(28)
+                    ).apply { marginEnd = dp(2) }
+                    attachCrispDownHaptic(this)
+                    setOnClickListener {
+                        val sent = activeEditSentence ?: lastQueryResult.candidates.firstOrNull()
+                            ?: return@setOnClickListener
+                        if (activeEditIndex == idx) {
+                            activeEditIndex = null
+                            editPositionCandidates = emptyList()
+                            renderTopBarsAndCandidates()
+                        } else {
+                            selectEditPosition(idx, sent)
+                        }
+                    }
+                }
+                composingCharPool.add(charTv)
+                readingsBoxForChars.addView(charTv, insertBase + idx)
+            }
+            if (composingCharDivider == null) {
+                val div = View(ctx).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(16)).apply {
+                        marginStart = dp(4)
+                        marginEnd = dp(6)
+                    }
+                }
+                composingCharDivider = div
+                readingsBoxForChars.addView(div, insertBase + composingCharPool.size)
+            }
+            composingCharDivider?.setBackgroundColor(palette.dividerColor)
+            setVisibilityIfChanged(composingCharDivider, View.VISIBLE)
+            for (ci in 0 until composingCharPool.size) {
+                val tv = composingCharPool[ci]
+                if (ci < charWord.length) {
+                    val chStr = charWord[ci].toString()
+                    val isEditing = activeEditIndex == ci
+                    if (tv.text != chStr) tv.text = chStr
+                    tv.setTypeface(null, if (isEditing) Typeface.BOLD else Typeface.NORMAL)
+                    tv.setTextColor(if (isEditing) palette.keyAccentText else palette.keyPrimaryText)
+                    tv.background = if (isEditing) cachedLockedChipDrawable(palette) else null
+                    setVisibilityIfChanged(tv, View.VISIBLE)
+                } else {
+                    setVisibilityIfChanged(tv, View.GONE)
+                }
+            }
+        } else {
+            for (tv in composingCharPool) setVisibilityIfChanged(tv, View.GONE)
+            setVisibilityIfChanged(composingCharDivider, View.GONE)
+        }
 
         val readings = overrideReadings
             ?: lastQueryResult.readings.ifEmpty { listOf(buildRawTokenDisplay()) }
@@ -4895,7 +5104,15 @@ class Zhuyin9GridImeService : InputMethodService() {
                             if (c < cols - 1) marginEnd = dp(5)
                         }
                         attachCrispDownHaptic(this)
-                        setOnClickListener { commitCandidate(cand) }
+                        setOnClickListener {
+                            dismissCandidateActionBar()
+                            commitCandidate(cand)
+                        }
+                        setOnLongClickListener {
+                            performKeyTapHaptic(this)
+                            showCandidateActionBar(cand.entry.word)
+                            true
+                        }
                     }
                     row.addView(cell)
                 } else {
@@ -4922,6 +5139,65 @@ class Zhuyin9GridImeService : InputMethodService() {
      * Crisp hardware linear-motor tap feedback aligned with Xiaomi / Gboard stock feel.
      * Never uses Vibrator.vibrate(createOneShot) which causes mushy buzz on X-axis motors.
      */
+    private fun showCandidateActionBar(word: String) {
+        if (word.isBlank()) return
+        pendingActionWord = word
+        tvCandActionWord?.text = getString(R.string.cand_action_word_format, word)
+        val isUserWord = ::userDictStore.isInitialized && userDictStore.hasUserWord(word)
+        setVisibilityIfChanged(btnCandDeleteUser, if (isUserWord) View.VISIBLE else View.GONE)
+        setVisibilityIfChanged(barCandidateAction, View.VISIBLE)
+    }
+
+    private fun dismissCandidateActionBar() {
+        pendingActionWord = null
+        setVisibilityIfChanged(barCandidateAction, View.GONE)
+    }
+
+    private fun selectEditPosition(charIndex: Int, sentence: Candidate) {
+        dismissCandidateActionBar()
+        activeEditIndex = charIndex
+        activeEditSentence = sentence
+        val snapshotTokens = inputTokens.toList()
+        val useFull = prefs.useFullKeyboard
+        serviceScope.launch {
+            val options = withContext(queryDispatcher) {
+                engine.queryCandidatesAtPosition(
+                    tokens = snapshotTokens,
+                    charIndex = charIndex,
+                    activeSentence = sentence,
+                    useFullKeyboard = useFull,
+                    maxResults = CANDIDATE_POOL_SIZE
+                )
+            }
+            if (activeEditIndex == charIndex && inputTokens == snapshotTokens) {
+                editPositionCandidates = options
+                renderTopBarsAndCandidates()
+            }
+        }
+    }
+
+    private fun applyInPlaceNodeOverride(optionIndex: Int) {
+        val editIdx = activeEditIndex ?: return
+        val chosen = editPositionCandidates.getOrNull(optionIndex) ?: return
+        val sentence = activeEditSentence ?: lastQueryResult.candidates.firstOrNull() ?: return
+        val applied = engine.overrideNode(
+            charIndex = editIdx,
+            spanChars = chosen.entry.syllables.size.coerceAtLeast(1),
+            word = chosen.entry.word,
+            tokens = inputTokens.toList(),
+            useFullKeyboard = prefs.useFullKeyboard,
+            activeSentence = sentence,
+            chosenEntry = chosen.entry
+        )
+        activeEditIndex = null
+        editPositionCandidates = emptyList()
+        if (applied) {
+            scheduleCandidatesRefresh(forceFullQuery = true)
+        } else {
+            renderTopBarsAndCandidates()
+        }
+    }
+
     private fun performKeyTapHaptic(view: View?) {
         if (!prefs.hapticEnabled) return
         view?.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)

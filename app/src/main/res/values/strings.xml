@@ -148,4 +148,8 @@
     <string name="btn_clear_latency">清除延遲紀錄</string>
     <string name="latency_copied">延遲報告已複製</string>
     <string name="latency_cleared">延遲紀錄已清除</string>
+    <string name="cand_action_word_format">「%1$s」</string>
+    <string name="cand_action_demote">降頻隱藏</string>
+    <string name="cand_action_delete_user">刪除自訂詞</string>
+    <string name="cand_action_cancel">取消</string>
 </resources>

@@ -70,6 +70,7 @@ class UserDictionaryStore(
     private val bigrams = LinkedHashMap<String, BigramRecord>()
     private val trigrams = LinkedHashMap<String, TrigramRecord>()
     private val customPhrases = LinkedHashMap<String, CustomPhraseItem>()
+    private val demotedWords = LinkedHashMap<String, Double>()
 
     // prev -> bigram keys, so getBigramsAfter (called on every commit) is
     // O(matches) instead of scanning + sorting every personal bigram on the
@@ -137,6 +138,67 @@ class UserDictionaryStore(
     override val hasTrigrams: Boolean
         get() = synchronized(lock) { trigrams.isNotEmpty() }
 
+    override val hasDemotions: Boolean
+        get() = synchronized(lock) { demotedWords.isNotEmpty() }
+
+    override fun demotionPenalty(word: String): Double = synchronized(lock) {
+        demotedWords[word] ?: 0.0
+    }
+
+    override fun demoteWord(word: String, penalty: Double) {
+        val clean = word.trim()
+        if (clean.isEmpty()) return
+        val clamped = penalty.coerceIn(1.0, 20.0)
+        synchronized(lock) {
+            demotedWords[clean] = clamped
+            // Remove positive personal boosts so the demoted word drops immediately
+            unigrams.entries.removeIf { it.value.word == clean }
+            bigrams.entries.removeIf { it.value.next == clean }
+            trigrams.entries.removeIf { it.value.next == clean }
+            rebuildNgramIndexesLocked()
+            saveLocked()
+        }
+        onExternalMutation?.invoke()
+    }
+
+    override fun clearDemotion(word: String): Boolean {
+        val removed = synchronized(lock) {
+            val r = demotedWords.remove(word) != null
+            if (r) saveLocked()
+            r
+        }
+        if (removed) onExternalMutation?.invoke()
+        return removed
+    }
+
+    override fun deleteUserWord(word: String): Boolean {
+        val clean = word.trim()
+        if (clean.isEmpty()) return false
+        val removed = synchronized(lock) {
+            val uRemoved = unigrams.entries.removeIf { it.value.word == clean }
+            val cRemoved = customPhrases.entries.removeIf { it.value.phrase == clean }
+            val bRemoved = bigrams.entries.removeIf { it.value.prev == clean || it.value.next == clean }
+            val tRemoved = trigrams.entries.removeIf { it.value.prev2 == clean || it.value.prev == clean || it.value.next == clean }
+            val any = uRemoved || cRemoved || bRemoved || tRemoved
+            if (any) {
+                encodedCustomCodeCache.clear()
+                rebuildNgramIndexesLocked()
+                saveLocked()
+            }
+            any
+        }
+        if (removed) onExternalMutation?.invoke()
+        return removed
+    }
+
+    override fun hasUserWord(word: String): Boolean = synchronized(lock) {
+        unigrams.values.any { it.word == word } || customPhrases.values.any { it.phrase == word }
+    }
+
+    fun getDemotedWords(): Map<String, Double> = synchronized(lock) {
+        LinkedHashMap(demotedWords)
+    }
+
     override fun getUnigramCount(word: String, zhuyin: String): Int = synchronized(lock) {
         val item = unigrams[unigramKey(word, zhuyin)] ?: return@synchronized 0
         effectiveCount(item.count, item.lastUsedMs)
@@ -153,6 +215,7 @@ class UserDictionaryStore(
             val updated = (if (existing != null) {
                 effectiveCount(existing.count, existing.lastUsedMs)
             } else 0) + w
+            demotedWords.remove(word)
             unigrams[k] = LearnedWordItem(word, zhuyin, updated, System.currentTimeMillis())
             saveLocked()
             updated
@@ -577,6 +640,7 @@ class UserDictionaryStore(
             bigrams.clear()
             trigrams.clear()
             customPhrases.clear()
+            demotedWords.clear()
             encodedCustomCodeCache.clear()
             rebuildNgramIndexesLocked()
             saveLocked()
@@ -795,6 +859,15 @@ class UserDictionaryStore(
             if (i < customList.lastIndex) sb.append(',')
             sb.append('\n')
         }
+        sb.append("  ],\n")
+        sb.append("  \"demotedWords\": [\n")
+        val demotedList = demotedWords.entries.toList()
+        demotedList.forEachIndexed { i, (word, pen) ->
+            sb.append("    {\"word\": \"").append(escapeJson(word))
+                .append("\", \"penalty\": ").append(pen).append("}")
+            if (i < demotedList.lastIndex) sb.append(',')
+            sb.append('\n')
+        }
         sb.append("  ]\n")
         sb.append("}\n")
         return sb.toString()
@@ -883,6 +956,19 @@ class UserDictionaryStore(
                 if (!customPhrases.containsKey(k)) {
                     customPhrases[k] = CustomPhraseItem(code, phrase)
                     customAdded++
+                }
+            }
+        }
+
+        val demotedArray = root["demotedWords"] as? List<Any?>
+        if (demotedArray != null) {
+            for (elem in demotedArray) {
+                val obj = elem as? Map<String, Any?> ?: continue
+                val word = (obj["word"] as? String)?.trim().orEmpty()
+                val pen = (obj["penalty"] as? Number)?.toDouble() ?: UnifiedLogProb.DEMOTION_PENALTY
+                if (word.isEmpty()) continue
+                if (!merge || !demotedWords.containsKey(word)) {
+                    demotedWords[word] = pen.coerceIn(1.0, 20.0)
                 }
             }
         }
