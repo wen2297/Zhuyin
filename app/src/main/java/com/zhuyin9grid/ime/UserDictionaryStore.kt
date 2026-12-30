@@ -42,10 +42,15 @@ data class LexiconImportSummary(
 /**
  * Structured persistence store for learned Unigrams, Bigrams, and user-defined custom phrases.
  *
- * Stored in `filesDir/user_lexicon.json`, on this device only: backup rules
- * (`data_extraction_rules.xml` & `backup_rules.xml`) explicitly exclude it
- * from cloud backup and device transfer. The only way it leaves the phone is
- * the user explicitly exporting JSON via Storage Access Framework.
+ * Stored in `filesDir/user_lexicon.json`. Personal learning IS included in
+ * Android Auto Backup: the backup rules (`data_extraction_rules.xml` &
+ * `backup_rules.xml`) include this file and the IME shared preferences
+ * (except the per-device touch-offset calibration) for cloud backup to the
+ * user's signed-in Google Account and for device-to-device transfer, subject
+ * to the system's backup settings. The IME itself has no INTERNET
+ * permission; backup is performed by Android / Google Play Services, not by
+ * an app server. The user can also explicitly export JSON via Storage
+ * Access Framework.
  */
 class UserDictionaryStore(
     private val storageFile: File,

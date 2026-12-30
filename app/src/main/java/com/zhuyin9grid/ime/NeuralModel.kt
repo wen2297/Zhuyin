@@ -18,8 +18,10 @@ import java.util.concurrent.Executors
  * available here, and per-keystroke latency must stay under ~10 ms. The
  * embedding model adds context sensitivity the PMI bigram table cannot
  * express (similar contexts share strength) at microsecond cost per
- * candidate: one 48-dim dot product, no network, no cloud, personal data
- * never leaves the phone.
+ * candidate: one 48-dim dot product, no network and no cloud inference;
+ * this model itself does not send personal data off the phone. (Personal
+ * learning backup is a separate Android Auto Backup feature; see
+ * UserDictionaryStore.)
  *
  * Eval (scripts/eval_decoder.py, neural weight 0.2): held-out
  * eval/sentences_v2.txt (3,000 Tatoeba sentences excluded from training)

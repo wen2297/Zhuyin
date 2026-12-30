@@ -69,15 +69,17 @@ int8 量化約 1.5 MB），由 `scripts/train_neural_model.py` 離線訓練，
   署名同上節。
 
 模型權重為上述資料的衍生統計，散布時保留本署名。個人學習資料
-不參與模型訓練、不離開裝置。
+不參與模型訓練。
 
 ### 個人學習資料
 
-使用者習慣詞、個人雙詞搭配與自訂短語只儲存在裝置本機
-（`user_lexicon.json`），備份規則明確排除雲端備份與裝置轉移；
-密碼欄位與要求無痕學習（IME_FLAG_NO_PERSONALIZED_LEARNING）的
-編輯器不記錄。INTERNET 權限僅供 ML Kit 翻譯模型下載，打字內容
-不傳送至伺服器。
+使用者習慣詞、個人雙詞搭配與自訂短語儲存在裝置本機
+（`user_lexicon.json`），並納入 Android Auto Backup：備份規則包含
+該檔案與輸入法偏好設定（每台裝置專屬的拇指落點校正除外），會依
+系統備份設定，經 Google Play 服務備份至使用者登入的 Google 帳號
+雲端，也會在裝置轉移時一併移轉。輸入法本身不具 INTERNET 權限，
+備份由 Android 系統執行，不經本專案伺服器；密碼欄位與要求無痕
+學習（IME_FLAG_NO_PERSONALIZED_LEARNING）的編輯器不記錄。
 
 ### 本專案自加資料
 
@@ -88,7 +90,7 @@ int8 量化約 1.5 MB），由 `scripts/train_neural_model.py` 離線訓練，
 
 - AndroidX、Material Components、Kotlin Coroutines：Apache License 2.0
 - Google ML Kit Translate：Google ML Kit 服務條款
-  （<https://developers.google.com/ml-kit/terms>）；輸入法本身不具 `INTERNET` 權限，打字內容不傳送至伺服器。
+  （<https://developers.google.com/ml-kit/terms>）；輸入法本身不具 `INTERNET` 權限，不將打字內容傳送至伺服器（個人學習資料的 Android Auto Backup 見上節）。
 
 ## 簽章說明
 
