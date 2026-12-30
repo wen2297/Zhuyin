@@ -467,6 +467,7 @@ class Zhuyin9GridImeService : InputMethodService() {
                 }
 
                 ImePreferences.KEY_ENABLE_41KEY_ABBREVIATION -> {
+                    engine.invalidateCache()
                     mainHandler.post {
                         if (inputTokens.isNotEmpty()) {
                             scheduleCandidatesRefresh(forceFullQuery = true)
@@ -519,6 +520,14 @@ class Zhuyin9GridImeService : InputMethodService() {
         userDictStore = ZhuyinEngineHolder.getUserStore(this)
         touchOffsetCalibrator = ZhuyinEngineHolder.getTouchOffsetCalibrator(this)
         engine = ZhuyinEngineHolder.getEngine(this)
+        dictStore.onIndexReady = {
+            engine.invalidateCache()
+            mainHandler.post {
+                if (inputTokens.isNotEmpty()) {
+                    scheduleCandidatesRefresh(forceFullQuery = true)
+                }
+            }
+        }
         lastNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         // One-time silent cleanup of legacy ONNX reranker files (~86 MB) on existing devices
         serviceScope.launch(Dispatchers.IO) {
@@ -1185,6 +1194,9 @@ class Zhuyin9GridImeService : InputMethodService() {
                 lexiconDirtyForBackup = false
                 prefs.requestGoogleCloudBackup()
             }
+        }
+        if (::dictStore.isInitialized) {
+            dictStore.onIndexReady = null
         }
         prefs.unregisterOnPreferenceChangeListener(preferenceChangeListener)
         resetAllKeyInteractions()

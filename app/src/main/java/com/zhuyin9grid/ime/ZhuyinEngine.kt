@@ -1049,7 +1049,8 @@ class ZhuyinEngine(
                 val exactScore = computeUnigramScore(
                     entry, previousCommittedWord, bonus = 10_000L,
                     previousPreviousCommittedWord, ctxBigram,
-                    hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors
+                    hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
+                    prevContext = prevContext
                 )
                 if (entry.syllables.size >= 2) {
                     if (entry.baseFreq > bestExactMultiFreq) bestExactMultiFreq = entry.baseFreq
@@ -1077,7 +1078,8 @@ class ZhuyinEngine(
                     val exactScore = computeUnigramScore(
                         entry, previousCommittedWord, bonus = 9_500L,
                         previousPreviousCommittedWord, ctxBigram,
-                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
+                        prevContext = prevContext
                     )
                     consider(
                         entry = entry,
@@ -1235,7 +1237,8 @@ class ZhuyinEngine(
                         score = computeUnigramScore(
                             entry, previousCommittedWord, bonus = 0L,
                             previousPreviousCommittedWord, ctxBigram,
-                            hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors
+                            hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
+                            prevContext = prevContext
                         ),
                         consumedRawCount = consumedRaw
                     )
@@ -1403,7 +1406,8 @@ class ZhuyinEngine(
                     score = computeUnigramScore(
                         entry, previousCommittedWord, bonus = 0L,
                         previousPreviousCommittedWord, ctxBigram,
-                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
+                        prevContext = prevContext
                     ),
                     consumedRawCount = fullRawCount
                 )
@@ -1528,7 +1532,10 @@ class ZhuyinEngine(
         }
 
         markStage("fuzzy")
-        if (!lightweightExactViterbiOnly) synchronized(cacheLock) {
+        // Never cache empty results: cold-start or background index build
+        // (e.g. initials_reading warming up) must not permanently poison
+        // queryCache with 「無符合候選」.
+        if (!lightweightExactViterbiOnly && result.candidates.isNotEmpty()) synchronized(cacheLock) {
             queryCache[cacheKey] = result
         }
         return result
@@ -2603,7 +2610,8 @@ class ZhuyinEngine(
         hasBigrams: Boolean = true,
         hasTrigrams: Boolean = true,
         scoreCache: QueryScoreCache? = null,
-        contextAnchors: List<String> = emptyList()
+        contextAnchors: List<String> = emptyList(),
+        prevContext: String = ""
     ): Long {
         scoreCache?.unigramBase?.get(entry)?.let { return it + bonus }
         // Log-scaled: one selection boosts ~55k (visible but not dominating
@@ -2646,19 +2654,33 @@ class ZhuyinEngine(
         }
         // Corpus context: a homophone that actually follows the previous
         // committed word in real text outranks a merely frequent one.
-        // Bigram PMI is capped at 4.0, so this boost tops out near the
-        // personal-bigram scale without swamping raw frequency.
-        val corpusCtxBoost = if (anchors.isNotEmpty()) {
-            val neural = anchors.maxOf { anchor ->
-                dictLookup.neuralScore(anchor, entry.word)
+        // Aligns 41-key Step 1 exact matches with DagGridDecoder by also
+        // consulting CorpusTrigramIndex and TaiwanContextScorer under the
+        // same bounded cap so common exact words are never washed out.
+        val twPrev = anchors.firstOrNull() ?: previousCommittedWord
+        val taiwanBonus = TaiwanContextScorer.transitionBonus(twPrev, entry.word)
+        val corpusCtxBoost = if (anchors.isNotEmpty() || prevContext.isNotEmpty() || taiwanBonus > 0.0) {
+            val neural = if (anchors.isNotEmpty()) {
+                anchors.maxOf { anchor -> dictLookup.neuralScore(anchor, entry.word) }
+            } else {
+                0.0
             }
+            val corpusTrigram = maxOf(
+                CorpusTrigramIndex.score(
+                    previousPreviousCommittedWord, previousCommittedWord, entry.word
+                ),
+                CorpusTrigramIndex.scoreFromLeftContext(prevContext, entry.word)
+            )
             // Only apply POSITIVE neural boost here: rare OOV junk words (e.g.
             // 先宰/先載) return 0.0, so negative neural scores on in-vocab words
             // (e.g. 先在 = -4.05 -> -18,000!) would bury real words under junk.
             // Also bound the linear boost relative to baseFreq so a freq=1 word
             // cannot jump to 25,001 over common homophones.
-            val ctx = (ctxBigram[entry.word] ?: 0.0).coerceIn(0.0, CORPUS_PMI_CLAMP) +
-                NEURAL_ASSOC_WEIGHT * neural.coerceIn(0.0, NEURAL_SCORE_CLAMP)
+            val ctx = maxOf(
+                (ctxBigram[entry.word] ?: 0.0).coerceIn(0.0, CORPUS_PMI_CLAMP),
+                corpusTrigram
+            ) + NEURAL_ASSOC_WEIGHT * neural.coerceIn(0.0, NEURAL_SCORE_CLAMP) +
+                taiwanBonus
             val freqScaledCap = minOf(
                 CORPUS_CTX_BOOST_CAP,
                 maxOf(CORPUS_CTX_MIN_CAP, entry.baseFreq.toLong() * 3L)

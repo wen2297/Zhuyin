@@ -131,6 +131,58 @@ def encode_htc11(base_reading: str) -> str:
     return "".join(HTC_11_CHAR_TO_KEY.get(ch, "") for ch in base_reading)
 
 
+INITIALS_SET = set("ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙ")
+MEDIALS_SET = set("ㄧㄨㄩ")
+FINALS_SET = set("ㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ")
+
+
+def _symbol_class_rank(ch: str) -> int:
+    if ch in INITIALS_SET:
+        return 0
+    if ch in MEDIALS_SET:
+        return 1
+    if ch in FINALS_SET:
+        return 2
+    return -1
+
+
+def compute_initials_reading(word: str, reading: str) -> str:
+    """Matches ZhuyinEngine.splitSyllables + SqliteDictStore.initialsOf."""
+    expected = len(word)
+    n = len(reading)
+    if expected <= 0 or n == 0:
+        return ""
+    initials: list[str] = []
+
+    def backtrack(pos: int, remaining: int) -> bool:
+        if remaining == 0:
+            return pos == n
+        if pos >= n:
+            return False
+        max_end = pos
+        last_rank = -1
+        while max_end < n and max_end - pos < 3:
+            rank = _symbol_class_rank(reading[max_end])
+            if rank <= last_rank:
+                break
+            last_rank = rank
+            max_end += 1
+        if max_end == pos:
+            return False
+        for end in range(max_end, pos, -1):
+            has_tone = end < n and reading[end] in TONE_CHARS
+            next_pos = end + 1 if has_tone else end
+            if not has_tone and next_pos < n and reading[next_pos] in TONE_CHARS:
+                continue
+            initials.append(reading[pos])
+            if backtrack(next_pos, remaining - 1):
+                return True
+            initials.pop()
+        return False
+
+    return "".join(initials) if backtrack(0, expected) else ""
+
+
 def ensure_mcb_files(mcb_dir: Path) -> None:
     mcb_dir.mkdir(parents=True, exist_ok=True)
     for fname in REQUIRED_FILES:
@@ -288,8 +340,32 @@ def merge_into_sqlite(db_path: Path, mcb_dir: Path) -> dict[str, int]:
                 """,
                 inserts,
             )
+
+        # Ensure initials_reading column + idx_initials_reading index are pre-built
+        # directly inside zhuyin_dict.db so 41-key SuperZhuyin abbreviation (ㄋㄏ -> 你好)
+        # works from millisecond 0 on fresh install with zero background race.
+        cols = {row[1] for row in cur.execute("PRAGMA table_info(entries)")}
+        if "initials_reading" not in cols:
+            cur.execute("ALTER TABLE entries ADD COLUMN initials_reading TEXT")
+        null_rows = cur.execute(
+            "SELECT id, word, reading FROM entries WHERE initials_reading IS NULL"
+        ).fetchall()
+        if null_rows:
+            init_updates = [
+                (compute_initials_reading(w, r), row_id)
+                for row_id, w, r in null_rows
+            ]
+            cur.executemany(
+                "UPDATE entries SET initials_reading = ? WHERE id = ?",
+                init_updates,
+            )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_initials_reading "
+            "ON entries(initials_reading, freq DESC)"
+        )
+
         total_after = cur.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
-        cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('version', '2')")
+        cur.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('version', '3')")
         cur.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES ('count', ?)",
             (str(total_after),),

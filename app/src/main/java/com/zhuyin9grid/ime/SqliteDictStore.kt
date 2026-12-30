@@ -165,6 +165,14 @@ class SqliteDictStore(context: Context) : DictLookup {
     var lastError: String? = null
         private set
 
+    /**
+     * Invoked on a background thread whenever an asynchronous index or the
+     * in-memory bigram index becomes ready so callers can invalidate stale
+     * query caches and re-rank active composing candidates.
+     */
+    @Volatile
+    var onIndexReady: (() -> Unit)? = null
+
     @Volatile
     private var cachedTotalCount: Int = 0
 
@@ -240,6 +248,17 @@ class SqliteDictStore(context: Context) : DictLookup {
                         writeMetaLocked(openedDb, META_GRID_CODE_LAYOUT, legacy)
                     }
                 cachedTotalCount = readCountLocked(openedDb)
+                // Check if idx_initials_reading is already pre-built in the bundled DB
+                // so 41-key abbreviation works synchronously from the very first keystroke.
+                if (!initialsReadingIndexReady) {
+                    runCatching {
+                        openedDb.rawQuery(
+                            "SELECT 1 FROM sqlite_master WHERE type='index' " +
+                                "AND name='idx_initials_reading'",
+                            null
+                        ).use { if (it.moveToFirst()) initialsReadingIndexReady = true }
+                    }
+                }
                 lastError = null
                 true
             } catch (t: Throwable) {
@@ -835,12 +854,16 @@ class SqliteDictStore(context: Context) : DictLookup {
                     )
                     // Exact-symbol initials （簡拼） lookup index; created
                     // here so the query never table-scans before it exists.
-                    runCatching {
-                        conn.execSQL(
-                            "CREATE INDEX IF NOT EXISTS idx_initials_reading " +
-                                "ON entries($INITIALS_READING_COLUMN, freq DESC)"
-                        )
-                        initialsReadingIndexReady = true
+                    if (columnExistsLocked(conn, INITIALS_READING_COLUMN)) {
+                        runCatching {
+                            val wasReady = initialsReadingIndexReady
+                            conn.execSQL(
+                                "CREATE INDEX IF NOT EXISTS idx_initials_reading " +
+                                    "ON entries($INITIALS_READING_COLUMN, freq DESC)"
+                            )
+                            initialsReadingIndexReady = true
+                            if (!wasReady) onIndexReady?.invoke()
+                        }
                     }
                 } finally {
                     conn.close()
@@ -1023,6 +1046,7 @@ class SqliteDictStore(context: Context) : DictLookup {
                     // SQL-era caches are redundant now; drop their memory.
                     synchronized(bigramCache) { bigramCache.clear() }
                     synchronized(bigramNextCache) { bigramNextCache.clear() }
+                    onIndexReady?.invoke()
                 }
                 android.util.Log.d(
                     "ZhuyinStartup",
@@ -1145,6 +1169,15 @@ class SqliteDictStore(context: Context) : DictLookup {
             }
             Thread.sleep(1)
         }
+        val newlyReady = !initialsReadingIndexReady
+        rwLock.write {
+            database.execSQL(
+                "CREATE INDEX IF NOT EXISTS idx_initials_reading " +
+                    "ON entries($INITIALS_READING_COLUMN, freq DESC)"
+            )
+        }
+        initialsReadingIndexReady = true
+        if (newlyReady) onIndexReady?.invoke()
     }
 
     /**
@@ -1612,7 +1645,7 @@ class SqliteDictStore(context: Context) : DictLookup {
     companion object {
         private const val TAG = "SqliteDictStore"
         const val DB_NAME = "zhuyin_dict.db"
-        const val DICT_DB_VERSION = 2
+        const val DICT_DB_VERSION = 3
         private const val COPY_BUFFER_BYTES = 8192
         private const val DERIVED_CHUNK_SIZE = 4000
         private const val SUPPLEMENTARY_CHUNK_SIZE = 400

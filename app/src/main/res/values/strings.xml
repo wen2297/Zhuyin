@@ -5,7 +5,7 @@
     <string name="subtype_zhuyin_9grid">繁體中文（九宮格注音）</string>
 
     <string name="main_title">九宮格注音輸入法</string>
-    <string name="main_subtitle">極致低撞音 11 組 · Material You · 離線翻譯 · 雲端詞庫備份</string>
+    <string name="main_subtitle">極致低撞音 11 組 · Material You · 雲端詞庫備份</string>
 
     <string name="section_setup">快速啟用步驟</string>
     <string name="step1_enable_ime">步驟 1：前往系統設定啟用輸入法</string>
