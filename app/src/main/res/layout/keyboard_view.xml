@@ -414,8 +414,8 @@
             android:focusable="true"
             android:gravity="center"
             android:includeFontPadding="false"
-            android:text="ˉ一"
-            android:textSize="13.5sp" />
+            android:text="一"
+            android:textSize="14.5sp" />
 
         <TextView
             android:id="@+id/btn_tone_2"
@@ -427,8 +427,8 @@
             android:focusable="true"
             android:gravity="center"
             android:includeFontPadding="false"
-            android:text="ˊ二"
-            android:textSize="13.5sp" />
+            android:text="二"
+            android:textSize="14.5sp" />
 
         <TextView
             android:id="@+id/btn_tone_3"
@@ -440,8 +440,8 @@
             android:focusable="true"
             android:gravity="center"
             android:includeFontPadding="false"
-            android:text="ˇ三"
-            android:textSize="13.5sp" />
+            android:text="三"
+            android:textSize="14.5sp" />
 
         <TextView
             android:id="@+id/btn_tone_4"
@@ -453,8 +453,8 @@
             android:focusable="true"
             android:gravity="center"
             android:includeFontPadding="false"
-            android:text="ˋ四"
-            android:textSize="13.5sp" />
+            android:text="四"
+            android:textSize="14.5sp" />
 
         <TextView
             android:id="@+id/btn_tone_5"
@@ -465,8 +465,8 @@
             android:focusable="true"
             android:gravity="center"
             android:includeFontPadding="false"
-            android:text="˙輕"
-            android:textSize="13.5sp" />
+            android:text="輕"
+            android:textSize="14.5sp" />
     </LinearLayout>
 
     <!-- Expanded Categorized Candidate Grid (toggled by top chevron) -->

@@ -1035,23 +1035,88 @@ class ZhuyinEngine(
         var hasViterbiFullSpan = false
 
         // 1. Direct indexed SQLite exact match (base_reading for 41-key, grid_code for 9-grid)
+        // Protected by TrustedDictNeuralGate: evaluate pure statistical scores first and
+        // forbid neural scores from flipping confident trusted-dict hits or learned/locked words.
         val exactHits = if (isExactMode) {
             dictLookup.queryByBaseReading(parsed.phoneticString, SQL_EXACT_QUERY_LIMIT)
         } else {
             dictLookup.queryByGridCode(parsed.digitString, SQL_EXACT_QUERY_LIMIT)
         }
-        for (hit in exactHits) {
-            val entry = buildEntryFromHit(hit, layout) ?: continue
-            // A manual syllable break inside the span forbids the whole-span
-            // word too; tone anchors alone do not (they only fix the tone).
-            if (parsed.crossesManualBreak(0, parsed.phoneticLength)) break
-            if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
-                val exactScore = computeUnigramScore(
-                    entry, previousCommittedWord, bonus = 10_000L,
+        val matchedExact = ArrayList<Pair<DictEntry, Long>>(exactHits.size)
+        if (!parsed.crossesManualBreak(0, parsed.phoneticLength)) {
+            for (hit in exactHits) {
+                val entry = buildEntryFromHit(hit, layout) ?: continue
+                if (parsed.matchesEntryAt(entry, 0, parsed.phoneticLength)) {
+                    val statScore = computeUnigramScore(
+                        entry, previousCommittedWord, bonus = 10_000L,
+                        previousPreviousCommittedWord, ctxBigram,
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
+                        prevContext = prevContext,
+                        includeNeural = false
+                    )
+                    matchedExact.add(entry to statScore)
+                }
+            }
+        }
+        if (matchedExact.isNotEmpty()) {
+            var top1Idx = 0
+            var top1Stat = matchedExact[0].second
+            var top2Stat: Long? = null
+            for (idx in 1 until matchedExact.size) {
+                val sc = matchedExact[idx].second
+                if (sc > top1Stat) {
+                    top2Stat = top1Stat
+                    top1Stat = sc
+                    top1Idx = idx
+                } else if (top2Stat == null || sc > top2Stat) {
+                    top2Stat = sc
+                }
+            }
+            val top1Entry = matchedExact[top1Idx].first
+            val top1UserLearned = hasUnigrams &&
+                userFreqStore.personalUnigramScore(top1Entry.word, top1Entry.zhuyin) > 0.0
+            val suppressNeural = TrustedDictNeuralGate.shouldSuppressExactUnigramNeural(
+                top1StatScore = top1Stat,
+                top2StatScore = top2Stat,
+                top1BaseFreq = top1Entry.baseFreq,
+                top1UserLearned = top1UserLearned,
+                isReadingLocked = lockedReading != null
+            )
+            val top1FinalScore = if (suppressNeural) {
+                top1Stat
+            } else {
+                computeUnigramScore(
+                    top1Entry, previousCommittedWord, bonus = 10_000L,
                     previousPreviousCommittedWord, ctxBigram,
                     hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
-                    prevContext = prevContext
+                    prevContext = prevContext,
+                    includeNeural = true
                 )
+            }
+            for (idx in matchedExact.indices) {
+                val (entry, statScore) = matchedExact[idx]
+                val exactScore = if (suppressNeural) {
+                    statScore
+                } else if (idx == top1Idx) {
+                    top1FinalScore
+                } else {
+                    val neuralCandidateScore = computeUnigramScore(
+                        entry, previousCommittedWord, bonus = 10_000L,
+                        previousPreviousCommittedWord, ctxBigram,
+                        hasUnigrams, hasBigrams, hasTrigrams, scoreCache, contextAnchors,
+                        prevContext = prevContext,
+                        includeNeural = true
+                    )
+                    if (neuralCandidateScore > top1FinalScore &&
+                        !TrustedDictNeuralGate.passesExactNeuralSwapMargin(
+                            neuralCandidateScore, top1FinalScore
+                        )
+                    ) {
+                        minOf(statScore, top1FinalScore - 1L)
+                    } else {
+                        neuralCandidateScore
+                    }
+                }
                 if (entry.syllables.size >= 2) {
                     if (entry.baseFreq > bestExactMultiFreq) bestExactMultiFreq = entry.baseFreq
                     if (exactScore > topExactMultiScore) topExactMultiScore = exactScore
@@ -2172,9 +2237,14 @@ class ZhuyinEngine(
 
         val variants = ArrayList<Variant>(parsed.phoneticLength)
         for (i in 0 until parsed.phoneticLength - 1) {
-            // Never transpose across a manual syllable break: the user
-            // segmented there on purpose.
-            if (parsed.manualBreaks.getOrElse(i + 1) { false }) continue
+            // Never transpose across a manual syllable break (or any tone boundary
+            // anchor in 9-grid mode): the user explicitly segmented there.
+            val crossesBreak = if (isExactMode) {
+                parsed.manualBreaks.getOrElse(i + 1) { false }
+            } else {
+                parsed.hardBreaks.getOrElse(i + 1) { false }
+            }
+            if (crossesBreak) continue
             val a = parsed.phoneticTokens[i]
             val b = parsed.phoneticTokens[i + 1]
             if (isExactMode) {
@@ -2595,6 +2665,7 @@ class ZhuyinEngine(
      */
     private class QueryScoreCache {
         val unigramBase = java.util.IdentityHashMap<DictEntry, Long>()
+        val unigramBaseNoNeural = java.util.IdentityHashMap<DictEntry, Long>()
         val neuralByWord = HashMap<String, Double>()
         val personalUniByEntry = java.util.IdentityHashMap<DictEntry, Double>()
         val personalBigramByWord = HashMap<String, Double>()
@@ -2611,9 +2682,11 @@ class ZhuyinEngine(
         hasTrigrams: Boolean = true,
         scoreCache: QueryScoreCache? = null,
         contextAnchors: List<String> = emptyList(),
-        prevContext: String = ""
+        prevContext: String = "",
+        includeNeural: Boolean = true
     ): Long {
-        scoreCache?.unigramBase?.get(entry)?.let { return it + bonus }
+        val targetCache = if (includeNeural) scoreCache?.unigramBase else scoreCache?.unigramBaseNoNeural
+        targetCache?.get(entry)?.let { return it + bonus }
         // Log-scaled: one selection boosts ~55k (visible but not dominating
         // a 700k-frequency word), ten selections ~190k, then saturates.
         // Counts themselves decay with a 30-day half-life in the store, and
@@ -2660,7 +2733,7 @@ class ZhuyinEngine(
         val twPrev = anchors.firstOrNull() ?: previousCommittedWord
         val taiwanBonus = TaiwanContextScorer.transitionBonus(twPrev, entry.word)
         val corpusCtxBoost = if (anchors.isNotEmpty() || prevContext.isNotEmpty() || taiwanBonus > 0.0) {
-            val neural = if (anchors.isNotEmpty()) {
+            val neural = if (includeNeural && anchors.isNotEmpty()) {
                 anchors.maxOf { anchor -> dictLookup.neuralScore(anchor, entry.word) }
             } else {
                 0.0
@@ -2699,7 +2772,7 @@ class ZhuyinEngine(
             entry.baseFreq.toLong() + unigramBoost + bigramBoost +
                 trigramBoost + corpusCtxBoost + phraseBonus
         }
-        scoreCache?.unigramBase?.put(entry, base)
+        targetCache?.put(entry, base)
         return base + bonus
     }
 

@@ -436,6 +436,12 @@ class Zhuyin9GridImeService : InputMethodService() {
                     }
                 }
 
+                ImePreferences.KEY_HITBOX_INSET_PERCENT -> {
+                    mainHandler.post {
+                        canvasFullZhuyin?.hitboxInsetPercent = prefs.hitboxInsetPercent
+                    }
+                }
+
                 ImePreferences.KEY_SPACEBAR_SWIPE_MODE -> {
                     mainHandler.post {
                         canvasFullZhuyin?.spacebarSwipeMode = prefs.spacebarSwipeMode
@@ -2357,7 +2363,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             if (tv == null) return
             val selected = composing && trailingTone == tone
             tv.text = if (composing) composingText else idleText
-            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (composing) 22f else 18.5f)
+            tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, if (composing) 17.5f else 18.5f)
             tv.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
             tv.background = if (selected) {
                 palette.buildSelectedKeyDrawable(keyCorner, shadowPx)
@@ -2367,10 +2373,10 @@ class Zhuyin9GridImeService : InputMethodService() {
             tv.setTextColor(if (selected) palette.keySelectedText else palette.keyFuncText)
         }
 
-        bindToneOrPunctKey(keyLeft0, "，", "ˊ", ZhuyinTone.SECOND)
-        bindToneOrPunctKey(keyLeft1, "。", "ˇ", ZhuyinTone.THIRD)
-        bindToneOrPunctKey(keyLeft2, "？", "ˋ", ZhuyinTone.FOURTH)
-        bindToneOrPunctKey(keyRight3, "！", "˙", ZhuyinTone.NEUTRAL)
+        bindToneOrPunctKey(keyLeft0, "，", "二", ZhuyinTone.SECOND)
+        bindToneOrPunctKey(keyLeft1, "。", "三", ZhuyinTone.THIRD)
+        bindToneOrPunctKey(keyLeft2, "？", "四", ZhuyinTone.FOURTH)
+        bindToneOrPunctKey(keyRight3, "！", "輕", ZhuyinTone.NEUTRAL)
 
         // Optional five-tone bar visuals (skip allocations when hidden)
         if (force || rowFiveTones?.visibility == View.VISIBLE) {
@@ -2487,12 +2493,21 @@ class Zhuyin9GridImeService : InputMethodService() {
                 MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
                     if (activePointerId != -1) return@setOnTouchListener true
                     val idx = event.actionIndex
+                    val rawDownX = event.getX(idx)
+                    val rawDownY = event.getY(idx)
+                    if (!AdaptiveHitbox.isInsideViewInset(
+                            rawDownX, rawDownY, v.width, v.height,
+                            prefs.hitboxInsetPercent / 100f
+                        )
+                    ) {
+                        return@setOnTouchListener true
+                    }
                     activePointerId = event.getPointerId(idx)
                     if (symbolPopup != null || flickPreviewPopup != null) dismissAllPopups()
                     v.isPressed = true
                     performKeyTapHaptic(v)
-                    downX = event.getX(idx)
-                    downY = event.getY(idx)
+                    downX = rawDownX
+                    downY = rawDownY
                     flickTriggered = false
                     flickSymbol = null
                     longPressTriggered = false
@@ -3322,6 +3337,7 @@ class Zhuyin9GridImeService : InputMethodService() {
             val mode = prefs.inputKeyboardMode
             canvas.canvasModeTag = mode.badgeLabel
             canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
+            canvas.hitboxInsetPercent = prefs.hitboxInsetPercent
             canvas.rebuildLayout()
         }
         updateKeyboardToggleVisual()
@@ -3347,6 +3363,7 @@ class Zhuyin9GridImeService : InputMethodService() {
         canvas.adaptiveHitboxEnabled = prefs.adaptiveHitboxEnabled
         canvas.fuzzyCorrectionEnabled = prefs.fuzzyCorrectionEnabled
         canvas.touchOffsetEnabled = prefs.touchOffsetCalibrationEnabled
+        canvas.hitboxInsetPercent = prefs.hitboxInsetPercent
         canvas.touchOffsetCalibrator = touchOffsetCalibrator
         canvas.learningAllowedProvider = { learningAllowed }
         canvas.canvasModeTag = initKbMode.badgeLabel

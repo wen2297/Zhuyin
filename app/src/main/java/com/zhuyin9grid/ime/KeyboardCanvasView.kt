@@ -70,6 +70,7 @@ class KeyboardCanvasView @JvmOverloads constructor(
     var adaptiveHitboxEnabled: Boolean = true
     var fuzzyCorrectionEnabled: Boolean = true
     var touchOffsetEnabled: Boolean = true
+    var hitboxInsetPercent: Int = ImePreferences.DEFAULT_HITBOX_INSET_PERCENT
     var touchOffsetCalibrator: TouchOffsetCalibrator? = null
     var learningAllowedProvider: () -> Boolean = { true }
     var canvasModeTag: String = InputKeyboardMode.FULL_41.badgeLabel
@@ -451,7 +452,8 @@ class KeyboardCanvasView @JvmOverloads constructor(
                     predictedNextKeyIds = predictedNextKeyIds,
                     biasMarginPx = adaptiveMarginPx,
                     enabled = adaptiveHitboxEnabled,
-                    keyOffsetsPx = offsetsPx
+                    keyOffsetsPx = offsetsPx,
+                    insetFraction = hitboxInsetPercent / 100f
                 ) ?: return true
                 val key = keyById[keyId] ?: return true
 

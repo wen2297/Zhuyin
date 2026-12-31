@@ -171,6 +171,11 @@ class DagGridDecoder(
                 null
             }
             val spanCodes = LinkedHashSet<String>(n * 4)
+            val toneAnchoredSpanCodes = if (!exactMode && parsed.hasAnyBreak) {
+                LinkedHashSet<String>(n * 2)
+            } else {
+                null
+            }
             for (start in 0 until n) {
                 if (deterministicBoundaries != null && !deterministicBoundaries[start]) continue
                 for (end in (start + 1)..minOf(n, start + maxEdgeLen)) {
@@ -181,18 +186,40 @@ class DagGridDecoder(
                         if (parsed.crossesHardBreak(start, end)) continue
                     }
                     if (conflictsWithOverride(start, end, activeOverrides)) continue
-                    spanCodes.add(
-                        if (exactMode) parsed.phoneticString.substring(start, end)
-                        else parsed.digitString.substring(start, end)
-                    )
+                    val code = if (exactMode) parsed.phoneticString.substring(start, end)
+                    else parsed.digitString.substring(start, end)
+                    val endAnchor = if (toneAnchoredSpanCodes != null) {
+                        parsed.toneAnchors.getOrNull(end)
+                    } else {
+                        null
+                    }
+                    if (toneAnchoredSpanCodes != null && endAnchor != null && endAnchor != ZhuyinTone.ANY) {
+                        toneAnchoredSpanCodes.add(code)
+                    } else {
+                        spanCodes.add(code)
+                    }
                 }
             }
-            prefetched = if (spanCodes.isEmpty()) {
+            if (toneAnchoredSpanCodes != null && toneAnchoredSpanCodes.isNotEmpty()) {
+                spanCodes.removeAll(toneAnchoredSpanCodes)
+            }
+            prefetched = if (spanCodes.isEmpty() && (toneAnchoredSpanCodes == null || toneAnchoredSpanCodes.isEmpty())) {
                 emptyMap()
             } else if (exactMode) {
                 lookup.queryByBaseReadings(spanCodes, EDGE_QUERY_LIMIT)
-            } else {
+            } else if (toneAnchoredSpanCodes == null || toneAnchoredSpanCodes.isEmpty()) {
                 lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT)
+            } else {
+                val merged = HashMap<String, List<DictHit>>(
+                    spanCodes.size + toneAnchoredSpanCodes.size
+                )
+                if (spanCodes.isNotEmpty()) {
+                    merged.putAll(lookup.queryByGridCodes(spanCodes, EDGE_QUERY_LIMIT))
+                }
+                merged.putAll(
+                    lookup.queryByGridCodes(toneAnchoredSpanCodes, TONE_ANCHOR_EDGE_QUERY_LIMIT)
+                )
+                merged
             }
         }
 
@@ -476,26 +503,62 @@ class DagGridDecoder(
         }
 
         // Pure-Kotlin multi-word context-window reranking on Top-6 candidates (< 0.05ms, zero JNI)
+        // Protected by TrustedDictNeuralGate: confident direct trusted-dict hits and
+        // user-learned words are never flipped by neural scores; multi-word stitching /
+        // near-ties require crossing the swap margin gate before replacing top-1.
         if (activeOverrides.isEmpty() && out.size >= 2 && leftAnchors.isNotEmpty()) {
-            val rerankCount = minOf(out.size, CONTEXT_WINDOW_RERANK_TOP_K)
-            val contextTokens = buildContextWindowTokens(prevContext, previousPreviousCommittedWord, previousCommittedWord)
-            if (contextTokens.isNotEmpty()) {
-                val rerankedTop = ArrayList<DecodedSentence>(rerankCount)
-                for (i in 0 until rerankCount) {
-                    val cand = out[i]
-                    val anyDemoted = hasDemotions && cand.segments.any { userFreqStore.demotionPenalty(it.word) > 0.0 }
-                    if (anyDemoted) {
-                        rerankedTop.add(cand)
-                    } else {
-                        val segWords = cand.segments.map { it.word }
-                        val ctxBoost = lookup.neuralContextWindowScore(contextTokens, segWords) *
-                            CONTEXT_WINDOW_WEIGHT
-                        rerankedTop.add(cand.copy(score = cand.score + ctxBoost))
+            val origTop = out[0]
+            val top1DirectSingle = origTop.segments.size == 1 && origTop.totalSpatialPenalty == 0.0
+            val top1UserLearned = userFreqStore.hasUnigrams &&
+                userFreqStore.personalUnigramScore(
+                    origTop.combinedEntry.word, origTop.combinedEntry.zhuyin
+                ) > 0.0
+            val gateClosed = TrustedDictNeuralGate.shouldSuppressDagContextRerank(
+                top1IsDirectSingleSegment = top1DirectSingle,
+                top1HasZeroSpatialPenalty = origTop.totalSpatialPenalty == 0.0,
+                top1StatScore = origTop.score,
+                top2StatScore = out[1].score,
+                top1UserLearned = top1UserLearned
+            )
+            if (!gateClosed) {
+                val rerankCount = minOf(out.size, CONTEXT_WINDOW_RERANK_TOP_K)
+                val contextTokens = buildContextWindowTokens(
+                    prevContext, previousPreviousCommittedWord, previousCommittedWord
+                )
+                if (contextTokens.isNotEmpty()) {
+                    val rerankedTop = ArrayList<DecodedSentence>(rerankCount)
+                    var origTopBoosted = origTop.score
+                    for (i in 0 until rerankCount) {
+                        val cand = out[i]
+                        val anyDemoted = hasDemotions &&
+                            cand.segments.any { userFreqStore.demotionPenalty(it.word) > 0.0 }
+                        val scored = if (anyDemoted) {
+                            cand
+                        } else {
+                            val segWords = cand.segments.map { it.word }
+                            val ctxBoost = lookup.neuralContextWindowScore(contextTokens, segWords) *
+                                CONTEXT_WINDOW_WEIGHT
+                            cand.copy(score = cand.score + ctxBoost)
+                        }
+                        if (i == 0) origTopBoosted = scored.score
+                        rerankedTop.add(scored)
                     }
-                }
-                rerankedTop.sortByDescending { it.score }
-                for (i in 0 until rerankCount) {
-                    out[i] = rerankedTop[i]
+                    rerankedTop.sortByDescending { it.score }
+                    val newTop = rerankedTop[0]
+                    if (newTop.combinedEntry.word != origTop.combinedEntry.word &&
+                        !TrustedDictNeuralGate.passesDagSwapMarginGate(newTop.score, origTopBoosted)
+                    ) {
+                        val origIdx = rerankedTop.indexOfFirst {
+                            it.combinedEntry.word == origTop.combinedEntry.word
+                        }
+                        if (origIdx > 0) {
+                            val preserved = rerankedTop.removeAt(origIdx)
+                            rerankedTop.add(0, preserved)
+                        }
+                    }
+                    for (i in 0 until rerankCount) {
+                        out[i] = rerankedTop[i]
+                    }
                 }
             }
         }
@@ -839,8 +902,9 @@ class DagGridDecoder(
         private const val MAX_SOFT_WORD_SYLLABLES = 4
         private const val MAX_SPAN_SPATIAL_PENALTY = -8.0
         private const val MAX_EDGE_LEN = 12
-        private const val MAX_DECODE_LEN = 30
+        private const val MAX_DECODE_LEN = 40
         private const val EDGE_QUERY_LIMIT = 12
+        private const val TONE_ANCHOR_EDGE_QUERY_LIMIT = 40
         private const val MAX_ENTRIES_PER_EDGE = 6
         private const val USER_UNIGRAM_SCORE = 2.0
         private const val USER_BIGRAM_SCORE = 2.5
@@ -859,6 +923,64 @@ class DagGridDecoder(
         private const val OUT_OF_ORDER_PENALTY = -0.8
         private const val SOFT_TONE_PENALTY = -2.2
     }
+}
+
+/**
+ * Trusted Dictionary Hit Gate:
+ * Protects high-confidence direct dictionary hits and user-learned/locked words
+ * from being flipped by noisy neural reranking scores, while still allowing
+ * neural context scoring to disambiguate multi-word DAG stitching, fallback
+ * sentences, and genuine near-ties once a swap margin gate is cleared.
+ */
+object TrustedDictNeuralGate {
+    const val EXACT_CONFIDENCE_MARGIN = 12_000L
+    const val EXACT_CONFIDENCE_RATIO = 1.25
+    const val EXACT_HIGH_FREQ_FLOOR = 10_000
+    const val EXACT_NEURAL_SWAP_MARGIN = 2_000L
+    const val DAG_DIRECT_CONFIDENCE_MARGIN = 1.2
+    const val DAG_NEURAL_SWAP_MARGIN = 0.35
+
+    fun shouldSuppressExactUnigramNeural(
+        top1StatScore: Long,
+        top2StatScore: Long?,
+        top1BaseFreq: Int,
+        top1UserLearned: Boolean,
+        isReadingLocked: Boolean
+    ): Boolean {
+        if (isReadingLocked || top1UserLearned || top2StatScore == null) return true
+        val diff = top1StatScore - top2StatScore
+        if (diff >= EXACT_CONFIDENCE_MARGIN) return true
+        if (top1BaseFreq >= EXACT_HIGH_FREQ_FLOOR &&
+            top2StatScore > 0L &&
+            top1StatScore.toDouble() >= top2StatScore.toDouble() * EXACT_CONFIDENCE_RATIO
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun passesExactNeuralSwapMargin(challengerScore: Long, top1Score: Long): Boolean =
+        (challengerScore - top1Score) >= EXACT_NEURAL_SWAP_MARGIN
+
+    fun shouldSuppressDagContextRerank(
+        top1IsDirectSingleSegment: Boolean,
+        top1HasZeroSpatialPenalty: Boolean,
+        top1StatScore: Double,
+        top2StatScore: Double,
+        top1UserLearned: Boolean
+    ): Boolean {
+        if (top1UserLearned) return true
+        if (top1IsDirectSingleSegment &&
+            top1HasZeroSpatialPenalty &&
+            (top1StatScore - top2StatScore) >= DAG_DIRECT_CONFIDENCE_MARGIN
+        ) {
+            return true
+        }
+        return false
+    }
+
+    fun passesDagSwapMarginGate(challengerBoosted: Double, originalTopBoosted: Double): Boolean =
+        (challengerBoosted - originalTopBoosted) >= DAG_NEURAL_SWAP_MARGIN
 }
 
 /**

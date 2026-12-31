@@ -368,6 +368,17 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, getString(R.string.touch_offset_reset_done), Toast.LENGTH_SHORT).show()
         }
 
+        val sliderHitboxInset = findViewById<Slider>(R.id.slider_hitbox_inset)
+        val tvHitboxInsetValue = findViewById<TextView>(R.id.tv_hitbox_inset_value)
+        val initialInsetPct = prefs.hitboxInsetPercent
+        sliderHitboxInset.value = initialInsetPct.toFloat()
+        tvHitboxInsetValue.text = getString(R.string.hitbox_inset_value_format, initialInsetPct)
+        sliderHitboxInset.addOnChangeListener { _, value, _ ->
+            val pct = value.toInt().coerceIn(0, ImePreferences.MAX_HITBOX_INSET_PERCENT)
+            prefs.hitboxInsetPercent = pct
+            tvHitboxInsetValue.text = getString(R.string.hitbox_inset_value_format, pct)
+        }
+
         val modeToggle = findViewById<MaterialButtonToggleGroup>(R.id.toggle_input_keyboard_mode)
         toggleInputMode = modeToggle
         val initialModeId = when (prefs.inputKeyboardMode) {

@@ -157,6 +157,9 @@
     <string name="cand_action_cancel">取消</string>
     <string name="pref_41key_abbr_title">41 鍵聲母縮寫（超注音式）</string>
     <string name="pref_41key_abbr_summary">僅 41 鍵模式生效，可輸入聲母縮寫與聲調過濾（如 ㄋㄏ→你好、ㄆˊㄧ→朋友、ㄅㄓㄉ→不知道）；九宮格不啟用</string>
+    <string name="pref_hitbox_inset_title">防誤觸熱區內縮</string>
+    <string name="pref_hitbox_inset_summary">按鍵外觀維持 100% 大小，僅將底層有效感應區四周內縮，降低粗手指邊緣輕觸誤按（預設 5%）</string>
+    <string name="hitbox_inset_value_format">%1$d%%</string>
     <string name="expanded_section_readings">切換讀音</string>
     <string name="expanded_section_phrases">詞組</string>
     <string name="expanded_section_single_chars">單字</string>

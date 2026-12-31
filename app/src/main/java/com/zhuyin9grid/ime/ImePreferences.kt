@@ -193,6 +193,16 @@ class ImePreferences(context: Context) {
             .putInt(KEY_EXTRA_BOTTOM_PADDING_DP, value.coerceIn(0, MAX_EXTRA_BOTTOM_PADDING_DP))
             .apply()
 
+    var hitboxInsetPercent: Int
+        get() = prefs.getInt(KEY_HITBOX_INSET_PERCENT, DEFAULT_HITBOX_INSET_PERCENT)
+            .coerceIn(0, MAX_HITBOX_INSET_PERCENT)
+        set(value) {
+            prefs.edit()
+                .putInt(KEY_HITBOX_INSET_PERCENT, value.coerceIn(0, MAX_HITBOX_INSET_PERCENT))
+                .apply()
+            requestGoogleCloudBackup()
+        }
+
     fun bumpLexiconVersion() {
         val next = prefs.getLong(KEY_LEXICON_VERSION, 0L) + 1L
         prefs.edit().putLong(KEY_LEXICON_VERSION, next).apply()
@@ -253,6 +263,8 @@ class ImePreferences(context: Context) {
 
     companion object {
         const val MAX_EXTRA_BOTTOM_PADDING_DP = 32
+        const val DEFAULT_HITBOX_INSET_PERCENT = 5
+        const val MAX_HITBOX_INSET_PERCENT = 20
         private const val MAX_RECENT_EMOJIS = 14
         private const val PREFS_NAME = "zhuyin9grid_ime_prefs"
         const val KEY_LAYOUT_PRESET = "zhuyin_layout_preset"
@@ -267,6 +279,7 @@ class ImePreferences(context: Context) {
         const val KEY_LATENCY_DIAGNOSTICS = "latency_diagnostics_enabled"
         const val KEY_ADAPTIVE_HITBOX = "adaptive_hitbox_enabled"
         const val KEY_TOUCH_OFFSET_CALIBRATION = "touch_offset_calibration_enabled"
+        const val KEY_HITBOX_INSET_PERCENT = "hitbox_inset_percent"
         const val KEY_AUTO_SEGMENT = "auto_segment"
         const val KEY_UNDO_COMMIT_BACKSPACE = "undo_commit_on_backspace"
         const val KEY_SHOW_NEXT_WORD_ASSOCIATIONS = "show_next_word_associations"
